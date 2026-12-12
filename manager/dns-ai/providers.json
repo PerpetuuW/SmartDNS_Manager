@@ -229,7 +229,8 @@
           "services": [
             "gemini"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
@@ -350,7 +351,8 @@
             "claude",
             "grok"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "url": "https://dns.bezmezhau.com/dns-query",
