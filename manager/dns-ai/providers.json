@@ -223,6 +223,15 @@
           "reachability": "reachable"
         },
         {
+          "protocol": "doh",
+          "url": "https://ad.dagami.ru/dns-query",
+          "status": "experimental",
+          "services": [
+            "gemini"
+          ],
+          "local_transport_ok": true
+        },
+        {
           "protocol": "dot",
           "url": "tls://dns.dagami.ru",
           "status": "experimental",
@@ -327,6 +336,31 @@
       ]
     },
     {
+      "id": "bezmezhau",
+      "name": "Bez mezhau",
+      "website": "https://bezmezhau.com/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://sync.bezmezhau.com/dns-query",
+          "status": "experimental",
+          "services": [
+            "chatgpt",
+            "claude",
+            "grok"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "url": "https://dns.bezmezhau.com/dns-query",
+          "protocol": "doh",
+          "status": "experimental",
+          "reachability": "reachable"
+        }
+      ]
+    },
+    {
       "id": "geohide",
       "name": "GeoHide",
       "enabled": true,
@@ -352,19 +386,6 @@
       "endpoints": [
         {
           "url": "https://us.geohide.ru/dns-query",
-          "protocol": "doh",
-          "status": "experimental",
-          "reachability": "reachable"
-        }
-      ]
-    },
-    {
-      "id": "bezmezhau",
-      "name": "Bez mezhau",
-      "enabled": true,
-      "endpoints": [
-        {
-          "url": "https://dns.bezmezhau.com/dns-query",
           "protocol": "doh",
           "status": "experimental",
           "reachability": "reachable"

@@ -204,6 +204,15 @@
           "status": "experimental"
         },
         {
+          "protocol": "doh",
+          "url": "https://ad.dagami.ru/dns-query",
+          "status": "experimental",
+          "services": [
+            "gemini"
+          ],
+          "local_transport_ok": true
+        },
+        {
           "protocol": "dot",
           "url": "tls://dns.dagami.ru",
           "status": "experimental"
@@ -295,6 +304,25 @@
           "protocol": "doh",
           "url": "https://dns.geodema.love/dns-query",
           "status": "unavailable"
+        }
+      ]
+    },
+    {
+      "id": "bezmezhau",
+      "name": "Bez mezhau",
+      "website": "https://bezmezhau.com/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://sync.bezmezhau.com/dns-query",
+          "status": "experimental",
+          "services": [
+            "chatgpt",
+            "claude",
+            "grok"
+          ],
+          "local_transport_ok": true
         }
       ]
     }

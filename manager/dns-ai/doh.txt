@@ -9,13 +9,15 @@ https://api.magicinfo.art:8443/dns-query
 https://dns.dagami.ru/dns-query
 https://luma.dagami.ru/dns-query
 https://doh.dagami.ru:2053/dns-query
+https://ad.dagami.ru/dns-query
 https://lunemi.ru/dns-query
 https://dns.zapret.moe/dns-query
 https://dns.wlrus.cfd/dns-query
 https://dns.geodema.love/dns-query
+https://sync.bezmezhau.com/dns-query
+https://dns.bezmezhau.com/dns-query
 https://dns.geohide.ru/dns-query
 https://geohide.ru/dns-query
 https://us.geohide.ru/dns-query
-https://dns.bezmezhau.com/dns-query
 https://xbox-dns.ru/dns-query
 https://free.shecan.ir/dns-query

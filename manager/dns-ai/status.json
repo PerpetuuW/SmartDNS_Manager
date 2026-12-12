@@ -310,6 +310,13 @@
       "successes": 2,
       "last_success": "2026-12-12T09:48:03+00:00"
     },
+    "https://dns.bezmezhau.com/dns-query": {
+      "failures": 0,
+      "reachable": true,
+      "last_success": "2026-12-12T09:48:03+00:00",
+      "successes": 2,
+      "admitted": true
+    },
     "https://dns.geohide.ru/dns-query": {
       "failures": 0,
       "reachable": true,
@@ -335,13 +342,6 @@
       "failures": 3,
       "successes": 0,
       "reachable": false
-    },
-    "https://dns.bezmezhau.com/dns-query": {
-      "failures": 0,
-      "reachable": true,
-      "last_success": "2026-12-12T09:48:03+00:00",
-      "successes": 2,
-      "admitted": true
     },
     "https://d.webshiftvpn.ru/dns-query": {
       "failures": 3,
