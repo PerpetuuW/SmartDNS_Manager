@@ -74,13 +74,7 @@ body[data-dashboard=ready] .overview-metrics .card:nth-child(2) .value {
 .overview-metrics .card:nth-child(2) .metric-icon {background:#ffffff20}
 body[data-dashboard=ready] .overview-metrics .label {font-size:var(--type-sub)}
 body[data-dashboard=ready] .overview-metrics .sub {font-size:var(--type-sub)}
-@media(min-width:1200px) and (min-height:720px) {
-  body[data-dashboard=ready] #content {grid-template-rows:auto auto auto minmax(min-content,1fr)}
-  body[data-dashboard=ready] .chart-panel .chart-canvas {flex:1 1 0;min-height:100px}
-  body[data-dashboard=ready] .resource-router .status-row {padding:6px 0}
-  body[data-dashboard=ready] .resource-process .status-row {padding:5px 0}
-}
-@media(min-width:1200px) and (min-height:720px) and (max-height:850px),
+@media(min-width:1200px) and (min-height:720px) and (max-height:960px),
       (min-width:1200px) and (max-width:1599px) and (min-height:720px) and (max-height:1000px) {
   body[data-dashboard=ready] .overview-metrics {
     grid-template-columns:repeat(6,minmax(0,1fr));
@@ -95,10 +89,6 @@ body[data-dashboard=ready] .overview-metrics .sub {font-size:var(--type-sub)}
   body[data-dashboard=ready] .topbar {min-height:0;padding:8px 0}
 }
 @media(min-width:1200px) and (min-height:720px) and (max-height:800px) {
-  body[data-dashboard=ready] .resource-router progress {display:block}
-  body[data-dashboard=ready] .resource-router .status-row {padding:2px 0;gap:0}
-  body[data-dashboard=ready] .resource-process .status-row {padding:2px 0}
-  body[data-dashboard=ready] .dashboard-grid {grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)}
   body[data-dashboard=ready] .overview-metrics .label,
   body[data-dashboard=ready] .overview-metrics .sub {line-height:1.25}
 }
@@ -112,6 +102,11 @@ body[data-dashboard=ready] .overview-metrics .sub {font-size:var(--type-sub)}
   main,body[data-dashboard=ready] main {padding:4px 0 24px}
   #menu,#close-nav {display:none!important}
   nav a {min-height:41px;margin:4px 0}
+}
+@media(min-width:1200px) and (min-height:720px) and (max-height:850px) {
+  body[data-dashboard=ready] main {padding-bottom:12px}
+  body[data-dashboard=ready] .topbar {padding-block:5px}
+  body[data-dashboard=ready] .overview-metrics .card {padding-block:8px}
 }
 @media(max-width:1100px) {
   body[data-dashboard=ready] .component-grid {grid-template-columns:repeat(2,minmax(0,1fr))}

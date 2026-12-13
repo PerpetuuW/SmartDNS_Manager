@@ -244,7 +244,10 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   invalid=copy.deepcopy(routing)
   invalid['groups'][-1]['dns']='udp://127.0.0.1'
   request(base,'/api/config','PUT',invalid,expected=400)
-  for pattern in ('*', '*.', '*..test', 'test'):
+  routing['rule_groups'].update({'*video.test':'dedicated','*.video.test':'subzone',
+   'cdn.video.test':'zone','*stream.example':'zone','*lord*':'zone','lord*':'dedicated',
+   '*overlord*':'subzone','*xn--e1afmkfd.xn--p1ai':'dedicated'})
+  for pattern in ('*', '*.', '*..test', 'test','**','a*b','*foo','*.bad*','*abc**','abc.*','**bad.com'):
    invalid=copy.deepcopy(routing)
    invalid['rule_groups'][pattern]='zone'
    request(base,'/api/config','PUT',invalid,expected=400)
@@ -277,6 +280,10 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
     assert trace['path']=='group' and trace['rcode']=='SERVFAIL' and trace['group']=='dedicated',trace
     assert trace['upstream']=='https://127.0.0.1:8/dns-query',trace
    for domain,group in (
+    ('video.test','dedicated'),('cdn.video.test','zone'),('a.b.video.test','subzone'),
+    ('stream.example','zone'),('a.b.stream.example','zone'),('fakestream.example',None),
+    ('lord-cdn.example','dedicated'),('my-lord.example','zone'),('overlord.example','subzone'),
+    ('lord.test','zone'),('a.xn--e1afmkfd.xn--p1ai','dedicated'),
     ('site.test','zone'),('a.b.site.test','zone'),('deep.test','zone'),
     ('site.deep.test','subzone'),('site.invalid','zone'),('site.nottest',None),
    ):

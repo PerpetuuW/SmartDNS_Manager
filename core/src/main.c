@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "core.h"
 #include "cache.h"
+#include "ai_runtime.h"
 #include "transport.h"
 #include "telemetry.h"
 #include "manager.h"
@@ -24,12 +25,18 @@
 #include <locale.h>
 
 /* C11 DNS service. */
-static _Atomic bool stopping, reloading;
+static _Atomic bool stopping, reloading, routing;
 static _Atomic int stop_signal;
 static pthread_rwlock_t hosts_lock=PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t cache_lock=PTHREAD_MUTEX_INITIALIZER;
 /* Guarded by cache_lock; allocated only after errors on an applied AI route. */
 static struct ai_failures *ai_failures[DNS_AI_PROFILE_COUNT];
+static struct ai_runtime circuits[DNS_AI_PROFILE_COUNT];
+/* Per-profile, process-lifetime counters; never retain client names here. */
+static struct ai_stats {
+    uint64_t transport, refused, servfail, protected_dns, standby, stale, exhausted, service, skipped;
+    uint64_t wake_ms;
+} ai_stats[DNS_AI_PROFILE_COUNT];
 static pthread_mutex_t telemetry_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t health_lock=PTHREAD_MUTEX_INITIALIZER;
 static void signal_handler(int signal) {
@@ -67,6 +74,9 @@ struct configuration {
     struct dns_cache cache;
     size_t cache_size;
     struct telemetry *telemetry; /* Owned by the root configuration. */
+    const char *ai_note;
+    const char *ptr_cache;
+    bool ai_request;
     const char *last_path, *last_rule, *last_source, *last_group, *last_upstream;
     char rule_copy[DNS_MAX_NAME],source_copy[256],group_copy[256],exclusion_copy[DNS_MAX_NAME];
     uint64_t generation;
@@ -299,8 +309,56 @@ static void apply_ai_state(struct host_table *hosts, J *state, bool load_routes)
         J *row = m_get(state, key);
         const char *endpoint = m_str(row, "url");
         if (load_routes && m_ai_route(endpoint, i)) hosts->ai_routes[i] = strdup(endpoint);
-        if (hosts->ai_routes[i] && !strcmp(endpoint, hosts->ai_routes[i]))
+        if (hosts->ai_routes[i] && !strcmp(endpoint, hosts->ai_routes[i])) {
+            bool was_down=hosts->ai_service_failed[i];
             hosts->ai_service_failed[i] = m_ai_service_failed(row);
+            int64_t verified=m_int(m_get(row,"probe"),"at");
+            J *urls=m_get(row,"standby_urls");
+            bool multi=json_object_is_type(urls,json_type_array);
+            time_t now=time(NULL);
+            char *copies[AI_STANDBYS]={0};
+            int64_t expires[AI_STANDBYS]={0};
+            struct ai_circuit saved[AI_STANDBYS]={0};
+            for (unsigned j=0;j<AI_STANDBYS;j++) {
+                J *value=multi ? json_object_array_get_idx(urls,j) : NULL;
+                const char *url=multi ? (json_object_is_type(value,json_type_string) ?
+                    json_object_get_string(value) : "") : j ? "" : m_str(row,"standby_url");
+                int64_t until=m_ai_spare_until(row,url,i,now);
+                if (until<=now) continue;
+                bool duplicate=false;
+                for (unsigned k=0;k<j;k++) if (copies[k] && !strcmp(copies[k],url)) duplicate=true;
+                if (!duplicate && (copies[j]=strdup(url))) expires[j]=until;
+            }
+            if (!load_routes) {
+                pthread_mutex_lock(&cache_lock);
+                struct ai_runtime *live=&circuits[i];
+                bool changed=was_down!=hosts->ai_service_failed[i];
+                if (!was_down && hosts->ai_service_failed[i]) ai_stats[i].service++;
+                for (unsigned j=0;j<AI_STANDBYS;j++) {
+                    if (expires[j]!=hosts->ai_standby_until[i][j] ||
+                        (copies[j] && (!hosts->ai_standby[i][j] || strcmp(copies[j],hosts->ai_standby[i][j]))))
+                        changed=true;
+                    for (unsigned k=0;k<AI_STANDBYS;k++)
+                        if (copies[j] && hosts->ai_standby[i][k] && !strcmp(copies[j],hosts->ai_standby[i][k]) &&
+                            expires[j]<=hosts->ai_standby_until[i][k]) saved[j]=live->reserve[k];
+                }
+                memcpy(live->reserve,saved,sizeof(saved));
+                if (!strcmp(m_str(row,"phase"),"ready") && !hosts->ai_service_failed[i] &&
+                    (was_down || verified>hosts->ai_verified[i])) {
+                    live->primary=(struct ai_circuit){0};
+                    live->retry_at=0;
+                    changed=true;
+                }
+                if (changed) live->revision++;
+                pthread_mutex_unlock(&cache_lock);
+            }
+            for (unsigned j=0;j<AI_STANDBYS;j++) {
+                free(hosts->ai_standby[i][j]);
+                hosts->ai_standby[i][j]=copies[j];
+                hosts->ai_standby_until[i][j]=expires[j];
+            }
+            hosts->ai_verified[i]=verified;
+        }
     }
 }
 static void load_ai_routes(const char *hosts_path, struct host_table *hosts) {
@@ -359,6 +417,50 @@ static int update_group_servers(struct configuration *c,const struct host_table 
     return changed;
 }
 
+/* Only the main loop publishes group servers. Borrow immutable HOSTS metadata,
+ * stage replacement URLs, then invalidate only the owners that changed. */
+static int refresh_ai_routes(struct configuration *c,struct host_table *hosts) {
+    J *state=read_ai_state(c->hosts);
+    if (!json_object_is_type(state,json_type_object)) {
+        if (state) json_object_put(state);
+        return -1;
+    }
+    int result=0;
+    pthread_rwlock_wrlock(&hosts_lock);
+    struct host_table view=*hosts;
+    bool changed=false;
+    for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+        if (!dns_ai_profiles_have(hosts->ai_profiles,i)) continue;
+        char key[12];
+        snprintf(key,sizeof(key),"%u",i);
+        const char *url=m_str(m_get(state,key),"url");
+        if (!m_ai_route(url,i) || (hosts->ai_routes[i] && !strcmp(hosts->ai_routes[i],url))) continue;
+        view.ai_routes[i]=strdup(url);
+        if (!view.ai_routes[i]) { result=-1; break; }
+        changed=true;
+    }
+    if (changed && !result) result=update_group_servers(c,&view);
+    pthread_mutex_lock(&cache_lock);
+    for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+        if (view.ai_routes[i]==hosts->ai_routes[i]) continue;
+        if (result<0) { free(view.ai_routes[i]); continue; }
+        free(hosts->ai_routes[i]);
+        hosts->ai_routes[i]=view.ai_routes[i];
+        hosts->ai_service_failed[i]=false;
+        hosts->ai_verified[i]=0;
+        circuits[i]=(struct ai_runtime){0};
+        free(ai_failures[i]); ai_failures[i]=NULL;
+        ai_stats[i].wake_ms=0;
+        cache_clear_ai(&c->cache,i);
+    }
+    if (changed && result>=0) c->generation++;
+    pthread_mutex_unlock(&cache_lock);
+    if (result>=0) apply_ai_state(hosts,state,false);
+    pthread_rwlock_unlock(&hosts_lock);
+    json_object_put(state);
+    return result;
+}
+
 static void record_health(struct upstream_health *target,const struct upstream_health *sample) {
     target->checked=sample->checked;
     target->latency_ms=sample->latency_ms;
@@ -366,6 +468,7 @@ static void record_health(struct upstream_health *target,const struct upstream_h
     target->failed=sample->failed;
     target->timed_out=sample->timed_out;
     target->certificate_error=sample->certificate_error;
+    target->tls_error=sample->tls_error;
     target->timeouts+=sample->timed_out;
     target->reused=sample->reused;
     target->connected=sample->connected;
@@ -373,7 +476,36 @@ static void record_health(struct upstream_health *target,const struct upstream_h
     if (sample->failed) { target->failures++; target->last_failure=sample->last_failure; }
     else target->last_success=sample->last_success;
 }
+/* Keep the most recent probe failure across successful client requests.
+ * The service log gets one line per incident, independent of query logging. */
+static bool record_probe(struct upstream_health *target,const struct upstream_health *sample) {
+    const struct tls_failure *last=&target->probe_error,*f=&sample->tls_error;
+    bool changed=!target->probe_error_active || last->code!=f->code || last->verify!=f->verify ||
+        last->system!=f->system || last->category!=f->category || last->alert!=f->alert ||
+        last->stage!=f->stage;
+    target->probe_error_active=f->stage!=NULL;
+    if (!f->stage) return false;
+    target->probe_error=*f;
+    target->probe_error_at=sample->checked;
+    return changed;
+}
+
+static void log_probe(const struct upstream *server,const char *pool,size_t index) {
+    char text[512];
+    const char *protocol=server->protocol==DNS_DOT ? "DoT" : server->protocol==DNS_DOH ? "DoH" :
+                         server->protocol==DNS_DOQ ? "DoQ" : "DoH3";
+    /* A Gateway hostname and a DoH path can contain personal identifiers. */
+    fprintf(stderr,"SmartDNS probe %s[%zu] %s host=%s port=%s: %s\n",pool,index+1,protocol,
+            !strcmp(pool,"gateway") ? "<private>" : server->host,server->port,
+            tls_failure_text(&server->health.tls_error,text,sizeof(text)));
+}
+
 enum { GROUP_DEFERRED = -2, GROUP_CLIENT_TIMEOUT_MS = 4000 };
+
+/* Reserve 50 ms for wakeup, serialization and delivery within the 750 ms budget. */
+static uint64_t ai_client_deadline(uint64_t started) {
+    return started+AI_RECOVERY_CLIENT_MS-50;
+}
 
 static const char *exchange_error(int result,const uint8_t *answer) {
     if (result==UPSTREAM_DNS_ERROR) return (dns_u16(answer+2)&15)==5 ? "REFUSED" : "SERVFAIL";
@@ -384,7 +516,7 @@ static const char *exchange_error(int result,const uint8_t *answer) {
  * The table can be replaced during I/O; never keep an entry pointer across it. */
 static int group_server_exchange(struct configuration *c,struct upstream *server,uint64_t revision,
                                  uint8_t *query,size_t size,uint8_t *answer,size_t *length,uint64_t deadline,
-                                 uint64_t *resume_at,bool service_failed) {
+                                 uint64_t *resume_at,bool service_failed,bool sole_recovery) {
     struct configuration *root=shared_config(c);
     char key[2048];
     server_key(server,key);
@@ -398,8 +530,9 @@ static int group_server_exchange(struct configuration *c,struct upstream *server
     /* A scheduled AI probe gets the full transport budget, even during backoff.
      * Live AI queries never queue behind it or another recovery owner. */
     bool ai=server->public_only;
+    bool retry_timeout=sole_recovery && ai && entry && entry->status.timed_out;
     if (entry && entry->retry_after>now &&
-        (!revision || !ai || entry->retry_after==UINT64_MAX)) {
+        ((!revision && !retry_timeout) || !ai || entry->retry_after==UINT64_MAX)) {
         if (resume_at && !ai && entry->wait_on_timeout) {
             uint64_t ready=entry->retry_after==UINT64_MAX ? now+100 : entry->retry_after;
             *resume_at=ready<deadline ? ready : deadline;
@@ -419,6 +552,8 @@ static int group_server_exchange(struct configuration *c,struct upstream *server
     struct bootstrap_servers boot={c->bootstrap_addresses,c->bootstrap_count};
     int result=upstream_exchange(server,&boot,*c->cafile ? c->cafile : NULL,
                                  query,size,answer,length,deadline);
+    bool report=false;
+    size_t index=0;
     pthread_mutex_lock(&health_lock);
     entry=find_group_server(root->group_servers,root->group_server_count,key);
     if (entry && entry->instance==instance && service_budget_only && result &&
@@ -433,6 +568,10 @@ static int group_server_exchange(struct configuration *c,struct upstream *server
         bool previous_failure=entry->status.failed;
         bool repeated_timeout=entry->status.timed_out && server->health.timed_out;
         record_health(&entry->status,&server->health);
+        if (revision) {
+            index=(size_t)(entry-root->group_servers);
+            report=record_probe(&entry->status,&server->health);
+        }
         if (recovery || !entry->retry_after) {
             if (!result || result==UPSTREAM_DNS_ERROR) {
                 entry->retry_after=0;
@@ -448,6 +587,7 @@ static int group_server_exchange(struct configuration *c,struct upstream *server
         }
     }
     pthread_mutex_unlock(&health_lock);
+    if (report) log_probe(server,"group",index);
     return result;
 }
 
@@ -463,11 +603,25 @@ static void select_server(struct configuration *root,unsigned pool,size_t measur
     upstream_select(&root->choices[pool],servers,count,measured,now);
 }
 
-static int group_exchange(struct configuration *c, struct upstream *servers, size_t count, size_t only,
+/* Queue time, all pools and any DS checks share one client budget. */
+enum {
+    PTR_CLIENT_MS=1500, NORMAL_CLIENT_MS=3000, REPLY_MARGIN_MS=50,
+    PTR_ATTEMPTS=3, NORMAL_ATTEMPTS=4
+};
+struct profile_request {
+    size_t remaining;
+    /* An unexplained SERVFAIL may be a DNSSEC rejection. Keep the reply
+     * across pools until a trusted resolver authenticates an alternative. */
+    unsigned probes;
+    uint8_t *packet;
+    size_t size;
+    const char *path, *upstream;
+};
+static int group_exchange(struct profile_request *pending, struct configuration *c,
+                          struct upstream *servers, size_t count, size_t only, size_t leave,
                           uint8_t *query, size_t size, uint8_t *answer, size_t *length) {
     struct bootstrap_servers boot={c->bootstrap_addresses,c->bootstrap_count};
-    uint64_t deadline=dns_now_ms()+4000;
-    if (c->request_deadline && deadline>c->request_deadline) deadline=c->request_deadline;
+    uint64_t deadline=c->request_deadline;
     size_t order[64];
     struct configuration *shared=shared_config(c);
     unsigned pool=servers==c->upstreams ? 0 : servers==c->fallbacks ? 1 : 2;
@@ -493,17 +647,37 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
         count=1;
     }
     int result=-1;
-    for (size_t position=0;position<count && dns_now_ms()<deadline;position++) {
+    for (size_t position=0;position<count && pending->remaining>leave;position++) {
+        uint64_t now=dns_now_ms();
+        if (now>=deadline) break;
         size_t i=order[position];
-        uint64_t attempt_deadline=deadline;
-        if (position+1<count && deadline>dns_now_ms()+2000) attempt_deadline=dns_now_ms()+2000;
+        /* Recompute after each attempt so a quick refusal leaves more time
+         * for the next endpoint. Never restart the clock on pool changes. */
+        uint64_t attempt_deadline=now+(deadline-now)/pending->remaining;
+        if (attempt_deadline<=now) break;
+        pending->remaining--;
+        uint8_t flags=query[3];
+        if (pending->packet) query[3]|=0x20; /* RFC 6840 section 5.7 */
         result=upstream_exchange(&servers[i],&boot,*c->cafile ? c->cafile : NULL,
                                      query,size,answer,length,attempt_deadline);
+        query[3]=flags;
+        bool unverified=false;
+        if (!result && pending->packet) {
+            unsigned reply=dns_u16(answer+2), code=reply&15;
+            unverified=(reply&0x0210) || (code!=0 && code!=3);
+            if (!unverified && !(reply&0x20))
+                unverified=!dns_unsigned_reply(&servers[i],&boot,*c->cafile ? c->cafile : NULL,
+                                               answer,*length,&pending->probes,attempt_deadline);
+            if (!(flags&0x20)) answer[3]&=~0x20;
+        }
         if (c->attempts) {
             struct json_object *attempt=json_object_new_object();
             json_string(attempt,"server",servers[i].url);
-            json_string(attempt,"state",result ? "error" : "success");
-            json_string(attempt,"error",exchange_error(result,answer));
+            json_string(attempt,"state",result || unverified ? "error" : "success");
+            char text[512];
+            json_string(attempt,"error",unverified ? "DNSSEC not confirmed" :
+                        servers[i].health.tls_error.stage ? tls_failure_text(&servers[i].health.tls_error,text,sizeof(text)) :
+                        exchange_error(result,answer));
             json_number(attempt,"milliseconds",servers[i].health.latency_ms);
             json_object_array_add(c->attempts,attempt);
         }
@@ -514,11 +688,22 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
             pthread_mutex_unlock(&health_lock);
         }
         c->last_upstream=servers[i].url;
-        /* Preserve the original rejection unless the client opted out of
-         * validation or the resolver reported a temporary cause. */
-        if (result==UPSTREAM_DNS_ERROR && (dns_u16(answer+2)&15)==2 &&
-            !(dns_u16(query+2)&0x0010) && !dns_temporary_error(answer,*length))
-            return 0;
+        if (unverified) {
+            result=UPSTREAM_DNS_ERROR;
+            continue;
+        }
+        if (result==UPSTREAM_DNS_ERROR && (dns_u16(answer+2)&15)==2 && !(flags&0x10)) {
+            enum dns_failure_kind kind=dns_classify_servfail(answer,*length);
+            if (kind==DNS_FAILURE_STOP) return 0;
+            if (kind==DNS_FAILURE_OPAQUE && !pending->packet) {
+                pending->packet=malloc(*length);
+                if (!pending->packet) return 0;
+                memcpy(pending->packet,answer,*length);
+                pending->size=*length;
+                pending->path=c->last_path;
+                pending->upstream=c->last_upstream;
+            }
+        }
         if (!result) break;
     }
     return result;
@@ -527,7 +712,8 @@ static int group_exchange(struct configuration *c, struct upstream *servers, siz
 /* A failed exchange for one name isn't enough to pause a profile while it
  * still has untried or working endpoints. A valid negative DNS reply counts
  * as a working transport. Group routes, HOSTS and cache use separate paths. */
-static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,uint8_t *answer,size_t *length) {
+static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,uint8_t *answer,size_t *length,
+                            bool ptr) {
     struct configuration *root=shared_config(c);
     bool ordinary=!c->gateway_mode || c->gateway_fallback;
     struct {
@@ -571,6 +757,9 @@ static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,u
     pthread_mutex_unlock(&health_lock);
 
     int result=-1;
+    size_t available=pools[0].count+pools[1].count+pools[2].count;
+    size_t limit=recovering ? 1 : ptr ? PTR_ATTEMPTS : NORMAL_ATTEMPTS;
+    struct profile_request pending={.remaining=available<limit ? available : limit};
     for (size_t position=0;position<3;position++) {
         size_t i=order[position];
         if (recovering && slot>=pools[i].count) {
@@ -578,9 +767,27 @@ static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,u
             continue;
         }
         if (!pools[i].count) continue;
+        if (!pending.remaining || dns_now_ms()>=c->request_deadline) break;
+        /* Even a long primary list must leave a chance for the reserve.
+         * A recovery probe deliberately contacts just one endpoint. */
+        size_t leave=0;
+        if (!recovering)
+            for (size_t j=position+1;j<3;j++)
+                if (pools[order[j]].count) leave++;
         c->last_path=pools[i].path;
-        result=group_exchange(c,pools[i].local,pools[i].count,recovering ? slot : SIZE_MAX,query,size,answer,length);
+        result=group_exchange(&pending,c,pools[i].local,pools[i].count,recovering ? slot : SIZE_MAX,
+                              leave,query,size,answer,length);
         if (!result || recovering) break;
+    }
+    if (pending.packet) {
+        if (result) {
+            memcpy(answer,pending.packet,pending.size);
+            *length=pending.size;
+            c->last_path=pending.path;
+            c->last_upstream=pending.upstream;
+            result=0;
+        }
+        free(pending.packet);
     }
     pthread_mutex_lock(&health_lock);
     if (recovering) root->recovery_inflight=false;
@@ -601,55 +808,379 @@ static int profile_exchange(struct configuration *c,uint8_t *query,size_t size,u
     pthread_mutex_unlock(&health_lock);
     return result==UPSTREAM_DNS_ERROR ? 0 : result;
 }
+/* A DNS-AI connection has exactly one owner. Only idle sessions are shared.
+ * Keep at most one per endpoint, including sessions from scheduled probes.
+ * Never do network I/O or release a TLS/QUIC session under the pool lock. */
+enum { AI_NORMAL_SLOTS=4, AI_IDLE_SLOTS=AI_NORMAL_SLOTS+DNS_AI_SERVICE_COUNT };
+struct spare_slot { char url[251]; uint64_t retry_at; };
+static struct spare_slot spares[DNS_AI_SERVICE_COUNT];
+static struct upstream *ai_idle[AI_IDLE_SLOTS];
+static pthread_mutex_t idle_lock=PTHREAD_MUTEX_INITIALIZER;
+
+static void dispose_route(struct upstream *s) {
+    if (s) { upstream_free(s); free(s); }
+}
+static struct upstream *take_route(const char *url) {
+    struct upstream *s=NULL;
+    pthread_mutex_lock(&idle_lock);
+    for (unsigned i=0;i<AI_IDLE_SLOTS;i++) {
+        if (ai_idle[i] && !strcmp(ai_idle[i]->url,url)) {
+            s=ai_idle[i]; ai_idle[i]=NULL;
+            if (i>=AI_NORMAL_SLOTS) {
+                struct spare_slot *slot=&spares[i-AI_NORMAL_SLOTS];
+                uint64_t busy=dns_now_ms()+AI_RECOVERY_CLIENT_MS;
+                if (slot->retry_at<busy) slot->retry_at=busy;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&idle_lock);
+    return s;
+}
+static void return_route(struct upstream *s) {
+    if (!s->tls && !s->quic) { dispose_route(s); return; }
+    pthread_mutex_lock(&idle_lock);
+    unsigned slot=0;
+    for (unsigned i=0;i<AI_NORMAL_SLOTS;i++) {
+        if (ai_idle[i] && !strcmp(ai_idle[i]->url,s->url)) { slot=i; break; }
+        if (!ai_idle[i] || (ai_idle[slot] && ai_idle[i]->last_used<ai_idle[slot]->last_used)) slot=i;
+    }
+    for (unsigned i=0;i<DNS_AI_SERVICE_COUNT;i++) {
+        if (!strcmp(spares[i].url,s->url)) {
+            slot=AI_NORMAL_SLOTS+i;
+            s->short_idle=false;
+            break;
+        }
+    }
+    struct upstream *old=ai_idle[slot];
+    ai_idle[slot]=s;
+    pthread_mutex_unlock(&idle_lock);
+    dispose_route(old);
+}
+static void maintain_routes(bool shutdown_pool) {
+    uint64_t now=dns_now_ms();
+    for (unsigned i=0;i<AI_IDLE_SLOTS;i++) {
+        pthread_mutex_lock(&idle_lock);
+        struct upstream *s=ai_idle[i];
+        bool expired=s && (shutdown_pool || now>s->last_used+(s->short_idle ? 12000U : 90000U));
+        if (s && (expired || s->quic)) ai_idle[i]=NULL;
+        else s=NULL;
+        pthread_mutex_unlock(&idle_lock);
+        if (!s) continue;
+        if (expired) dispose_route(s);
+        else { quic_maintain(s); return_route(s); }
+    }
+}
+
+/* One verified spare per profile. Several profiles may share it. The
+ * worker takes a copy because /ai-health can replace the strings during I/O. */
+struct spare_list {
+    char url[DNS_AI_SERVICE_COUNT][251];
+    unsigned count;
+};
+static void list_spares(const struct host_table *hosts,struct spare_list *list) {
+    list->count=0;
+    pthread_rwlock_rdlock(&hosts_lock);
+    pthread_mutex_lock(&cache_lock);
+    time_t wall=time(NULL);
+    uint64_t now=dns_now_ms();
+    for (unsigned i=1;i<DNS_AI_PROFILE_COUNT && list->count<DNS_AI_SERVICE_COUNT;i++) {
+        if (!hosts->ai_routes[i]) continue;
+        for (unsigned j=0;j<AI_STANDBYS;j++) {
+            const char *url=hosts->ai_standby[i][j];
+            if (!url || hosts->ai_standby_until[i][j]<=wall || ai_blocked(&circuits[i].reserve[j],now))
+                continue;
+            unsigned k=0;
+            while (k<list->count && strcmp(list->url[k],url)) k++;
+            if (k==list->count && strlen(url)<sizeof(list->url[0]))
+                strcpy(list->url[list->count++],url);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cache_lock);
+    pthread_rwlock_unlock(&hosts_lock);
+}
+
+/* Only worker 3 prepares spares, and only when its work queue is empty.
+ * No DNS/cache/queue lock is held for network operations. */
+static void prepare_spare(struct configuration *config,const struct host_table *hosts,uint8_t *answer) {
+    struct spare_list list;
+    list_spares(hosts,&list);
+    struct upstream *discard[DNS_AI_SERVICE_COUNT]={0};
+    uint64_t now=dns_now_ms();
+    unsigned pick=AI_IDLE_SLOTS;
+    char target[251]="";
+    pthread_mutex_lock(&idle_lock);
+    for (unsigned i=AI_NORMAL_SLOTS;i<AI_IDLE_SLOTS;i++) {
+        unsigned k=0;
+        while (k<list.count && strcmp(spares[i-AI_NORMAL_SLOTS].url,list.url[k])) k++;
+        if (k==list.count) {
+            discard[i-AI_NORMAL_SLOTS]=ai_idle[i];
+            ai_idle[i]=NULL;
+            spares[i-AI_NORMAL_SLOTS]=(struct spare_slot){0};
+        }
+    }
+    for (unsigned k=0;k<list.count;k++) {
+        unsigned slot=0;
+        while (slot<DNS_AI_SERVICE_COUNT && strcmp(spares[slot].url,list.url[k])) slot++;
+        if (slot==DNS_AI_SERVICE_COUNT) {
+            slot=0;
+            while (slot<DNS_AI_SERVICE_COUNT && *spares[slot].url) slot++;
+            if (slot==DNS_AI_SERVICE_COUNT) break;
+            strcpy(spares[slot].url,list.url[k]);
+            for (unsigned j=0;j<AI_NORMAL_SLOTS;j++) {
+                if (ai_idle[j] && !strcmp(ai_idle[j]->url,list.url[k])) {
+                    ai_idle[j]->short_idle=false;
+                    ai_idle[AI_NORMAL_SLOTS+slot]=ai_idle[j];
+                    ai_idle[j]=NULL;
+                    break;
+                }
+            }
+        }
+        unsigned i=AI_NORMAL_SLOTS+slot;
+        if (pick==AI_IDLE_SLOTS && !ai_idle[i] && now>=spares[slot].retry_at) {
+            pick=i;
+            strcpy(target,list.url[k]);
+            spares[slot].retry_at=now+30000;
+        }
+    }
+    pthread_mutex_unlock(&idle_lock);
+    for (unsigned i=0;i<DNS_AI_SERVICE_COUNT;i++) dispose_route(discard[i]);
+    if (pick==AI_IDLE_SLOTS || stopping) return;
+
+    struct upstream *s=malloc(sizeof(*s));
+    if (!s || upstream_init(s,target)) { free(s); return; }
+    s->public_only=true;
+    uint8_t question[512];
+    size_t size=dns_make_question(question,"example.com",1,0),length=0;
+    struct bootstrap_servers boot={config->bootstrap_addresses,config->bootstrap_count};
+    /* Optional setup can outlast a client, but must not occupy the fourth
+     * worker for a full scheduled-probe timeout when a standby is unreachable. */
+    int rc=upstream_exchange(s,&boot,*config->cafile ? config->cafile : NULL,
+                             question,size,answer,&length,dns_now_ms()+2*AI_RECOVERY_CLIENT_MS);
+    if (!rc && !stopping && (s->tls || s->quic) && !(answer[3]&15)) {
+        list_spares(hosts,&list);
+        for (unsigned k=0;k<list.count;k++) {
+            if (strcmp(target,list.url[k])) continue;
+            pthread_mutex_lock(&idle_lock);
+            if (!ai_idle[pick]) { ai_idle[pick]=s; s=NULL; }
+            pthread_mutex_unlock(&idle_lock);
+            break;
+        }
+    }
+    dispose_route(s);
+}
+
 static int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query,
                           size_t size, uint8_t *answer, size_t *length, bool public_only,
-                          uint64_t deadline,uint64_t *resume_at,bool service_failed) {
-    struct upstream *server = c->route_server;
+                          uint64_t deadline,uint64_t *resume_at,bool service_failed,bool sole_recovery) {
+    struct upstream *server = public_only ? take_route(endpoint) : c->route_server;
+    c->last_upstream="";
     if (!server || strcmp(server->url, endpoint) || server->public_only != public_only) {
         if (!server) {
             server = malloc(sizeof(*server));
             if (!server) return -1;
-            c->route_server = server;
+            if (!public_only) c->route_server = server;
         } else {
             upstream_free(server);
         }
         if (upstream_init(server, endpoint)) {
             free(server);
-            c->route_server = NULL;
+            if (!public_only) c->route_server = NULL;
             return -1;
         }
         server->short_idle = true;
         server->public_only = public_only;
     }
-    c->last_upstream = server->url;
-    int result = group_server_exchange(c,server,0,query,size,answer,length,deadline,resume_at,service_failed);
-    if (result==GROUP_DEFERRED) return result;
+    snprintf(c->upstream_copy,sizeof(c->upstream_copy),"%s",server->url);
+    c->last_upstream=c->upstream_copy;
+    int result = group_server_exchange(c,server,0,query,size,answer,length,deadline,resume_at,service_failed,sole_recovery);
+    if (result==GROUP_DEFERRED) {
+        if (public_only) return_route(server);
+        return result;
+    }
     if (c->attempts) {
         struct json_object *attempt = json_object_new_object();
         json_string(attempt, "server", server->url);
         json_string(attempt, "state", result ? "error" : "success");
-        json_string(attempt, "error", exchange_error(result,answer));
+        char text[512];
+        json_string(attempt,"error",server->health.tls_error.stage ?
+                    tls_failure_text(&server->health.tls_error,text,sizeof(text)) : exchange_error(result,answer));
         json_number(attempt, "milliseconds", server->health.latency_ms);
+        if (public_only && result) {
+            json_number(attempt,"connect_ms",server->health.connect_ms);
+            json_string(attempt,"failure",server->health.certificate_error ? "certificate" :
+                        result==UPSTREAM_DNS_ERROR ? "dns" :
+                        server->health.timed_out ? "timeout" : "transport");
+        }
         json_object_array_add(c->attempts, attempt);
+    }
+    if (public_only) {
+        /* Reserve the longer existing idle window for expensive handshakes.
+         * Fast connections still expire after 12 s. */
+        if (!server->health.reused)
+            server->short_idle=server->health.connect_ms<AI_RECOVERY_CLIENT_MS/2;
+        return_route(server);
     }
     /* Return the assigned resolver's DNS reply to the client and AI monitor. */
     return result==UPSTREAM_DNS_ERROR ? 0 : result;
 }
+/* Run one client exchange per wire question. Followers yield their worker
+ * while the owner is doing I/O, including when a DNS reply has zero TTL. */
+static int wait_for_reply(struct configuration *c,struct dns_flight *f,uint8_t *query,
+                       uint8_t *answer,size_t *length,uint64_t deadline,uint64_t *resume_at) {
+    uint64_t now=dns_now_ms();
+    if (!f->done) {
+        if (now>=deadline) return -1;
+        *resume_at=deadline-now<10 ? deadline : now+10;
+        return GROUP_DEFERRED;
+    }
+    snprintf(c->upstream_copy,sizeof(c->upstream_copy),"%s",f->upstream ? f->upstream : "");
+    c->last_upstream=c->upstream_copy;
+    c->last_path=f->path;
+    c->last_origin=f->origin;
+    if (!f->reply) return -1;
+    memcpy(answer,f->reply,f->length);
+    dns_put16(answer,dns_u16(query));
+    *length=f->length;
+    return 0;
+}
+
+/* A service verdict changes ordering and caps latency; only DNS exchanges
+ * open a transport circuit. Every attempt shares the same absolute deadline. */
+static int ai_exchange(struct configuration *c,unsigned profile,const struct dns_question *q,
+                       const char *primary,char reserve[AI_STANDBYS][251],bool failed,struct ai_runtime state,
+                       uint64_t generation,uint64_t started,uint8_t *query,size_t size,
+                       uint8_t *answer,size_t *length,uint64_t *resume_at) {
+    struct configuration *root=shared_config(c);
+    struct ai_runtime *live=&circuits[profile];
+    struct ai_stats *stats=&ai_stats[profile];
+    uint64_t now=dns_now_ms();
+    bool blocked=ai_blocked(&state.primary,now);
+    bool prefer_spare=failed || ai_unstable(&state.recent,now);
+    bool recovering=prefer_spare || blocked || state.primary.failures>=2;
+    uint64_t deadline=ai_client_deadline(started);
+    unsigned order[AI_STANDBYS+1],count=0;
+    if (!prefer_spare && !blocked) order[count++]=0;
+    for (unsigned j=0;j<AI_STANDBYS;j++)
+        if (*reserve[j] && !ai_blocked(&state.reserve[j],now)) order[count++]=j+1;
+    if (prefer_spare && !blocked) order[count++]=0;
+    bool owner=false;
+    if (!count && resume_at && now<deadline) {
+        /* One live recovery owner per profile, even during a client retry storm. */
+        pthread_mutex_lock(&cache_lock);
+        if (root->generation==generation && live->revision==state.revision && now>=live->retry_at) {
+            live->retry_at=deadline;
+            owner=true;
+            order[count++]=0;
+        }
+        pthread_mutex_unlock(&cache_lock);
+    }
+    bool skipped=!count;
+    bool refused=false;
+    uint64_t claim=deadline;
+    for (unsigned pos=0;pos<count;pos++) {
+        now=dns_now_ms();
+        if (now>=deadline) break;
+        unsigned slot=order[pos];
+        const char *url=slot ? reserve[slot-1] : primary;
+        /* A silent first endpoint must leave time for a verified spare. */
+        uint64_t attempt=pos+1<count ? now+(deadline-now+1)/2 : deadline;
+        int result=route_exchange(c,url,query,size,answer,length,true,attempt,resume_at,recovering,owner);
+        if (result==GROUP_DEFERRED) {
+            /* The shared transport may already be paused by another profile.
+             * Try this profile's own reserves within the original time limit. */
+            recovering=true;
+            skipped=pos+1==count;
+            continue;
+        }
+        int code=result ? -1 : answer[3]&15;
+        bool ok=code==0 || code==3;
+        bool protected_failure=code==2 && dns_classify_servfail(answer,*length)!=DNS_FAILURE_TEMPORARY;
+        pthread_mutex_lock(&cache_lock);
+        bool current=root->generation==generation && live->revision==state.revision;
+        if (current && resume_at) {
+            /* The request already paid the timeout. Only rapid failures need
+             * a short quiet period, and never reserve a slot for deferred I/O. */
+            if (owner && live->retry_at==claim)
+                live->retry_at=dns_now_ms()-now<200 ? now+200 : 0;
+            struct ai_circuit *circuit=slot ? &live->reserve[slot-1] : &live->primary;
+            if (ok) {
+                *circuit=(struct ai_circuit){0};
+                if (slot) stats->standby++;
+                else live->retry_at=0;
+            } else if (protected_failure) stats->protected_dns++;
+            else {
+                if (result) stats->transport++;
+                if (code==5) stats->refused++;
+                if (code==2) stats->servfail++;
+                ai_outcome(circuit,false,dns_now_ms());
+            }
+            if (!slot && (ok || result || code==5 || (code==2 && !protected_failure)))
+                ai_sample(&live->recent,ok,dns_now_ms());
+            if (!slot) ai_note_reply(&ai_failures[profile],q,code,dns_now_ms());
+        }
+        pthread_mutex_unlock(&cache_lock);
+        /* Fail over this question independently of the persistent circuit.
+         * A signed or ambiguous SERVFAIL must never be bypassed. */
+        if (ok || !current || protected_failure || (!result && code!=5 && code!=2)) return result;
+        if (code==5) refused=true;
+        if (pos+1==count) {
+            if (result && refused) break;
+            return result;
+        }
+        recovering=true;
+    }
+    if (resume_at && skipped) {
+        c->ai_note=!count ? "profile_pause" : "endpoint_pause";
+        pthread_mutex_lock(&cache_lock);
+        if (root->generation==generation && live->revision==state.revision) {
+            if (owner && live->retry_at==claim) live->retry_at=0;
+            stats->skipped++;
+            stats->wake_ms=dns_now_ms();
+        }
+        pthread_mutex_unlock(&cache_lock);
+    }
+    if (refused) {
+        /* Do not turn a policy refusal into an eligible stale cache hit if
+         * the following endpoint timed out. */
+        memcpy(answer,query,q->end);
+        dns_put16(answer+2,0x8085|(dns_u16(query+2)&0x0110));
+        memset(answer+6,0,6);
+        *length=q->end;
+        return 0;
+    }
+    return -1;
+}
+static bool temporary_reply(const uint8_t *answer,size_t length) {
+    return (answer[3]&15)==2 && dns_classify_servfail(answer,length)==DNS_FAILURE_TEMPORARY;
+}
+/* The cache lives only in this process. A wall clock correction must never
+ * turn a valid hit into a network request or change its remaining TTL. */
+static time_t cache_now(void) {
+    return (time_t)(dns_now_ms()/1000);
+}
 static int resolve(struct configuration *c, struct host_table *hosts,
                    uint8_t *query, size_t size, uint8_t *answer, size_t capacity, size_t *length,
-                   uint64_t started,uint64_t *resume_at,bool trace) {
+                   uint64_t started,uint64_t *resume_at,bool trace,struct dns_flight **waiting) {
     const char *rule, *excluded;
-    c->request_deadline=dns_now_ms()+DNS_REQUEST_TIMEOUT_MS;
     if (c->attempts) json_object_put(c->attempts);
     c->attempts=trace ? json_object_new_array() : NULL;
     struct configuration *shared=shared_config(c);
     c->last_path=c->gateway_mode ? "gateway" : "upstream";
     c->last_rule=c->last_source=c->last_group=c->last_upstream="";
     c->last_origin="";
+    c->ai_note=NULL;
+    c->ptr_cache=NULL;
+    c->ai_request=false;
     c->exclusion_copy[0]=0;
     struct dns_question parsed;
     if (dns_question(query,size,&parsed) || dns_validate(query,size) || (dns_u16(query+2)&0xf800)) return -1;
+    if (!started) started=dns_now_ms();
+    c->request_deadline=started+(parsed.type==12 ? PTR_CLIENT_MS : NORMAL_CLIENT_MS)-REPLY_MARGIN_MS;
     char endpoint[sizeof(c->upstream_copy)] = "";
+    char reserve[AI_STANDBYS][251] = {{0}};
+    struct dns_flight *owner=NULL;
     bool group_route = false;
     unsigned ai_profile = 0;
     bool service_failed = false;
@@ -691,7 +1222,11 @@ static int resolve(struct configuration *c, struct host_table *hosts,
             group_route = true;
             const char *profile = hosts_metadata(hosts, group, 'a');
             if (profile) ai_profile = dns_ai_profile(profile);
+            c->ai_request=ai_profile!=0;
             service_failed = hosts->ai_service_failed[ai_profile];
+            if (ai_profile) for (unsigned j=0;j<AI_STANDBYS;j++)
+                if (hosts->ai_standby[ai_profile][j] && hosts->ai_standby_until[ai_profile][j]>time(NULL))
+                    snprintf(reserve[j],sizeof(reserve[j]),"%s",hosts->ai_standby[ai_profile][j]);
             snprintf(endpoint, sizeof(endpoint), "%s", url);
             snprintf(c->group_copy, sizeof(c->group_copy), "%s", group);
             c->last_group = c->group_copy;
@@ -699,12 +1234,58 @@ static int resolve(struct configuration *c, struct host_table *hosts,
     }
     pthread_mutex_lock(&cache_lock);
     uint64_t generation=shared->generation;
-    int cached=cache_get(&shared->cache,query,size,answer,length,time(NULL));
+    struct ai_runtime state=circuits[ai_profile];
+    const char *upstream;
+    int cached=cache_client_reply(&shared->cache,&parsed,query,size,answer,length,cache_now(),
+                                  &c->last_origin,&upstream);
     if (cached) {
-        const char *upstream;
-        cache_get_trace(&shared->cache,query,size,&c->last_origin,&upstream);
         snprintf(c->upstream_copy,sizeof(c->upstream_copy),"%s",upstream);
         c->last_upstream=c->upstream_copy;
+    }
+    /* A transport variant waits for the owner's failure marker only.
+     * Never copy another client's cookie, question or positive response. */
+    if (waiting && *waiting && ((*waiting)->generation!=generation || (*waiting)->profile!=ai_profile ||
+        ((*waiting)->ptr_key_size && !flight_exact(*waiting,query,size)))) {
+        flight_release(*waiting);
+        *waiting=NULL;
+    }
+    if (!cached && waiting && *waiting && !ai_profile) {
+        int rc=wait_for_reply(c,*waiting,query,answer,length,c->request_deadline,resume_at);
+        pthread_mutex_unlock(&cache_lock);
+        pthread_rwlock_unlock(&hosts_lock);
+        return rc;
+    }
+    if (!cached && ai_profile && *endpoint && waiting) {
+        /* During a recovery probe, yield the worker rather than failing
+         * every unrelated domain in this profile. Keep the original deadline. */
+        uint64_t now_ms=dns_now_ms();
+        if (!*waiting && ai_blocked(&state.primary,now_ms) && state.retry_at>now_ms &&
+            now_ms+20<ai_client_deadline(started)) {
+            bool spare=false;
+            for (unsigned j=0;j<AI_STANDBYS;j++)
+                if (*reserve[j] && !ai_blocked(&state.reserve[j],now_ms)) spare=true;
+            if (!spare) {
+                *resume_at=now_ms+20;
+                pthread_mutex_unlock(&cache_lock);
+                pthread_rwlock_unlock(&hosts_lock);
+                return GROUP_DEFERRED;
+            }
+        }
+        if (!*waiting) {
+            bool lead;
+            struct dns_flight *f=flight_join(ai_profile,generation,query,size,NULL,0,&lead);
+            if (lead) owner=f;
+            else *waiting=f;
+        }
+        if (*waiting) {
+            c->last_path="group";
+            c->ai_note="coalesced";
+            int rc=wait_for_reply(c,*waiting,query,answer,length,
+                               ai_client_deadline(started),resume_at);
+            pthread_mutex_unlock(&cache_lock);
+            pthread_rwlock_unlock(&hosts_lock);
+            return rc;
+        }
     }
     pthread_mutex_unlock(&cache_lock);
     pthread_rwlock_unlock(&hosts_lock);
@@ -713,25 +1294,70 @@ static int resolve(struct configuration *c, struct host_table *hosts,
     if (group_route) {
         c->last_path = "group";
         if (!*endpoint) return -1;
-        result = route_exchange(c, endpoint, query, size, answer, length, ai_profile != 0,
-                                started + (service_failed ? AI_RECOVERY_CLIENT_MS : GROUP_CLIENT_TIMEOUT_MS),
-                                resume_at,service_failed);
-        if (resume_at && result!=GROUP_DEFERRED && ai_profile && ai_profile < DNS_AI_PROFILE_COUNT) {
-            pthread_mutex_lock(&cache_lock);
-            if (shared->generation == generation)
-                ai_note_reply(&ai_failures[ai_profile], &parsed,
-                              result ? -1 : dns_u16(answer + 2) & 15, dns_now_ms());
-            pthread_mutex_unlock(&cache_lock);
-        }
+        if (ai_profile)
+            result=ai_exchange(c,ai_profile,&parsed,endpoint,reserve,service_failed,state,
+                               generation,started,query,size,answer,length,resume_at);
+        else result=route_exchange(c,endpoint,query,size,answer,length,false,
+                                   parsed.type==12 ? c->request_deadline : started+GROUP_CLIENT_TIMEOUT_MS,
+                                   resume_at,false,false);
         goto done;
     }
-    result=profile_exchange(c,query,size,answer,length);
+    /* Expired queue entries must not trigger transport failure accounting. */
+    if (dns_now_ms()>=c->request_deadline) return -1;
+    result=profile_exchange(c,query,size,answer,length,parsed.type==12);
+    /* Mirror the worker's SERVFAIL only for a real attempted reverse lookup.
+     * Queue expiration, profile backoff and diagnostics never seed the cache. */
+    if (result && parsed.type==12 && resume_at && *c->last_upstream) {
+        memcpy(answer,query,parsed.end);
+        dns_put16(answer+2,0x8082|(dns_u16(query+2)&0x0110));
+        memset(answer+6,0,6);
+        *length=parsed.end;
+        result=0;
+    }
 done:
-    if (!result) {
+    if (!result || ai_profile) {
         pthread_mutex_lock(&cache_lock);
-        if (shared->generation==generation &&
-            cache_store(&shared->cache,query,size,answer,*length,time(NULL),c->max_ttl)>0)
-            cache_set_trace(&shared->cache,query,size,c->last_path,c->last_upstream);
+        if (shared->generation==generation) {
+            time_t now=cache_now();
+            bool temporary=ai_profile && !result && temporary_reply(answer,*length);
+            if (!result && !temporary) {
+                /* A refusal is returned verbatim and cannot refresh a TTL.
+                 * Keep the last good entry for a later transport failure. */
+                if (ai_profile && (answer[3]&15)!=5) cache_forget(&shared->cache,query,size);
+                if (!group_route && parsed.type==12 && resume_at && (answer[3]&15)==2) {
+                    int saved=cache_ptr_failure(&shared->cache,query,size,answer,*length,now,c->max_ttl,c->last_upstream);
+                    if (trace) {
+                        c->ptr_cache=saved==1 ? "stored" : saved==2 ? "already_stored" :
+                            saved<0 ? "no_memory" :
+                            !shared->cache.capacity || !c->max_ttl ? "disabled" :
+                            query[3]&16 ? "cd" :
+                            dns_classify_servfail(answer,*length)==DNS_FAILURE_STOP ? "protected" : "ineligible";
+                    }
+                } else if (cache_store(&shared->cache,query,size,answer,*length,now,c->max_ttl)>0) {
+                    cache_set_trace(&shared->cache,query,size,c->last_path,c->last_upstream);
+                    if (ai_profile) cache_mark_ai(&shared->cache,query,size,ai_profile);
+                }
+            } else if (cache_stale_ai(&shared->cache,query,size,ai_profile,answer,length,now)) {
+                const char *source;
+                cache_get_trace(&shared->cache,query,size,&c->last_origin,&source);
+                snprintf(c->upstream_copy,sizeof(c->upstream_copy),"%s",source);
+                c->last_upstream=c->upstream_copy;
+                c->last_path="cache";
+                if (resume_at) ai_stats[ai_profile].stale++;
+                c->last_origin="stale";
+                result=0;
+            }
+        }
+        if (ai_profile && resume_at && generation==shared->generation &&
+            circuits[ai_profile].revision==state.revision &&
+            (result || (answer[3]&15)==5 ||
+             ((answer[3]&15)==2 && dns_classify_servfail(answer,*length)==DNS_FAILURE_TEMPORARY)) &&
+            (service_failed || ai_blocked(&circuits[ai_profile].primary,dns_now_ms()))) {
+            struct ai_stats *stats=&ai_stats[ai_profile];
+            stats->exhausted++;
+            stats->wake_ms=dns_now_ms();
+        }
+        flight_finish(owner,answer,result ? 0 : *length,c->last_path,c->last_origin,c->last_upstream);
         pthread_mutex_unlock(&cache_lock);
     }
     return result;
@@ -741,6 +1367,9 @@ static void decorate_event(struct json_object *event,struct configuration *c) {
     json_string(event,"profile",c->gateway_mode ? "gateway" : "normal");
     json_string(event,"origin",c->last_origin);
     json_string(event,"exclusion",c->exclusion_copy);
+    if (c->ai_note) json_string(event,"ai_note",c->ai_note);
+    if (c->ptr_cache) json_string(event,"ptr_cache",c->ptr_cache);
+    if (c->ai_request) json_object_object_add(event,"dns_ai",json_object_new_boolean(true));
     json_object_object_add(event,"gateway_local",json_object_new_boolean(c->gateway_local));
     struct json_object *attempts=NULL;
     if (c->attempts && !json_object_deep_copy(c->attempts,&attempts,NULL))
@@ -891,7 +1520,14 @@ static void append_server_health(struct json_object *servers,const char *url,con
     json_timestamp(server,"checked",health->checked);
     json_timestamp(server,"last_success",health->last_success);
     json_timestamp(server,"last_failure",health->last_failure);
-    json_string(server,"last_error",health->certificate_error ? "Ошибка сертификата TLS" :
+    char text[512];
+    if (health->probe_error.stage) {
+        json_string(server,"last_probe_tls_error",tls_failure_text(&health->probe_error,text,sizeof(text)));
+        json_timestamp(server,"last_probe_tls_at",health->probe_error_at);
+        json_object_object_add(server,"probe_tls_failed",json_object_new_boolean(health->probe_error_active));
+    }
+    json_string(server,"last_error",health->tls_error.stage ? tls_failure_text(&health->tls_error,text,sizeof(text)) :
+                health->certificate_error ? "Ошибка сертификата TLS" :
                 health->timed_out ? "Тайм-аут DNS" : health->failed ? "Ошибка обмена DNS" : "");
     json_object_array_add(servers,server);
 }
@@ -994,6 +1630,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
         json_number(result,"profiles_grok",profiles.grok);
         struct json_object *errors = json_object_new_object();
         struct json_object *failed = json_object_new_object();
+        J *statistics=json_object_new_object();
         pthread_mutex_lock(&cache_lock);
         uint64_t now = dns_now_ms();
         for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
@@ -1002,6 +1639,26 @@ static void handle_control(int listener,struct configuration *c,struct configura
             snprintf(key, sizeof(key), "%u", i);
             json_string(result,key,hosts->ai_routes[i]);
             if (hosts->ai_service_failed[i]) json_object_object_add(failed,key,json_object_new_boolean(true));
+            const struct ai_stats *s=&ai_stats[i];
+            J *stats=json_object_new_object(),*ready=json_object_new_array();
+            json_number(stats,"transport",s->transport);
+            json_number(stats,"refused",s->refused);
+            json_number(stats,"servfail",s->servfail);
+            json_number(stats,"protected_dns",s->protected_dns);
+            json_number(stats,"service",s->service);
+            json_number(stats,"standby",s->standby);
+            json_number(stats,"stale",s->stale);
+            json_number(stats,"exhausted",s->exhausted);
+            json_number(stats,"skipped",s->skipped);
+            if (circuits[i].primary.until>now)
+                json_number(stats,"pause_seconds",(circuits[i].primary.until-now+999)/1000);
+            if (s->wake_ms && now-s->wake_ms<=60000) json_number(stats,"wake_ms",s->wake_ms);
+            for (unsigned j=0;j<AI_STANDBYS;j++)
+                if (hosts->ai_standby[i][j] && hosts->ai_standby_until[i][j]>time(NULL) &&
+                    !ai_blocked(&circuits[i].reserve[j],now))
+                    json_object_array_add(ready,json_object_new_string(hosts->ai_standby[i][j]));
+            m_add(stats,"available",ready);
+            m_add(statistics,key,stats);
             const struct ai_failures *f = ai_failures[i];
             if (!f) continue;
             if (now - f->times[2] > 60000) {
@@ -1018,6 +1675,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
         pthread_mutex_unlock(&cache_lock);
         json_object_object_add(result, "errors", errors);
         json_object_object_add(result, "service_failed", failed);
+        m_add(result,"statistics",statistics);
         pthread_rwlock_unlock(&hosts_lock);
     } else if (!strcmp(method,"GET") && !strcmp(target,"/ping")) {
         result=json_object_new_object();
@@ -1030,6 +1688,9 @@ static void handle_control(int listener,struct configuration *c,struct configura
             pthread_rwlock_unlock(&hosts_lock);
         } else status=503;
         if (state) json_object_put(state);
+        result=json_object_new_object();
+    } else if (!strcmp(method,"POST") && !strcmp(target,"/ai-routes")) {
+        atomic_store(&routing,true);
         result=json_object_new_object();
     } else if (!strcmp(method,"POST") && !strcmp(target,"/reload")) {
         atomic_store(&reloading,true);
@@ -1060,7 +1721,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
             struct timespec start,end;
             clock_gettime(CLOCK_MONOTONIC,&start);
             if (resolve(inspector,hosts,query,query_size,answer,DNS_MAX_PACKET,&answer_size,
-                        dns_now_ms(),NULL,true)) {
+                        dns_now_ms(),NULL,true,NULL)) {
                 memcpy(answer,query,query_size);
                 dns_put16(answer+2,0x8182); answer_size=query_size;
             }
@@ -1124,9 +1785,12 @@ static void handle_control(int listener,struct configuration *c,struct configura
     close(fd);
 }
 
+enum job_priority { JOB_AI, JOB_NORMAL, JOB_PTR, JOB_PROBE };
 struct dns_job {
+    struct dns_flight *waiting,*owner;
+    enum job_priority priority;
     int fd;
-    bool tcp,probe;
+    bool tcp,probe,share_ptr;
     unsigned pool,tcp_queries;
     size_t index,size;
     uint64_t group_revision,tcp_deadline,started,resume_at;
@@ -1139,11 +1803,11 @@ struct control_context {
     struct configuration *config,*inspector;
     struct host_table *hosts;
 };
-static void maintain_connections(struct configuration *config);
+static void maintain_connections(struct configuration *config, bool service_quic);
 static void *control_run(void *opaque) {
     struct control_context *context=opaque;
     while (!stopping) {
-        maintain_connections(context->inspector);
+        maintain_connections(context->inspector, true);
         struct pollfd ready={context->listener,POLLIN,0};
         if (poll(&ready,1,100)>0 && (ready.revents&POLLIN))
             handle_control(context->listener,context->config,context->inspector,context->hosts);
@@ -1163,9 +1827,11 @@ static void answer_udp(int fd,const struct sockaddr_storage *peer,socklen_t peer
     }
     sendto(fd,answer,size,0,(const struct sockaddr *)peer,peer_size);
 }
-static bool fast_udp(struct configuration *config,struct host_table *hosts,int fd,
-                      const struct sockaddr_storage *peer,socklen_t peer_size,
-                      const uint8_t *query,size_t size,uint8_t *answer) {
+static size_t fast_local(struct configuration *config,struct host_table *hosts,
+                         struct dns_job *job,uint8_t *answer) {
+    const uint8_t *query=job->query;
+    size_t size=job->size;
+    job->priority=JOB_NORMAL;
     struct dns_question q;
     if (dns_question(query,size,&q) || dns_validate(query,size) || (dns_u16(query+2)&0xf800)) return false;
     const char *rule=NULL,*exclusion=NULL;
@@ -1174,7 +1840,7 @@ static bool fast_udp(struct configuration *config,struct host_table *hosts,int f
     char peer_text[64]="";
     bool logging=atomic_load(&config->telemetry->logging);
     if (logging)
-        getnameinfo((const struct sockaddr *)peer,peer_size,peer_text,sizeof(peer_text),NULL,0,NI_NUMERICHOST);
+        getnameinfo((const struct sockaddr *)&job->peer,job->peer_size,peer_text,sizeof(peer_text),NULL,0,NI_NUMERICHOST);
     bool marker=dns_service_marker(q.name);
     pthread_rwlock_rdlock(&hosts_lock);
     int local=0;
@@ -1186,21 +1852,32 @@ static bool fast_udp(struct configuration *config,struct host_table *hosts,int f
     }
     if (local!=1) {
         pthread_mutex_lock(&cache_lock);
-        int cached=cache_get(&config->cache,query,size,answer,&length,time(NULL));
+        const char *origin,*upstream;
+        int cached=cache_client_reply(&config->cache,&q,query,size,answer,&length,cache_now(),
+                                      logging ? &origin : NULL,logging ? &upstream : NULL);
         if (cached && logging) {
-            const char *origin,*upstream;
-            cache_get_trace(&config->cache,query,size,&origin,&upstream);
             const char *group = NULL;
             if (!strcmp(origin, "group"))
                 hosts_route(hosts, q.name, &group);
             event=telemetry_event(query,size,answer,length,"cache","","",group,upstream,peer_text,false,0);
-            if (event) json_string(event,"origin",origin);
+            if (event) {
+                json_string(event,"origin",origin);
+                json_object_object_add(event,"cached",json_object_new_boolean(true));
+            }
             if (event && exclusion) json_string(event,"exclusion",exclusion);
         }
         pthread_mutex_unlock(&cache_lock);
         if (!cached) {
+            const char *group=NULL;
+            if (q.type==12) {
+                job->priority=JOB_PTR;
+                job->share_ptr=config->cache.capacity && config->max_ttl &&
+                               (marker || !hosts_route(hosts,q.name,&group));
+            }
+            else if (!marker && hosts_route(hosts,q.name,&group) && group && hosts_metadata(hosts,group,'a'))
+                job->priority=JOB_AI;
             pthread_rwlock_unlock(&hosts_lock);
-            return false;
+            return 0;
         }
     }
     pthread_rwlock_unlock(&hosts_lock);
@@ -1210,18 +1887,20 @@ static bool fast_udp(struct configuration *config,struct host_table *hosts,int f
     }
     pthread_mutex_lock(&telemetry_lock);
     if (logging) telemetry_record(config->telemetry,event);
-    else telemetry_count_reply(config->telemetry,&q,local==1 ? "hosts" : "cache",dns_u16(answer+2)&15,0);
+    else telemetry_count_reply(config->telemetry,&q,local==1 ? "hosts" : "cache",dns_u16(answer+2)&15,0,false);
     if (event) json_object_put(event);
     pthread_mutex_unlock(&telemetry_lock);
     dns_put16(answer+2,dns_u16(answer+2)|0x0080);
-    answer_udp(fd,peer,peer_size,query,size,answer,length);
-    return true;
+    return length;
 }
+enum { WORKER_COUNT=4, PTR_LIMIT=2, JOB_LIMIT=128, QUEUE_BYTES=256*1024 };
 struct worker_pool {
     pthread_mutex_t mutex;
     pthread_cond_t ready;
-    struct dns_job jobs[128];
-    size_t start,count,waiting_count,waiting_bytes;
+    struct dns_job jobs[JOB_LIMIT];
+    size_t count,bytes,waiting_count,waiting_bytes;
+    unsigned active_normal,active_ptr,normal_limit;
+    int reuse[2];
     bool shutdown;
     struct configuration *root;
     struct host_table *hosts;
@@ -1272,7 +1951,7 @@ static void free_clone(struct configuration *copy) {
     free(copy->upstreams); free(copy->fallbacks); free(copy->gateways);
     free(copy);
 }
-static void maintain_connections(struct configuration *config) {
+static void maintain_connections(struct configuration *config, bool service_quic) {
     uint64_t now=dns_now_ms();
     if (config->route_server) {
         struct upstream *server = config->route_server;
@@ -1280,7 +1959,7 @@ static void maintain_connections(struct configuration *config) {
             upstream_free(server);
             free(server);
             config->route_server = NULL;
-        } else if (server->quic) {
+        } else if (service_quic && server->quic) {
             quic_maintain(server);
         }
     }
@@ -1290,14 +1969,24 @@ static void maintain_connections(struct configuration *config) {
         for (size_t i=0;i<count;i++) {
             if (list[i].last_used && now-list[i].last_used>(list[i].short_idle ? 12000U : 90000U))
                 upstream_disconnect(&list[i]);
-            else if (list[i].quic) quic_maintain(&list[i]);
+            else if (service_quic && list[i].quic) quic_maintain(&list[i]);
         }
     }
 }
+/* Admission happens after framing, before a worker can block on network I/O.
+ * Reserve queue space for AI and leave one worker free for latency-sensitive work. */
 static bool enqueue(struct worker_pool *pool,struct dns_job job) {
+    uint8_t ptr_key[PTR_KEY_CAP];
+    size_t key_size=0;
+    if (job.share_ptr && !job.resume_at) {
+        struct dns_question q;
+        if (!dns_question(job.query,job.size,&q))
+            key_size=cache_ptr_key(&q,job.query,job.size,ptr_key);
+    }
     pthread_mutex_lock(&pool->mutex);
-    bool accepted=pool->count<128 && !pool->shutdown;
-    /* Leave room for unrelated requests and bound the retained TCP payloads. */
+    size_t limit=job.priority==JOB_PTR ? JOB_LIMIT/2 : job.priority==JOB_AI ? JOB_LIMIT : JOB_LIMIT-16;
+    size_t budget=job.priority==JOB_AI ? QUEUE_BYTES : QUEUE_BYTES-65536;
+    bool accepted=pool->count<limit && !pool->shutdown && pool->bytes+job.size<=budget;
     if (accepted && job.resume_at) {
         accepted=pool->waiting_count<64 && job.size<=65536-pool->waiting_bytes;
         if (accepted) {
@@ -1306,17 +1995,223 @@ static bool enqueue(struct worker_pool *pool,struct dns_job job) {
         }
     }
     if (accepted) {
-        pool->jobs[(pool->start+pool->count)%128]=job; pool->count++;
+        /* AI joins after its route/circuit checks in resolve(). The other
+         * clients must join here, even when both PTR slots are already busy. */
+        if (!job.probe && !job.resume_at && job.priority!=JOB_AI && job.size>=12) {
+            bool owner;
+            pthread_mutex_lock(&cache_lock);
+            struct dns_flight *f=flight_join(0,pool->root->generation,job.query,job.size,ptr_key,key_size,&owner);
+            if (owner) job.owner=f;
+            else job.waiting=f;
+            pthread_mutex_unlock(&cache_lock);
+        }
+        pool->bytes+=job.size;
+        pool->jobs[pool->count++]=job;
         pthread_cond_broadcast(&pool->ready);
     }
     pthread_mutex_unlock(&pool->mutex);
     return accepted;
 }
+
+static void release_slot(struct worker_pool *pool,struct dns_job *job,
+                         struct configuration *config,const uint8_t *answer,size_t length) {
+    pthread_mutex_lock(&pool->mutex);
+    if (job->owner) {
+        pthread_mutex_lock(&cache_lock);
+        flight_finish(job->owner,answer,length,config->last_path,config->last_origin,config->last_upstream);
+        pthread_mutex_unlock(&cache_lock);
+        job->owner=NULL;
+    }
+    if (job->priority==JOB_PTR) pool->active_ptr--;
+    if (job->priority!=JOB_AI) pool->active_normal--;
+    pthread_cond_broadcast(&pool->ready);
+    pthread_mutex_unlock(&pool->mutex);
+}
+
+static size_t next_job(struct worker_pool *pool,unsigned worker,uint64_t now,uint64_t *wait) {
+    size_t selected=pool->count;
+    for (size_t i=0;i<pool->count;i++) {
+        struct dns_job *job=&pool->jobs[i];
+        if (job->resume_at>now) {
+            if (job->resume_at-now<*wait) *wait=job->resume_at-now;
+            continue;
+        }
+        if (job->probe && (job->pool*64+job->index)%WORKER_COUNT!=worker) continue;
+        /* Profile zero completes under the pool lock. AI followers use
+         * their existing per-client deadlines and resume timers. */
+        if (job->waiting && !job->waiting->profile && !job->waiting->done) continue;
+        if (job->priority==JOB_AI) return i;
+        if (pool->active_normal>=pool->normal_limit) continue;
+        if (job->priority==JOB_PTR && pool->active_ptr>=PTR_LIMIT) continue;
+        /* FIFO among eligible non-AI requests, including scheduled probes. */
+        if (selected==pool->count) selected=i;
+    }
+    return selected;
+}
+
+
+/* The listener owns incomplete TCP frames and idle keep-alives. Workers get
+ * only complete questions and return the connection after writing a reply. */
+enum { TCP_INPUTS=64, TCP_BUFFER_LIMIT=256*1024 };
+struct tcp_peer {
+    int fd;
+    unsigned queries;
+    uint64_t deadline;
+};
+struct tcp_input {
+    struct tcp_peer peer;
+    uint64_t expires,started;
+    size_t size,used;
+    uint8_t header[2],*data;
+    bool writing;
+};
+struct tcp_inputs {
+    struct tcp_input slots[TCP_INPUTS];
+    size_t count,bytes;
+};
+
+static void tcp_watch(struct tcp_inputs *inputs,struct tcp_peer peer) {
+    if (inputs->count==TCP_INPUTS) { close(peer.fd); return; }
+    inputs->slots[inputs->count++]=(struct tcp_input){
+        .peer=peer,.expires=dns_now_ms()+(peer.queries ? 200 : 2000)
+    };
+}
+
+static void tcp_remove(struct tcp_inputs *inputs,size_t i,bool handed_off) {
+    struct tcp_input *in=&inputs->slots[i];
+    inputs->bytes-=in->size;
+    if (!handed_off) { close(in->peer.fd); free(in->data); }
+    inputs->slots[i]=inputs->slots[--inputs->count];
+}
+
+/* 0 waits for more bytes, 1 hands a complete frame to the dispatcher. */
+static int tcp_read_frame(struct tcp_inputs *inputs,struct tcp_input *in) {
+    for (;;) {
+        uint8_t *p=in->data ? in->data : in->header;
+        size_t left=(in->data ? in->size : 2)-in->used;
+        ssize_t n=recv(in->peer.fd,p+in->used,left,MSG_DONTWAIT);
+        if (n<0 && errno==EINTR) continue;
+        if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+        if (n<=0) return -1;
+        if (!in->started) {
+            in->started=dns_now_ms();
+            /* The short keep-alive timeout applies only between frames. */
+            in->expires=in->started+2000;
+        }
+        in->used+=(size_t)n;
+        if ((size_t)n<left) continue;
+        if (in->data) return 1;
+        size_t size=dns_u16(in->header);
+        if (size<12 || size>TCP_BUFFER_LIMIT-inputs->bytes || !(in->data=malloc(size))) return -1;
+        inputs->bytes+=size;
+        in->size=size;
+        in->used=0;
+    }
+}
+
+static int tcp_flush(struct tcp_inputs *inputs,struct tcp_input *in) {
+    ssize_t n=send(in->peer.fd,in->data+in->used,in->size-in->used,MSG_DONTWAIT|MSG_NOSIGNAL);
+    if (n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+    if (n<=0) return -1;
+    in->used+=(size_t)n;
+    if (in->used<in->size) return 0;
+    if (++in->peer.queries>=16 || dns_now_ms()>=in->peer.deadline) return -1;
+    inputs->bytes-=in->size;
+    free(in->data);
+    struct tcp_peer peer=in->peer;
+    *in=(struct tcp_input){.peer=peer,.expires=dns_now_ms()+200};
+    return 0;
+}
+
+static void tcp_dispatch(struct tcp_inputs *inputs,size_t i,struct worker_pool *pool,uint8_t *answer) {
+    struct tcp_input *in=&inputs->slots[i];
+    if (in->writing) {
+        if (tcp_flush(inputs,in)<0) tcp_remove(inputs,i,false);
+        return;
+    }
+    int result=tcp_read_frame(inputs,in);
+    if (result<=0) {
+        if (result<0) tcp_remove(inputs,i,false);
+        return;
+    }
+    struct dns_job job={.tcp=true,.fd=in->peer.fd,.tcp_queries=in->peer.queries,
+        .tcp_deadline=in->peer.deadline,.started=in->started,.query=in->data,.size=in->size};
+    job.peer_size=sizeof(job.peer);
+    if (getpeername(job.fd,(struct sockaddr *)&job.peer,&job.peer_size)) {
+        tcp_remove(inputs,i,false);
+        return;
+    }
+    size_t length=fast_local(pool->root,pool->hosts,&job,answer);
+    if (!length) {
+        bool accepted=enqueue(pool,job);
+        tcp_remove(inputs,i,accepted);
+        return;
+    }
+    /* A blocked local reader must not stall the UDP listener or other clients. */
+    size_t size=length+2;
+    if (size>TCP_BUFFER_LIMIT-inputs->bytes+in->size) { tcp_remove(inputs,i,false); return; }
+    uint8_t *data=realloc(in->data,size);
+    if (!data) { tcp_remove(inputs,i,false); return; }
+    inputs->bytes=inputs->bytes-in->size+size;
+    in->data=data;
+    in->size=size;
+    in->used=0;
+    in->writing=true;
+    in->expires=dns_now_ms()+2000;
+    dns_put16(data,(uint16_t)length);
+    memcpy(data+2,answer,length);
+    if (tcp_flush(inputs,in)<0) tcp_remove(inputs,i,false);
+}
+
+static void receive_clients(struct worker_pool *pool,struct tcp_inputs *inputs,int udp,int tcp,
+                            uint8_t *query,uint8_t *answer) {
+    struct pollfd ready[3+TCP_INPUTS]={{udp,POLLIN,0},{tcp,POLLIN,0},{pool->reuse[0],POLLIN,0}};
+    for (size_t i=0;i<inputs->count;i++) {
+        struct tcp_input *in=&inputs->slots[i];
+        ready[3+i]=(struct pollfd){in->peer.fd,in->writing ? POLLOUT : POLLIN,0};
+    }
+    if (poll(ready,3+inputs->count,100)<0) return;
+    uint64_t now=dns_now_ms();
+    for (size_t i=inputs->count;i--;) {
+        if (now>=inputs->slots[i].expires) tcp_remove(inputs,i,false);
+        else if (ready[3+i].revents) tcp_dispatch(inputs,i,pool,answer);
+    }
+    if (ready[2].revents&POLLIN) {
+        struct tcp_peer peer;
+        while (recv(pool->reuse[0],&peer,sizeof(peer),0)==sizeof(peer)) tcp_watch(inputs,peer);
+    }
+    if (ready[1].revents&POLLIN) {
+        int fd=accept(tcp,NULL,NULL);
+        if (fd>=0) {
+            struct timeval timeout={2,0};
+            setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
+            tcp_watch(inputs,(struct tcp_peer){fd,0,now+8000});
+        }
+    }
+    if (ready[0].revents&POLLIN) {
+        struct dns_job job={.fd=udp,.peer_size=sizeof(job.peer),.query=query,.started=now};
+        ssize_t n=recvfrom(udp,query,DNS_MAX_PACKET,0,(struct sockaddr *)&job.peer,&job.peer_size);
+        if (n<12) return;
+        job.size=(size_t)n;
+        size_t length=fast_local(pool->root,pool->hosts,&job,answer);
+        if (length) {
+            answer_udp(udp,&job.peer,job.peer_size,query,job.size,answer,length);
+            return;
+        }
+        job.query=malloc(job.size);
+        if (!job.query) return;
+        memcpy(job.query,query,job.size);
+        if (!enqueue(pool,job)) free(job.query);
+    }
+}
+
+
 static void publish_probe(struct configuration *c,struct upstream *server,unsigned pool,size_t index) {
     struct configuration *root=shared_config(c);
     struct upstream *target=pool==0 ? &root->upstreams[index] : pool==1 ? &root->fallbacks[index] : &root->gateways[index];
     pthread_mutex_lock(&health_lock);
     record_health(&target->health,&server->health);
+    bool report=record_probe(&target->health,&server->health);
     if (!server->health.failed) {
         root->retry_after=0;
         root->recovery_cursor=0;
@@ -1324,49 +2219,132 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
     }
     select_server(root,pool,index,dns_now_ms());
     pthread_mutex_unlock(&health_lock);
+    if (report) log_probe(server,pool==2 ? "gateway" : pool ? "reserve" : "primary",index);
+}
+/* Refresh one previously served stale question in place of the ordinary
+ * scheduled probe. Never send it to another group or to the default pool. */
+static void probe_group(struct configuration *config,struct host_table *hosts,
+                        struct upstream *server,uint64_t revision,uint8_t *answer) {
+    struct configuration *root=shared_config(config);
+    uint8_t question[512];
+    size_t size=0,length=0;
+    unsigned profile=0;
+    uint64_t generation=0;
+    if (server->public_only) {
+        pthread_rwlock_rdlock(&hosts_lock);
+        pthread_mutex_lock(&cache_lock);
+        generation=root->generation;
+        for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+            if (!hosts->ai_routes[i] || strcmp(hosts->ai_routes[i],server->url)) continue;
+            size=cache_refresh_ai(&root->cache,i,question,cache_now());
+            if (size) { profile=i; break; }
+        }
+        pthread_mutex_unlock(&cache_lock);
+        pthread_rwlock_unlock(&hosts_lock);
+    }
+    if (!size) size=dns_make_question(question,"example.com",1,0);
+    int rc=group_server_exchange(config,server,revision,question,size,answer,&length,dns_now_ms()+3000,NULL,false,false);
+    /* A transport-only outage with no spare can recover on the existing
+     * health probe. A generic lookup must never clear a service verdict. */
+    if (server->public_only && !rc && !(answer[3]&15) && dns_u16(answer+6)) {
+        pthread_rwlock_rdlock(&hosts_lock);
+        pthread_mutex_lock(&cache_lock);
+        if (generation==root->generation) {
+            for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+                if (!hosts->ai_routes[i] || strcmp(hosts->ai_routes[i],server->url) ||
+                    (profile && profile!=i)) continue;
+                bool spare=false;
+                for (unsigned j=0;j<AI_STANDBYS;j++)
+                    if (hosts->ai_standby_until[i][j]>time(NULL) &&
+                        !ai_blocked(&circuits[i].reserve[j],dns_now_ms())) spare=true;
+                if (!spare) {
+                    circuits[i].primary=(struct ai_circuit){0};
+                    circuits[i].retry_at=0;
+                }
+            }
+        }
+        pthread_mutex_unlock(&cache_lock);
+        pthread_rwlock_unlock(&hosts_lock);
+    }
+    if (!profile || (rc && rc!=UPSTREAM_DNS_ERROR)) return;
+    if (rc==UPSTREAM_DNS_ERROR && ((answer[3]&15)==5 || temporary_reply(answer,length))) return;
+    pthread_mutex_lock(&cache_lock);
+    time_t now=cache_now();
+    if (generation==root->generation &&
+        !cache_get(&root->cache,question,size,answer,&length,now)) {
+        cache_forget(&root->cache,question,size);
+        if (!rc && cache_store(&root->cache,question,size,answer,length,now,root->max_ttl)>0) {
+            cache_set_trace(&root->cache,question,size,"group",server->url);
+            cache_mark_ai(&root->cache,question,size,profile);
+        }
+    }
+    pthread_mutex_unlock(&cache_lock);
 }
 static void *worker_run(void *opaque) {
     struct dns_worker *worker=opaque;
     struct worker_pool *pool=worker->pool;
     struct configuration *config=worker->config,*root=pool->root;
-    uint8_t *answer=malloc(DNS_MAX_PACKET);
-    if (!answer) return NULL;
+    /* Send the TCP length with its payload. Separate small sends can leave
+     * the payload waiting for a delayed ACK on a reused connection. */
+    uint8_t *frame=malloc(DNS_MAX_PACKET+2);
+    if (!frame) return NULL;
+    uint8_t *answer=frame+2;
+    uint64_t next_idle_check=dns_now_ms()+250,next_spare_check=0;
     for (;;) {
         pthread_mutex_lock(&pool->mutex);
         size_t selected=0;
         for (;;) {
             uint64_t now=dns_now_ms(),wait=250;
-            for (selected=0;selected<pool->count;selected++) {
-                struct dns_job *candidate=&pool->jobs[(pool->start+selected)%128];
-                if (candidate->resume_at>now) {
-                    uint64_t delay=candidate->resume_at-now;
-                    if (delay<wait) wait=delay;
-                    continue;
-                }
-                if (!candidate->probe || (candidate->pool*64+candidate->index)%4==worker->number) break;
+            /* Broadcasts can indefinitely postpone the normal idle wakeup.
+             * Only the owning worker frees expired sessions. Keep network
+             * maintenance off the busy path and outside the queue lock. */
+            if (now>=next_idle_check) {
+                pthread_mutex_unlock(&pool->mutex);
+                maintain_connections(config, false);
+                if (!worker->number) maintain_routes(false);
+                next_idle_check=now+250;
+                pthread_mutex_lock(&pool->mutex);
+                continue;
             }
+            wait=next_idle_check-now;
+            selected=next_job(pool,worker->number,now,&wait);
             if (selected<pool->count || pool->shutdown) break;
+            if (worker->number==3 && !pool->count && pool->active_normal<WORKER_COUNT-1 && !stopping && now>=next_spare_check) {
+                pool->active_normal++;
+                pthread_mutex_unlock(&pool->mutex);
+                prepare_spare(config,pool->hosts,answer);
+                next_spare_check=dns_now_ms()+500;
+                pthread_mutex_lock(&pool->mutex);
+                pool->active_normal--;
+                pthread_cond_broadcast(&pool->ready);
+                continue;
+            }
             struct timespec wake;
-            clock_gettime(CLOCK_REALTIME,&wake);
+            clock_gettime(CLOCK_MONOTONIC,&wake);
             wake.tv_nsec+=(long)wait*1000000;
             if (wake.tv_nsec>=1000000000) { wake.tv_nsec-=1000000000; wake.tv_sec++; }
             int result=pthread_cond_timedwait(&pool->ready,&pool->mutex,&wake);
             if (result==ETIMEDOUT) {
                 pthread_mutex_unlock(&pool->mutex);
-                maintain_connections(config);
+                maintain_connections(config, true);
+                if (!worker->number) maintain_routes(false);
+                next_idle_check=dns_now_ms()+250;
                 pthread_mutex_lock(&pool->mutex);
             }
         }
         if (pool->shutdown && !pool->count) { pthread_mutex_unlock(&pool->mutex); break; }
-        struct dns_job job=pool->jobs[(pool->start+selected)%128];
+        struct dns_job job=pool->jobs[selected];
+        pool->bytes-=job.size;
+        if (job.priority==JOB_PTR) pool->active_ptr++;
+        if (job.priority!=JOB_AI) pool->active_normal++;
         if (job.resume_at) {
             pool->waiting_count--;
             pool->waiting_bytes-=job.size;
             job.resume_at=0;
         }
-        for (size_t k=selected;k+1<pool->count;k++)
-            pool->jobs[(pool->start+k)%128]=pool->jobs[(pool->start+k+1)%128];
         pool->count--;
+        if (selected<pool->count)
+            memmove(&pool->jobs[selected],&pool->jobs[selected+1],(pool->count-selected)*sizeof(job));
         pthread_mutex_unlock(&pool->mutex);
         if (job.probe) {
             struct upstream group;
@@ -1375,47 +2353,54 @@ static void *worker_run(void *opaque) {
                 pthread_mutex_lock(&health_lock);
                 bool ready=root->group_revision==job.group_revision && job.index<root->group_server_count &&
                            !upstream_init(&group,root->group_servers[job.index].url);
-                if (ready) group.public_only=root->group_servers[job.index].public_only;
+                if (ready) {
+                    group.public_only=root->group_servers[job.index].public_only;
+                    group.short_idle=group.public_only;
+                }
                 pthread_mutex_unlock(&health_lock);
-                if (!ready) continue;
+                if (!ready) {
+                    release_slot(pool,&job,config,NULL,0);
+                    continue;
+                }
                 server=&group;
             } else server=job.pool==0 ? &config->upstreams[job.index] :
                           job.pool==1 ? &config->fallbacks[job.index] : &config->gateways[job.index];
-            uint8_t question[512]; size_t size=dns_make_question(question,"example.com",1,0),length=0;
             if (job.group_revision) {
-                group_server_exchange(config,server,job.group_revision,question,size,answer,&length,dns_now_ms()+3000,NULL,false);
-                upstream_free(server);
+                probe_group(config,pool->hosts,server,job.group_revision,answer);
+                if (server->public_only && (server->tls || server->quic)) {
+                    struct upstream *warm=malloc(sizeof(*warm));
+                    if (warm) {
+                        *warm=*server;
+                        warm->short_idle=server->health.connect_ms<AI_RECOVERY_CLIENT_MS/2;
+                        return_route(warm);
+                    } else upstream_free(server);
+                } else upstream_free(server);
             } else {
+                uint8_t question[512]; size_t size=dns_make_question(question,"example.com",1,0),length=0;
                 struct bootstrap_servers boot={config->bootstrap_addresses,config->bootstrap_count};
                 upstream_exchange(server,&boot,*config->cafile ? config->cafile : NULL,
                                   question,size,answer,&length,dns_now_ms()+3000);
                 publish_probe(config,server,job.pool,job.index);
             }
+            release_slot(pool,&job,config,NULL,0);
             continue;
         }
-tcp_next:
-        if (job.tcp && !job.query) {
-            if (!job.tcp_queries) job.tcp_deadline=dns_now_ms()+8000;
-            struct timeval timeout=job.tcp_queries ? (struct timeval){0,200000} : (struct timeval){2,0};
-            setsockopt(job.fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
-            timeout=(struct timeval){2,0};
-            setsockopt(job.fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
-            uint8_t header[2];
-            if (socket_io(job.fd,header,2,false) || (job.size=dns_u16(header))<12) {
-                close(job.fd); continue;
-            }
-            job.query=malloc(job.size);
-            if (!job.query || socket_io(job.fd,job.query,job.size,false)) {
-                free(job.query); close(job.fd); continue;
-            }
-        }
-        if (!job.query) continue;
         size_t response_size=0;
         if (!job.started) job.started=dns_now_ms();
         bool logging=atomic_load(&root->telemetry->logging);
         int result=resolve(config,pool->hosts,job.query,job.size,answer,DNS_MAX_PACKET,&response_size,
-                           job.started,&job.resume_at,logging);
-        if (result==GROUP_DEFERRED && job.resume_at && enqueue(pool,job)) continue;
+                           job.started,&job.resume_at,logging,&job.waiting);
+        if (result==GROUP_DEFERRED && job.resume_at && enqueue(pool,job)) {
+            job.owner=NULL; /* still owned by the queued job */
+            release_slot(pool,&job,config,NULL,0);
+            continue;
+        }
+        if (job.waiting) {
+            pthread_mutex_lock(&cache_lock);
+            flight_release(job.waiting);
+            job.waiting=NULL;
+            pthread_mutex_unlock(&cache_lock);
+        }
         if (result) {
             struct dns_question q;
             if (dns_question(job.query,job.size,&q)) {
@@ -1429,6 +2414,7 @@ tcp_next:
             }
         }
         dns_put16(answer+2,dns_u16(answer+2)|0x0080);
+        release_slot(pool,&job,config,answer,response_size);
         double elapsed=(double)(dns_now_ms()-job.started);
         if (logging) {
             char peer[64]="";
@@ -1445,21 +2431,20 @@ tcp_next:
             struct dns_question q;
             if (!dns_question(job.query,job.size,&q)) {
                 pthread_mutex_lock(&telemetry_lock);
-                telemetry_count_reply(root->telemetry,&q,config->last_path,dns_u16(answer+2)&15,elapsed);
+                telemetry_count_reply(root->telemetry,&q,config->last_path,dns_u16(answer+2)&15,elapsed,config->ai_request);
                 pthread_mutex_unlock(&telemetry_lock);
             }
         }
         if (job.tcp) {
-            uint8_t header[2]; dns_put16(header,(uint16_t)response_size);
-            int failed=socket_io(job.fd,header,2,true)||socket_io(job.fd,answer,response_size,true);
-            free(job.query);job.query=NULL;
-            job.started=0; job.resume_at=0;
-            if(!failed&&!stopping&&++job.tcp_queries<16&&dns_now_ms()<job.tcp_deadline)goto tcp_next;
-            close(job.fd);
+            dns_put16(frame,(uint16_t)response_size);
+            int failed=socket_io(job.fd,frame,response_size+2,true);
+            struct tcp_peer peer={job.fd,job.tcp_queries+1,job.tcp_deadline};
+            if (failed || stopping || peer.queries>=16 || dns_now_ms()>=peer.deadline ||
+                send(pool->reuse[1],&peer,sizeof(peer),MSG_NOSIGNAL)!=sizeof(peer)) close(job.fd);
         } else answer_udp(job.fd,&job.peer,job.peer_size,job.query,job.size,answer,response_size);
         free(job.query);
     }
-    free(answer); return NULL;
+    free(frame); return NULL;
 }
 
 int core_validate_file(const char *path) {
@@ -1513,14 +2498,22 @@ int main(int argc,char **argv) {
         transport_cleanup(); return 1;
     }
     struct configuration *inspector=clone_config(config);
-    struct worker_pool pool={0};
+    struct worker_pool pool={.reuse={-1,-1}};
+    struct tcp_inputs inputs={0};
+    if (socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pool.reuse)) stopping=1;
     pool.root=config; pool.hosts=&hosts;
-    pthread_mutex_init(&pool.mutex,NULL); pthread_cond_init(&pool.ready,NULL);
-    struct dns_worker workers[4]={0};
+    pool.normal_limit=WORKER_COUNT-(hosts.ai_profiles.legacy || hosts.ai_profiles.grok);
+    pthread_mutex_init(&pool.mutex,NULL);
+    pthread_condattr_t ready_attr;
+    pthread_condattr_init(&ready_attr);
+    pthread_condattr_setclock(&ready_attr,CLOCK_MONOTONIC);
+    pthread_cond_init(&pool.ready,&ready_attr);
+    pthread_condattr_destroy(&ready_attr);
+    struct dns_worker workers[WORKER_COUNT]={0};
     pthread_attr_t attributes;
     pthread_attr_init(&attributes); pthread_attr_setstacksize(&attributes,256*1024);
     size_t started_workers=0;
-    for (size_t i=0;i<4;i++) {
+    for (size_t i=0;i<WORKER_COUNT;i++) {
         workers[i].pool=&pool; workers[i].config=clone_config(config); workers[i].number=(unsigned)i;
         if (!workers[i].config || pthread_create(&workers[i].thread,&attributes,worker_run,&workers[i])) {
             free_clone(workers[i].config); break;
@@ -1528,7 +2521,7 @@ int main(int argc,char **argv) {
         started_workers++;
     }
     pthread_attr_destroy(&attributes);
-    if (!inspector || started_workers!=4) stopping=1;
+    if (!inspector || started_workers!=WORKER_COUNT) stopping=1;
     struct control_context control_context={control,config,inspector,&hosts};
     pthread_t control_thread;
     bool control_started=false;
@@ -1549,10 +2542,12 @@ int main(int argc,char **argv) {
     while (!stopping) {
         if (dns_now_ms()>=next_prune) {
             pthread_mutex_lock(&cache_lock);
-            cache_prune(&config->cache,time(NULL));
+            cache_prune(&config->cache,cache_now());
             pthread_mutex_unlock(&cache_lock);
             next_prune=dns_now_ms()+30000;
         }
+        if (atomic_exchange(&routing,false) && refresh_ai_routes(config,&hosts)<0)
+            fputs("AI route update rejected\n",stderr);
         if (atomic_exchange(&reloading,false)) {
             struct host_table replacement={0};
             if (hosts_load(config->hosts,&replacement,error,sizeof(error))) fprintf(stderr,"reload rejected: %s\n",error);
@@ -1568,6 +2563,9 @@ int main(int argc,char **argv) {
                 struct host_table old=hosts; hosts=replacement;
                 pthread_mutex_lock(&cache_lock);
                 for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) {
+                    if (!old.ai_routes[i] || !hosts.ai_routes[i] || strcmp(old.ai_routes[i],hosts.ai_routes[i]))
+                        circuits[i]=(struct ai_runtime){0};
+                    else memset(circuits[i].reserve,0,sizeof(circuits[i].reserve));
                     if (ai_failures[i] && (!old.ai_routes[i] || !hosts.ai_routes[i] ||
                         strcmp(old.ai_routes[i], hosts.ai_routes[i]))) {
                         free(ai_failures[i]);
@@ -1577,6 +2575,10 @@ int main(int argc,char **argv) {
                 cache_clear(&config->cache); config->generation++;
                 pthread_mutex_unlock(&cache_lock);
                 pthread_rwlock_unlock(&hosts_lock);
+                pthread_mutex_lock(&pool.mutex);
+                pool.normal_limit=WORKER_COUNT-(hosts.ai_profiles.legacy || hosts.ai_profiles.grok);
+                pthread_cond_broadcast(&pool.ready);
+                pthread_mutex_unlock(&pool.mutex);
                 hosts_free(&old);
                 if (groups_changed) {
                     probe_pool=0; probe_index=0;
@@ -1590,7 +2592,7 @@ int main(int argc,char **argv) {
                              config->gateway_mode ? config->gateway_count : 0,config->group_server_count};
             while (probe_pool<4 && probe_index>=counts[probe_pool]) { probe_pool++; probe_index=0; }
             if (probe_pool<4) {
-                struct dns_job job={0}; job.probe=true; job.pool=probe_pool; job.index=probe_index++;
+                struct dns_job job={0}; job.probe=true; job.priority=JOB_PROBE; job.pool=probe_pool; job.index=probe_index++;
                 if (probe_pool==3) job.group_revision=config->group_revision;
                 enqueue(&pool,job); next_probe=dns_now_ms()+200;
             } else {
@@ -1598,50 +2600,39 @@ int main(int argc,char **argv) {
                 if (next_probe<dns_now_ms()) next_probe=dns_now_ms()+200;
             }
         }
-        struct pollfd ready[2]={{udp,POLLIN,0},{tcp,POLLIN,0}};
-        if (poll(ready,2,100)<=0) continue;
-        for (unsigned i=0;i<2;i++) {
-            if (!(ready[i].revents&POLLIN)) continue;
-            struct dns_job job={0};
-            job.peer_size=sizeof(job.peer); job.tcp=i==1;
-            if (!job.tcp) {
-                ssize_t n=recvfrom(udp,query,DNS_MAX_PACKET,0,(struct sockaddr *)&job.peer,&job.peer_size);
-                if (n<12) continue;
-                if (fast_udp(config,&hosts,udp,&job.peer,job.peer_size,query,(size_t)n,answer)) continue;
-                job.size=(size_t)n; job.fd=udp; job.query=malloc(job.size);
-                if (!job.query) continue;
-                memcpy(job.query,query,job.size);
-            } else {
-                job.fd=accept(tcp,(struct sockaddr *)&job.peer,&job.peer_size);
-                if (job.fd<0) continue;
-            }
-            if (!enqueue(&pool,job)) {
-                free(job.query);
-                if (job.tcp) close(job.fd);
-            }
-        }
+        receive_clients(&pool,&inputs,udp,tcp,query,answer);
     }
+    while (inputs.count) tcp_remove(&inputs,inputs.count-1,false);
     int terminating_signal=atomic_load(&stop_signal);
     if (terminating_signal)
         fprintf(stderr,"SmartDNS stopping: signal %d\n",terminating_signal);
     pthread_mutex_lock(&pool.mutex);
     pool.shutdown=true;
     while (pool.count) {
-        struct dns_job *job=&pool.jobs[pool.start];
+        struct dns_job *job=&pool.jobs[--pool.count];
+        pthread_mutex_lock(&cache_lock);
+        flight_release(job->waiting);
+        flight_finish(job->owner,NULL,0,"upstream","","");
+        pthread_mutex_unlock(&cache_lock);
         free(job->query);
         if (job->tcp) close(job->fd);
-        pool.start=(pool.start+1)%128; pool.count--;
     }
     pthread_cond_broadcast(&pool.ready); pthread_mutex_unlock(&pool.mutex);
     for (size_t i=0;i<started_workers;i++) {
         pthread_join(workers[i].thread,NULL); free_clone(workers[i].config);
     }
+    if (pool.reuse[0]>=0) {
+        struct tcp_peer peer;
+        while (recv(pool.reuse[0],&peer,sizeof(peer),0)==sizeof(peer)) close(peer.fd);
+        close(pool.reuse[0]); close(pool.reuse[1]);
+    }
     if (control_started) pthread_join(control_thread,NULL);
+    maintain_routes(true);
     for (unsigned i=1;i<DNS_AI_PROFILE_COUNT;i++) free(ai_failures[i]);
     pthread_mutex_destroy(&pool.mutex); pthread_cond_destroy(&pool.ready);
     free_clone(inspector);
     close(udp); close(tcp); close(control); unlink(control_path); free(query); free(answer);
     hosts_free(&hosts); config_free(config); free(config);
     transport_cleanup();
-    return started_workers==4 && control_started ? 0 : 1;
+    return started_workers==WORKER_COUNT && control_started ? 0 : 1;
 }

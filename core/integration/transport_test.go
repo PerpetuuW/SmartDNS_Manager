@@ -119,7 +119,7 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 				}
 				defer packet.Close()
 				server := &http3.Server{TLSConfig: transport, Handler: cert.Config.Handler,
-					ConnContext: func(ctx context.Context, _ quic.Connection) context.Context {
+					ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
 						h3Connections.Add(1)
 						return ctx
 					},
@@ -155,7 +155,7 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 						if err != nil {
 							return
 						}
-						go func(conn quic.Connection) {
+						go func(conn *quic.Conn) {
 							for {
 								stream, err := conn.AcceptStream(ctx)
 								if err != nil {
@@ -457,12 +457,24 @@ func TestNativeHTTP3RejectsBadHandshake(t *testing.T) {
 			if err := os.WriteFile(config, []byte(content), 0600); err != nil {
 				t.Fatal(err)
 			}
-			_, stop := launchNative(t, binaryPath, config)
+			control, stop := launchNative(t, binaryPath, config)
 			defer stop()
 			client := &dns.Client{Timeout: 5 * time.Second}
 			response, _, err := client.Exchange(new(dns.Msg).SetQuestion("invalid-handshake.test.", dns.TypeA), address)
 			if err != nil || response == nil || response.Rcode != dns.RcodeServerFailure {
 				t.Fatalf("expected SERVFAIL after invalid handshake; got %v, %v", response, err)
+			}
+			if test != "wrong-alpn" {
+				r, err := control.Get("http://localhost/upstreams")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer r.Body.Close()
+				body, err := io.ReadAll(r.Body)
+				want := map[string]string{"expired-certificate": "X509=10 ", "wrong-name": "X509=64 "}[test]
+				if err != nil || !bytes.Contains(body, []byte(want)) || !bytes.Contains(body, []byte("OpenSSL QUIC")) {
+					t.Fatalf("missing QUIC verification reason %s: %s (%v)", want, body, err)
+				}
 			}
 		})
 	}

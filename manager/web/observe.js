@@ -6,7 +6,7 @@ const pathTone={hosts:'green',cache:'cyan',upstream:'blue',fallback:'amber',gate
 const num=v=>Number(v||0).toLocaleString('ru-RU'),ms=v=>Number(v||0).toLocaleString('ru-RU',{maximumFractionDigits:1})+' мс';
 const serviceIcon=name=>`<svg class="svg-icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const ob=(text,action,extra='',cl='')=>`<button type="button" class="${cl}" data-observe="${action}" ${extra}>${text}</button>`;
-const pathBadge=(path,origin)=>`<span class="badge ${pathTone[path]||'slate'}">${esc((pathNames[path]||path||'Нет данных')+(path==='cache'&&pathNames[origin]?' · '+pathNames[origin]:''))}</span>`;
+const pathBadge=(path,origin)=>`<span class="badge ${pathTone[path]||'slate'}">${esc((pathNames[path]||path||'Нет данных')+(origin==='ptr_failure'?' · повтор PTR':path==='cache'&&pathNames[origin]?' · '+pathNames[origin]:''))}</span>`;
 const duration=seconds=>{if(!Number.isFinite(Number(seconds)))return '—';const s=Math.max(0,Math.floor(seconds));return `${Math.floor(s/86400)}д ${Math.floor(s%86400/3600)}ч ${Math.floor(s%3600/60)}м`};
 const memory=k=>k?msNumber(k/1024)+' МиБ':'Недоступно',msNumber=v=>Number(v||0).toLocaleString('ru-RU',{maximumFractionDigits:1});
 function groupName(id){return (cfg.groups||[]).find(g=>g.id===id)?.name||id||'Без группы'}
@@ -59,12 +59,17 @@ function upstreamLatency({state,latency_ms},compact=false){
  const meter=`<div class="upstream-latency" aria-hidden="true">${fill}</div>`;
  return compact?`<span class="upstream-reading"><span>Отклик</span><strong>${value}</strong></span>${meter}`:value+(state==='down'?'':meter);
 }
+function probeFailure(s){
+ if(!s.last_probe_tls_error)return '';
+ return `<div class="tls-detail"><div class="muted">${s.probe_tls_failed?'Ошибка последней фоновой проверки':'Предыдущая ошибка TLS'} · ${date(s.last_probe_tls_at)}</div>
+  <code>${esc(s.last_probe_tls_error)}</code></div>`;
+}
 function upstreamExchangeDetails(s){
  if(s.timeouts===undefined)return '';
  return `<div>Успехов ${num(s.successes)} · тайм-аутов ${num(s.timeouts)}</div>
   <div>TLS ${s.tls_verified?'подтверждён':'без подтверждения'}</div>
   <div>${s.connected?'Соединение было открыто после обмена':'Открытое соединение не зафиксировано'}${s.reused?' · повторное использование':''}</div>
-  ${s.connect_ms?`<div>Установка соединения ${ms(s.connect_ms)}</div>`:''}`;
+  ${s.connect_ms?`<div>Установка соединения ${ms(s.connect_ms)}</div>`:''}${probeFailure(s)}`;
 }
 function upstreamTable(data){
  const headings=['Сервер / протокол','Список','Доступность','Последний отклик','Последняя проверка','Ошибок / обменов'];
@@ -106,7 +111,15 @@ function upstreamTable(data){
  return `<div class="adaptive-list upstream-list"><div class="adaptive-table upstream-table">${table(headings,rows)}</div>
   <ul class="adaptive-cards upstream-cards" role="list" aria-label="DNS-серверы">${cards}</ul></div>`;
 }
-function queryRows(rows,compact=false){return rows.map(r=>`<tr><td class="mono">${new Date(r.time).toLocaleTimeString('ru-RU',{hour12:false})}${r.diagnostic?'<div class="muted">Проверка из панели</div>':''}</td><td><strong class="mono">${esc(r.domain)}</strong><div class="muted">${esc(r.type)}${!compact?' · '+esc(r.peer||'Локальная проверка'):''}</div></td><td>${pathBadge(r.path,r.origin)}<div class="muted mono">${esc(r.rule||r.upstream||r.exclusion||'')}</div>${r.group?`<div class="muted">${esc(groupName(r.group))}</div>`:''}</td><td class="mono">${esc((r.answers||[]).join(', ')||r.rcode)}${r.error?`<div class="error-text">${esc(r.error)}</div>`:''}</td><td class="mono">${ms(r.milliseconds)}</td><td>${ob('Разобрать','explain',`data-domain="${esc(r.domain)}" data-type="${esc(r.type)}"`,'small')}</td></tr>`).join('')}
+function aiJournalNote(r){
+ const note={coalesced:'Объединён с таким же запросом',profile_pause:'Пауза маршрута группы',endpoint_pause:'Сервер на паузе или занят восстановлением'}[r.ai_note];
+ const last=r.attempts?.[r.attempts.length-1];
+ const reason={timeout:'Тайм-аут',certificate:'Ошибка сертификата',transport:'Ошибка соединения'}[last?.failure];
+ const ptr={stored:'Ошибка PTR сохранена до 5 с',disabled:'Кэш отключён',cd:'PTR с флагом CD без кэша',protected:'Защищённый отказ без кэша',skipped:'Ошибка PTR не сохранена'}[r.ptr_cache];
+ const label=[note || (r.rcode==='SERVFAIL' && reason),ptr].filter(Boolean).join(' · ');
+ return label?`<div class="muted">${esc(label)}</div>`:'';
+}
+function queryRows(rows,compact=false){return rows.map(r=>`<tr><td class="mono">${new Date(r.time).toLocaleTimeString('ru-RU',{hour12:false})}${r.diagnostic?'<div class="muted">Проверка из панели</div>':''}</td><td><strong class="mono">${esc(r.domain)}</strong><div class="muted">${esc(r.type)}${!compact?' · '+esc(r.peer||'Локальная проверка'):''}</div></td><td>${pathBadge(r.path,r.origin)}${aiJournalNote(r)}<div class="muted mono">${esc(r.rule||r.upstream||r.exclusion||'')}</div>${r.group?`<div class="muted">${esc(groupName(r.group))}</div>`:''}</td><td class="mono">${esc((r.answers||[]).join(', ')||r.rcode)}${r.error?`<div class="error-text">${esc(r.error)}</div>`:''}</td><td class="mono">${ms(r.milliseconds)}</td><td>${ob('Разобрать','explain',`data-domain="${esc(r.domain)}" data-type="${esc(r.type)}"`,'small')}</td></tr>`).join('')}
 const chartData=new WeakMap();
 const chartObserver=new ResizeObserver(entries=>{for(const {target} of entries)drawActivityChart(target)});
 function activityGeometry(data,minutes,width,height){
@@ -127,17 +140,15 @@ function drawActivityChart(host){
 }
 function fitActivityCharts(data){
  chartObserver.disconnect();
- document.documentElement.style.setProperty('--topbar-height',Math.ceil(document.querySelector('.topbar').getBoundingClientRect().height)+'px');
  for(const host of document.querySelectorAll('.chart-canvas')){
   chartData.set(host,{data,minutes:Number(host.dataset.minutes)});drawActivityChart(host);chartObserver.observe(host);
  }
 }
-window.addEventListener('resize',()=>document.documentElement.style.setProperty('--topbar-height',Math.ceil(document.querySelector('.topbar').getBoundingClientRect().height)+'px'));
 function activityChart(data,minutes=chartMinutes){
  return `<div class="chart-legend"><span class="cyan">● Все запросы</span><span class="violet">● Кэш</span><span class="green">● HOSTS</span><span class="error-text">● Ошибки</span></div><div class="chart-canvas" data-minutes="${minutes}"><svg class="activity-chart" viewBox="0 0 800 230" role="img" aria-label="Реальные DNS-запросы по минутам"></svg></div><p class="chart-caption muted">${data.total?'Показаны запросы, дошедшие до нашего движка.':'Запросов пока нет. График заполнится по мере работы DNS.'} Системный кэш роутера здесь не учитывается.</p>`
 }
 function statCards(data){const count=data.paths||{},minute=Math.floor(new Date(data.now).getTime()/60000),current=(data.buckets||[]).find(b=>b.minute===minute)?.total||0;
- const cards=[['В текущую минуту',num(current),'Запросов к DNS-движку','activity','cyan'],['Всего запросов',num(data.total),'С запуска DNS-процесса','globe','blue'],['Ответов из кэша',data.total?msNumber(100*(count.cache||0)/data.total)+'%':'—',num(count.cache)+' ответов · '+num(data.cache_entries)+' записей','database','violet'],['Средний ответ',data.total?ms(data.mean_ms):'—','HOSTS, кэш и внешние DNS','activity','green'],['Ошибки DNS',num(data.errors),'SERVFAIL, REFUSED и ошибки обмена','shield','rose'],['Локальные правила',num(status.domains),num(status.wildcards)+' масок · '+num(count.hosts)+' ответов HOSTS','layers','amber']];
+ const cards=[['В текущую минуту',num(current),'Запросов к DNS-движку','activity','cyan'],['Всего запросов',num(data.total),'С запуска DNS-процесса','globe','blue'],['Ответов из кэша',data.total?msNumber(100*(count.cache||0)/data.total)+'%':'—',num(count.cache)+' ответов · '+num(data.cache_entries)+' записей','database','violet'],['Средний ответ',data.total?ms(data.mean_ms):'—','HOSTS, кэш и внешние DNS','activity','green'],['Ошибки DNS',num(data.errors),data.error_counts?`PTR ${num(data.error_counts.ptr)} · Обычный DNS ${num(data.error_counts.other)} · DNS-AI ${num(data.error_counts.dns_ai)}`:'SERVFAIL, REFUSED и FORMERR','shield','rose'],['Локальные правила',num(status.domains),num(status.wildcards)+' масок · '+num(count.hosts)+' ответов HOSTS','layers','amber']];
  return `<div class="cards overview-metrics">${cards.map(([label,value,sub,i,tone])=>`<div class="card"><div><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${sub}</div></div><span class="metric-icon ${tone}">${icon(i)}</span></div>`).join('')}</div>`}
 function dashboardHosts(data){
  const enabled=status.applied_hosts_enabled;
@@ -241,14 +252,31 @@ async function journalPage(refresh=false){
  if(refresh&&(logPaused||document.activeElement?.closest('#journal-filters')))return;
  logRecording=data.logging;
  if(refresh){updateJournal(data);return}
- $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob('<span class="switch-track" aria-hidden="true"></span>Автообновление','pause-log',`role="switch" aria-checked="${!logPaused}"`)}${ob('<span class="switch-track" aria-hidden="true"></span>Запись','toggle-log',`role="switch" aria-checked="${!!data.logging}"`)}${link('Скачать журнал','journal')}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, отправитель, IP или CNAME…" value="${esc(logSearch)}"><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
- updateJournal(data)
+ $('#content').innerHTML=`<section class="panel journal-panel"><div class="panel-head"><div><h2>Журнал DNS-запросов</h2><p class="muted">Последние ${data.capacity} записей · в памяти · очищаются при перезапуске DNS</p></div><div class="actions">${ob('<span class="switch-track" aria-hidden="true"></span>Автообновление','pause-log',`role="switch" aria-checked="${!logPaused}"`)}${ob('<span class="switch-track" aria-hidden="true"></span>Запись','toggle-log',`role="switch" aria-checked="${!!data.logging}"`)}${link('Скачать журнал','journal')}${ob('Очистить журнал','clear-log','','danger')}</div></div><form id="journal-filters" class="filters"><div class="journal-search"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, отправитель, IP или CNAME…" value="${esc(logSearch)}"><button type="button" aria-label="Очистить поиск" title="Очистить поиск (Esc)">×</button></div><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form><div id="journal-live"></div><p class="note">В схеме через штатный DNS роутера адрес отправителя может принадлежать самому роутеру. Это журнал запросов, дошедших до SmartDNS, а не полный список действий устройств.</p></section>`;
+ const input=$('#journal-filters input[name=q]');
+ const clear=$('.journal-search button');
+ function syncClear(){clear.hidden=!input.value&&!logSearch}
+ function clearSearch(){
+  input.value='';
+  input.form.requestSubmit();
+ }
+ syncClear();
+ input.addEventListener('input',syncClear);
+ clear.addEventListener('click',clearSearch);
+ input.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&!e.isComposing&&!clear.hidden){e.preventDefault();clearSearch()}
+ });
+ updateJournal(data);
 }
 function updateJournal(data){const el=$('#journal-live');if(!el)return;
  const recording=document.querySelector('[data-observe="toggle-log"]');
  if(recording)recording.setAttribute('aria-checked',String(!!data.logging));
- el.innerHTML=`<div class="log-status"><span class="badge ${data.logging?'ok':'warn'}">${data.logging?'● Запись включена':'○ Запись отключена'}</span><span class="muted">${logPaused?'Просмотр приостановлен':'Обновление каждые 5 секунд'} · сохранено ${data.retained} · найдено ${data.filtered}</span></div>${table(['Время','Домен / тип / отправитель','Обработка','Ответ / код','Задержка','Действия'],queryRows(data.rows||[]))}<div class="pager"><span class="muted">${data.filtered?Math.min(logOffset+1,data.filtered):0}–${Math.min(logOffset+50,data.filtered)} из ${data.filtered}</span><div class="actions">${ob('←','log-prev','',logOffset?'':'disabled')}${ob('→','log-next','',logOffset+50<data.filtered?'':'disabled')}</div></div>`}
+ const rows=data.rows||[],template=document.createElement('template');
+ template.innerHTML=`<div id="journal-live"><div class="log-status"><span class="badge ${data.logging?'ok':'warn'}">${data.logging?'● Запись включена':'○ Запись отключена'}</span><span class="muted">${logPaused?'Просмотр приостановлен':'Обновление каждые 5 секунд'} · сохранено ${data.retained} · найдено ${data.filtered}</span></div>${table(['Время','Домен / тип / отправитель','Обработка','Ответ / код','Задержка','Действия'],queryRows(rows))}<div class="pager"><span class="muted">${data.filtered?Math.min(logOffset+1,data.filtered):0}–${Math.min(logOffset+50,data.filtered)} из ${data.filtered}</span><div class="actions">${ob('←','log-prev','',logOffset?'':'disabled')}${ob('→','log-next','',logOffset+50<data.filtered?'':'disabled')}</div></div></div>`;
+ patchLiveNode(el,template.content.firstElementChild);
+}
 function diagnosticStatistics(data){
+ const failures=(data.upstreams||[]).filter(s=>s.last_probe_tls_error);
  const paths=data.paths||{};
  const ranked=values=>Object.entries(values||{}).sort((a,b)=>b[1]-a[1]);
  const rows=entries=>entries.map(([label,count])=>`<tr><td class="mono">${esc(label)}</td><td>${num(count)}</td></tr>`).join('');
@@ -259,12 +287,19 @@ function diagnosticStatistics(data){
   </div>`).join('');
  return `<div class="diagnostic-stats-grid">
   <section class="panel"><h2>Способы обработки</h2>${processing}</section>
-  <section class="panel"><h2>Типы DNS-запросов</h2>${table(['Тип','Запросов'],rows(ranked(data.types)))}</section>
+  <section class="panel"><h2>Типы DNS-запросов</h2>${table(['Тип','Запросов'],rows(ranked(data.types)))}
+   ${data.error_counts?`<h2>Ошибки с запуска DNS</h2>
+   ${table(['Запросы','Ошибок'],rows([['PTR',data.error_counts.ptr],['Обычный DNS',data.error_counts.other],['DNS-AI',data.error_counts.dns_ai]]))}
+   <p class="muted">Из них повторных PTR из кэша — ${num(data.cached_ptr_errors||0)}. Обычный DNS включает ручные группы и Gateway.</p>`:''}
+  </section>
   <section class="panel">
    <h2>Частые домены в сохранённом журнале</h2>
    <p class="muted">По последним ${num(data.retained)} записям журнала.</p>
    ${table(['Домен','Запросов'],rows(ranked(data.top_domains).slice(0,20)))}
   </section>
+  ${failures.length?`<section class="panel tls-history"><h2>Ошибки TLS при фоновых проверках DNS</h2>
+   ${failures.map(s=>`<div><strong>${esc(s.server)}</strong>${probeFailure(s)}</div>`).join('')}
+  </section>`:''}
  </div>`;
 }
 async function refreshDiagnosticStatistics(){
@@ -421,7 +456,10 @@ async function refreshAiGroups(){
      text=(browserCheck?text:'Работает через DNS-AI')+' · '+state.url;
    }
    else if(text==='Ожидает применения')text+=' · '+detail[0];
-   if(state.claude_challenge_url && ['retry','unavailable'].includes(state.phase))text=detail[0]+' · Cloudflare запросил проверку для Claude';
+   if(state.scan_error && !['paused','unsupported'].includes(state.phase)){
+    const notice=state.active_url?'Проверка не завершена · сохранён маршрут '+state.active_url:'Проверка не завершена · ожидается повтор';
+    text=node.dataset.groupState==='Ожидает применения'?'Ожидает применения · '+notice:notice;
+   }else if(state.claude_challenge_url && ['retry','unavailable'].includes(state.phase))text=detail[0]+' · Cloudflare запросил проверку для Claude';
    if(node.textContent!==text)node.textContent=text;
    node.title=state.active_url||state.url||'';
    const diagnostic=node.closest('section')?.querySelector('[data-ai-detail] div');
@@ -429,13 +467,22 @@ async function refreshAiGroups(){
     const reason={another_transport:'Другой транспорт того же поставщика',another_provider:'Замена поставщика',first_choice:'Первый выбранный адрес'};
     const proof={confirmed:'подтверждён',blocked:'ограничен',unknown:'неопределён',cloudflare_challenge:'— требуется проверка Cloudflare',browser_check:'— регион подходит, вход требует проверки браузера',failed:'не подтверждён'};
     const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini',grok:'Grok'};
+    const stats=state.statistics;
     const lines=[
      ['Подобранный адрес',state.url],
      ['Активный маршрут',state.active_url],
-     ['Резерв другого провайдера',state.standby_url && [state.standby_url,date(state.standby_checked)].join(' · ')],
+     ['Доступный резерв',stats ? stats.available?.join(', ') || 'Нет' : state.standby_url],
+     ['Сбои DNS с запуска',stats && ('Связь '+stats.transport+' · REFUSED '+stats.refused+' · SERVFAIL '+stats.servfail+' · защищённые отказы '+stats.protected_dns)],
+     ['Отказы сервиса',stats && String(stats.service)],
+     ['Ответы при сбоях',stats && ('Резерв '+stats.standby+' · устаревший кэш '+stats.stale)],
+     ['Без ответа при отказе',stats && String(stats.exhausted)],
+     ['Пропуски из-за паузы',stats && String(stats.skipped)],
+     ['Ограничение основного маршрута',stats?.pause_seconds?`До ${stats.pause_seconds} с · возможно досрочное восстановление`:''],
      ['Проверяем после клиентских ошибок',state.incident_name],
      ['Поиск по каталогу',searchSummary(state.search)],
-     ['Проверка Cloudflare для Claude',state.claude_challenge_url && ('Запрошена через '+state.claude_challenge_url)],
+     ['Сбой проверки',state.scan_error && ((state.scan_error==='invalid_result'?'Не удалось прочитать результат':'Процесс проверки не завершился успешно')+' · '+date(state.scan_error_at))],
+     ['Ошибка TLS при проверке',state.probe?.tls_error],
+     ['Проверка Cloudflare для Claude',state.claude_challenge_url && ((state.scan_error?'Предыдущая проверка через ':'Запрошена через ')+state.claude_challenge_url)],
      ['Последнее переключение',state.switched&&[date(state.switched),reason[state.switch_reason]].filter(Boolean).join(' · ')],
      ['Геообход',Object.entries(state.probe?.services||{}).map(([k,v])=>serviceNames[k]+' '+(proof[v]||v)).join(' · ')],
      ['Проверка',state.probe?`${state.probe.encrypted_dns_ok?'Защищённый DNS подтвердился':'Без ответа DNS'} · ${state.probe.service_tls_ok?'TLS сервиса подтверждён':'Без подтверждения TLS'} · ${ms(state.probe.latency_ms)} · тайм-аутов ${state.probe.timeouts}`:''],
@@ -468,7 +515,11 @@ function hostsModeForm(){
 function groupDomainKey(entry){
  const domain=entry.toLowerCase().replace(/[。．｡]/g,'.').replace(/\.$/,'');
  const zone=domain.startsWith('*.')||domain.startsWith('.');
- let name=zone?domain.replace(/^\*?\./,''):domain;
+ const inclusive=!zone&&domain.startsWith('*');
+ const fragment=domain.endsWith('*');
+ if(fragment&&zone)return null;
+ let name=zone?domain.replace(/^\*?\./,''):domain.slice(inclusive?1:0,fragment?-1:undefined);
+ if(fragment&&/[^\x00-\x7f]/.test(name))return null;
  if(/[^\x00-\x7f]/.test(name)){
   // Reject URL syntax before letting the browser apply its IDNA conversion.
   if(!/^[\p{L}\p{N}\p{M}.\-]+$/u.test(name))return null;
@@ -476,9 +527,9 @@ function groupDomainKey(entry){
   try{name=new URL('https://'+name+suffix).hostname.slice(0,-suffix.length)}
   catch{return null}
  }
- const key=(zone?'*.':'')+name;
+ const key=(zone?'*.':inclusive?'*':'')+name+(fragment?'*':'');
  const labels=name.split('.');
- if((!zone&&labels.length<2)||key.length>253||
+ if((!zone&&!fragment&&labels.length<2)||key.length>253||
     !labels.every(label=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))return null;
  return key;
 }
@@ -502,7 +553,7 @@ function groupForm(id='', presetId=''){
  const skipped=(preset?.domains||[]).filter(domain=>Object.hasOwn(assignments,domain)&&assignments[domain]!==id).length;
  const domains=[...existing,...additions];
  const presetNote=preset?`<p class="muted">${id?`Добавлено в список из шаблона: ${additions.length}. `:''}${skipped?`Правил в других группах: ${skipped}. `:''}Точное имя действует на один домен. Маска *.chatgpt.com охватывает поддомены.</p>`:'';
- modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="example.com&#10;*.example.com&#10;.ru">${esc(domains.join('\n'))}</textarea><span class="muted">Можно вводить кириллицу, например *.пример.рф. При сохранении домен переводится в Punycode. Для всей зоны используйте .ru или *.ru. Точный домен и более длинная маска имеют приоритет.</span></label>
+ modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="example.com&#10;*.example.com&#10;.ru">${esc(domains.join('\n'))}</textarea><span class="muted">Можно вводить кириллицу, например *.пример.рф. При сохранении домен переводится в Punycode. Для зоны используйте .ru или *.ru. *example.com включает сам домен и поддомены, *.example.com — только поддомены. lord* ищет в начале имени, *lord* — в любой части (латиница, цифры, дефис и точка). Сначала действует точный домен, затем самая конкретная доменная маска, затем самый длинный фрагмент.</span></label>
   <div class="actions"><button type="button" class="small" data-deduplicate>Удалить дубли</button><span class="muted" role="status" data-duplicates></span></div>
   ${presetNote}${toggle('ai_dns','Умный DNS-AI',g.ai_dns)}${field('dns','Отдельный DNS группы',g.dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"'+(g.ai_dns?' disabled':''))}${select('ai_transport','Транспорт DNS-AI',[['auto','Автоматически'],...Object.entries(dnsTransportNames)],g.ai_transport||'auto').replace('<select ',g.ai_dns?'<select ':'<select disabled ')}${toggle('enabled','Группа включена',g.enabled)}<p class="muted">DNS-AI автоматически подбирает один сервер для доменов ChatGPT, Claude, Gemini или Grok. Для ручного режима доступны h3://, quic://, tls:// и https://. Пустое поле использует общий DNS.</p><button class="primary">Сохранить группу</button></form>`);
  const form=$('#group-form'),input=form.elements.domains;

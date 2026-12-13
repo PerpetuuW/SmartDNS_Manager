@@ -7,6 +7,7 @@
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <openssl/rand.h>
+#include <openssl/err.h>
 #include <openssl/x509v3.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -236,6 +237,8 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     if (!server->short_idle) ngtcp2_conn_set_keep_alive_timeout(state->conn,10*NGTCP2_SECONDS);
     return state;
 failed:
+    if (ERR_peek_last_error())
+        server->health.tls_error=tls_failure_capture(state->ssl,"QUIC setup",0,0,0);
     quic_close(state); return NULL;
 }
 static int write_packets(struct quic_state *state,uint64_t deadline) {
@@ -301,6 +304,7 @@ static int read_packets(struct quic_state *state) {
         if (size<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
         if (size<=0) return -1;
         ngtcp2_pkt_info info={0};
+        ERR_clear_error();
         if (ngtcp2_conn_read_pkt(state->conn,&path,&info,packet,(size_t)size,timestamp())) return -1;
     }
     return 0;
@@ -319,6 +323,7 @@ void quic_maintain(struct upstream *server) {
 }
 int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,size_t length,
                  uint8_t *answer,size_t *answer_length,uint64_t deadline) {
+    ERR_clear_error();
     struct quic_state *state=server->quic;
     if (state && (state->pending>=64 || ngtcp2_conn_get_expiry(state->conn)<=timestamp())) {
         if (state->pending>=64 || ngtcp2_conn_handle_expiry(state->conn,timestamp())) {
@@ -385,6 +390,11 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
     collect_requests(state);
     return 0;
 failed:
-    server->health.certificate_error|=SSL_get_verify_result(state->ssl)!=X509_V_OK;
+    {
+        struct tls_failure f=tls_failure_capture(state->ssl,handshaking ? "QUIC handshake" : "QUIC",
+                                                0,0,ngtcp2_conn_get_tls_alert2(state->conn));
+        if (f.stage) server->health.tls_error=f;
+        server->health.certificate_error|=f.verify!=X509_V_OK;
+    }
     quic_close(state); server->quic=NULL; return -1;
 }

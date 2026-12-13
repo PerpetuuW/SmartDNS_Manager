@@ -5,14 +5,14 @@
 | Компонент | Версия | Лицензия и источник |
 |---|---|---|
 | LobeHub Icons (значки четырёх групп ИИ) | 1.107.0 | MIT, https://github.com/lobehub/lobe-icons |
-| OpenSSL | 3.5.9 | Apache-2.0, https://github.com/openssl/openssl/tree/openssl-3.5.9 |
+| OpenSSL | 3.5.10 | Apache-2.0, https://github.com/openssl/openssl/tree/openssl-3.5.10 |
 | ngtcp2 | 1.26.0 | MIT, https://github.com/ngtcp2/ngtcp2/tree/v1.26.0 |
 | nghttp3 | 1.19.0 | MIT, https://github.com/ngtcp2/nghttp3/tree/v1.19.0 |
 | puff | 2.3 из zlib 1.3.2 | Zlib, https://github.com/madler/zlib/tree/v1.3.2/contrib/puff |
 | json-c | 0.19 + f291fa8 | MIT, https://github.com/json-c/json-c/pull/936 |
 | musl | из Zig 0.12.1 | MIT, https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT |
 | Компоненты Zig | 0.12.1 | MIT, https://github.com/ziglang/zig/tree/0.12.1 |
-| Mozilla CA bundle | 2026-11-05 | MPL-2.0, https://curl.se/docs/caextract.html |
+| Mozilla CA bundle | 2026-12-03 | MPL-2.0, https://curl.se/docs/caextract.html |
 | RussiaFancyLists | начальный снимок и каталог HOSTS | MIT, уведомление поставщика |
 | Оформление веб-интерфейса | ранее использованные элементы | MIT, сохранённое уведомление keenetic-doq-web-MIT.txt |
 

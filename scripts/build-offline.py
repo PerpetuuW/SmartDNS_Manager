@@ -34,10 +34,15 @@ text=f'''SmartDNS Manager {VERSION} — автономный установщи�
 2. Подключитесь по root SSH, выполните:
    cd /tmp/smartdns-kit
    sh install-local.sh --check
-3. Keenetic / Netcraze с Entware:
+3. Если уже установлена версия 0.6.x или новее, сохраните копию настроек через панель
+   и выполните обновление с сохранением данных
+   sh install-local.sh --update
+   Затем переходите к шагу 5.
+
+   Для первой установки на Keenetic / Netcraze с Entware выполните
    sh install-local.sh 192.168.1.1
    Подставьте LAN IPv4 своего роутера.
-   OpenWrt:
+   Для первой установки на OpenWrt выполните
    sh install-local.sh
 4. При чистой установке на Keenetic можно выбрать «Приоритет SmartDNS». Для него нужен
    компонент DNS-over-TLS и рабочий штатный DNS на случай отказа. На OpenWrt
@@ -60,7 +65,6 @@ quic://dns.adguard-dns.com
 quic://dns.alidns.com:853
 quic://doq.ffmuc.net
 Личные настройки и пароли в комплект не включены.
-Для обновления установленной версии 0.6.x или новее выполните sh install-local.sh --update.
 Для полного удаления установленного менеджера выполните:
   /opt/sbin/smartdns-manager uninstall --yes
 На OpenWrt: /usr/sbin/smartdns-manager uninstall --yes

@@ -16,14 +16,14 @@ static uint64_t fake_now(void) { return 60000; }
 #define dns_now_ms fake_now
 #define upstream_exchange fake_dns
 #define m_https_probe fake_https
-#define m_exec fake_exec
+#define m_exec_stdout fake_exec
 #define m_ipc fake_ipc
 #define m_fetch_dns_list fake_list
 #include "../../manager/src/ai_dns.c"
 #undef dns_now_ms
 #undef upstream_exchange
 #undef m_https_probe
-#undef m_exec
+#undef m_exec_stdout
 #undef m_ipc
 #undef m_fetch_dns_list
 
@@ -33,7 +33,7 @@ static const char reserve[] = "https://reserve.example.net/dns-query";
 static unsigned ipv6_checks, scans, reloads;
 static bool expect_sample;
 static bool full_down, reserve_down, ipv6_only, ipv6_block, service_down;
-static uint64_t signal_ms;
+static uint64_t signal_ms, wake_ms;
 static unsigned sample_rcode;
 enum aaaa_fixture { PUBLIC_V6, NO_V6_SOA, BARE, OPT_ONLY, ZERO_V6, REFUSAL, TIMEOUT };
 static enum aaaa_fixture full_web, full_api;
@@ -220,10 +220,18 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
     return 0;
 }
 
+bool m_manager_stopping(void) { return false; }
+static int scan_failure;
 static int fake_exec(const char *path, char *const args[], struct buffer *out, unsigned limit) {
     assert(!strcmp(path, "/proc/self/exe") && !strcmp(args[1], "ai-dns-scan") &&
            !strcmp(args[4], grok_phase ? "79" : "7") && limit == AI_SCAN_SECONDS);
     scans++;
+    if (scan_failure==1) return -1;
+    if (scan_failure==2) return m_buffer(out,"{}",2);
+    if (scan_failure==3) {
+        char *child[]={"/proc/self/exe","--probe-log",NULL};
+        return m_exec_stdout(child[0],child,out,5);
+    }
     if (expect_sample) assert(args[5] && !strcmp(args[5], sample_name) && !strcmp(args[6], "65"));
     else assert(!args[5]);
     J *row = json_object_new_object();
@@ -243,6 +251,12 @@ static J *fake_ipc(struct manager *m, const char *method, const char *path, J *b
         m_num(reply, "profiles", 1U << 7);
         m_text(reply, "7", running_url);
         if (grok_phase) m_num(reply, "profiles_grok", UINT64_C(1) << 39);
+        if (wake_ms) {
+            J *all=json_object_new_object(), *stats=json_object_new_object();
+            m_num(stats,"wake_ms",(int64_t)wake_ms);
+            m_add(all,"7",stats);
+            m_add(reply,"statistics",all);
+        }
         if (signal_ms) {
             J *errors = json_object_new_object(), *sample = json_object_new_object();
             m_text(sample, "name", sample_name);
@@ -252,7 +266,7 @@ static J *fake_ipc(struct manager *m, const char *method, const char *path, J *b
             m_add(reply, "errors", errors);
         }
     } else {
-        assert(!strcmp(path, "/reload"));
+        assert(!strcmp(path, "/ai-routes"));
         reloads++;
         running_url = full;
     }
@@ -524,7 +538,14 @@ static void check_claude_browser_route(struct manager *m, struct bootstrap_serve
     uncertain_web = NULL;
 }
 
-int main(void) {
+int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--probe-log")) {
+        fprintf(stderr,"SmartDNS DNS-AI probe profile=7 host=reserve.example.net port=443: OpenSSL test failure\n");
+        printf("{\"phase\":\"ready\",\"url\":\"%s\",\"next\":%lld,"
+               "\"probe\":{\"services\":{\"claude\":\"browser_check\"}}}\n",
+               full,(long long)time(NULL)+AI_HEALTH_SECONDS);
+        return 0;
+    }
     struct dns_question sample = {.type=65, .class_id=1};
     strcpy(sample.name, sample_name);
     struct ai_failures *signal = NULL;
@@ -539,6 +560,19 @@ int main(void) {
     assert(!ai_recent_failures(signal, 70000));
     ai_note_reply(&signal, &sample, 0, 71000);
     assert(!signal);
+    ai_note_reply(&signal,&sample,5,72000);
+    ai_note_reply(&signal,&sample,5,73000);
+    struct dns_question other=sample;
+    other.type=1;
+    ai_note_reply(&signal,&other,-1,74000);
+    assert(!ai_recent_failures(signal,74000));
+    strcpy(other.name,"other.example");
+    ai_note_reply(&signal,&other,-1,75000);
+    ai_note_reply(&signal,&other,-1,76000);
+    assert(!ai_recent_failures(signal,76000));
+    ai_note_reply(&signal,&other,-1,77000);
+    assert(ai_recent_failures(signal,77000));
+    free(signal);
     struct manager m = {0};
     struct bootstrap_servers boot = {0};
     uint8_t *wire = malloc(DNS_MAX_PACKET);
@@ -672,6 +706,8 @@ int main(void) {
     reserve_down = true;
     row = scan(&m, 7, retry, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(row, "url"), full) && !strcmp(m_str(row, "phase"), "unavailable"));
+    assert(!m_get(row,"standby_urls"));
+    assert(m_int(row,"next")-time(NULL)<=AI_RETRY_SECONDS);
     json_object_put(row);
     json_object_put(retry);
     full_down = reserve_down = false;
@@ -699,9 +735,77 @@ int main(void) {
         "{\"protocol\":\"doh\",\"url\":\"https://reserve.example.net/dns-query\"}]}]}");
     J *seed = json_object_new_object();
     m_text(seed, "url", full);
+    /* A timer inherited from an older build cannot postpone the first
+     * independent standby until the next half-hour. */
+    m_num(seed,"next_alternative",time(NULL)+AI_ALTERNATIVE_SECONDS);
+    for (unsigned service=1;service<=DNS_AI_GROK;service<<=1) {
+        unsigned id=dns_ai_profile_id(service,0);
+        reserve_down=true;
+        J *none=scan(&m,id,seed,catalog,&boot,wire,NULL);
+        reserve_down=false;
+        assert(!strcmp(m_str(none,"phase"),"ready") && !m_get(none,"standby_urls"));
+        assert(m_get(m_get(none,"history"),reserve));
+        assert(!m_get(m_get(none,"history"),"tls://peer.example.net"));
+        assert(m_int(none,"next_alternative")<=time(NULL)+AI_HEALTH_SECONDS);
+        assert(m_int(none,"next_alternative")>=time(NULL)+AI_HEALTH_SECONDS-1);
+        json_object_put(none);
+        J *good=scan(&m,id,seed,catalog,&boot,wire,NULL);
+        assert(!strcmp(m_str(good,"standby_url"),reserve));
+        assert(m_int(good,"next_alternative")>=time(NULL)+AI_ALTERNATIVE_SECONDS-1);
+        json_object_put(good);
+    }
     row = scan(&m, 1, seed, catalog, &boot, wire, NULL);
+    assert(m_int(row,"next_alternative")>=time(NULL)+AI_ALTERNATIVE_SECONDS-1);
+    m_num(seed,"next_alternative",0);
     assert(!m_get(m_get(row, "history"), "tls://peer.example.net"));
     assert(!strcmp(m_str(row, "standby_url"), reserve));
+    assert(m_ai_standby_until(row,1,time(NULL))>time(NULL));
+    assert(!m_ai_standby_until(row,2,time(NULL)));
+    assert(!m_ai_standby_until(row,1,time(NULL)+7201));
+    assert(json_object_array_length(m_get(row,"standby_urls"))==1);
+    assert(m_int(row,"next")-time(NULL)>=AI_HEALTH_SECONDS-1);
+    {
+        const struct ai_candidate many[]={
+            {"full","Full",full},{"full","Full","tls://full.example.net"},
+            {"reserve","Reserve",reserve},{"reserve","Reserve","tls://reserve.example.net"},
+            {"two","Two","tls://two.example.net"},{"three","Three","tls://three.example.net"},
+            {"four","Four","tls://four.example.net"}
+        };
+        J *proofs=json_object_new_object();
+        J *verified=m_get(m_get(row,"history"),reserve);
+        for (size_t j=0;j<7;j++) m_add(proofs,many[j].url,json_object_get(verified));
+        const struct ai_candidate *pool[AI_STANDBYS];
+        time_t at=time(NULL);
+        assert(standbys(many,7,many[0],proofs,1,at,pool)==3);
+        assert(pool[0]==many+2 && pool[1]==many+4 && pool[2]==many+5);
+        assert(!standbys(many,7,many[0],proofs,2,at,pool));
+        assert(!standbys(many,7,many[0],proofs,1,at+7201,pool));
+        /* A lone transport timeout must not erase the last independent proof.
+         * Rank it after healthy endpoints and never extend its expiry. */
+        struct ai_probe timeout={.errors=2,.transport_errors=2,.timeouts=2};
+        int64_t expiry=proof_until(verified,1,at);
+        save_probe(proofs,reserve,&timeout,1,false,at+1);
+        assert(proof_until(m_get(proofs,reserve),1,at+2)==expiry);
+        assert(!proof_until(m_get(proofs,reserve),2,at+2));
+        assert(!proof_until(m_get(proofs,reserve),1,at+7201));
+        assert(standbys(many,7,many[0],proofs,1,at+2,pool)==3 && pool[0]!=many+2);
+        save_probe(proofs,reserve,&timeout,1,false,at+2);
+        assert(!proof_until(m_get(proofs,reserve),1,at+3));
+        m_add(proofs,reserve,json_object_get(verified));
+        timeout.services[0]=AI_BLOCKED;
+        save_probe(proofs,reserve,&timeout,1,false,at+3);
+        assert(!proof_until(m_get(proofs,reserve),1,at+4));
+        m_add(proofs,reserve,json_object_get(verified));
+        /* Even a long run of failed probes must not evict the reserves. */
+        for (int j=0;j<20;j++) {
+            char bad[64];
+            snprintf(bad,sizeof(bad),"tls://bad%d.example.net",j);
+            save_probe(proofs,bad,&(struct ai_probe){0},1,false,at+j);
+        }
+        assert(json_object_object_length(proofs)==8);
+        assert(standbys(many,7,many[0],proofs,1,at+20,pool)==3);
+        json_object_put(proofs);
+    }
     m_num(row, "next_alternative", 0);
     check = scan(&m, 1, row, catalog, &boot, wire, NULL);
     assert(!strcmp(m_str(check, "url"), full) && m_get(m_get(check, "history"), reserve));
@@ -747,6 +851,8 @@ int main(void) {
     assert(dns_ai_profile_id(7, 4) == 39 && dns_ai_profile_id(8, 3) == 64 && dns_ai_services(79) == 15);
     assert(m_ai_route("quic://resolver.example.net", 64) &&
            !m_ai_route("https://resolver.example.net/dns-query", 64));
+    assert(domain_profile("*grok.com") == DNS_AI_GROK && domain_profile("*chatgpt.com") == 1 &&
+           !domain_profile("*notgrok.com") && !domain_profile("*grok*"));
     assert(domain_profile("*.grok.com") == DNS_AI_GROK && domain_profile("assets.grokusercontent.com") == DNS_AI_GROK &&
            domain_profile("accounts.spacexsi.com") == DNS_AI_GROK && domain_profile("us.api.x.ai") == DNS_AI_GROK &&
            !domain_profile("notgrok.com") && !domain_profile("x.com"));
@@ -846,9 +952,45 @@ int main(void) {
     assert(scans == 3 && reloads == 1);
     m_ai_tick(&m);
     assert(scans == 3 && reloads == 1);
+    signal_ms=0;
+    wake_ms=fake_now();
+    m.ai_checked_ms[7]=wake_ms-14999;
+    m_ai_tick(&m);
+    assert(scans==3);
+    m.ai_checked_ms[7]=wake_ms-15000;
+    m_ai_tick(&m);
+    m_ai_tick(&m);
+    assert(scans==4 && reloads==1);
     J *status = m_ai_status(&m);
+    assert(m_int(m_get(m_get(status,"ai"),"statistics"),"wake_ms")==60000);
+    wake_ms=0;
     assert(!strcmp(m_str(m_get(status, "ai"), "phase"), "ready"));
     json_object_put(status);
+    for (int attempt=1;attempt<=3;attempt++) {
+        scheduled=read_small(&m,AI_STATE);
+        J *last=m_get(scheduled,"7");
+        m_num(last,"next",0);
+        m_text(last,"checked","2026-01-10T00:00:00Z");
+        m_text(last,"claude_challenge_url",full);
+        assert(!m_json_save(state_path,scheduled));
+        json_object_put(scheduled);
+        scan_failure=attempt;
+        m_ai_tick(&m);
+        status=m_ai_status(&m);
+        J *current=m_get(status,"ai");
+        assert(!strcmp(m_str(current,"phase"),"ready") && !strcmp(m_str(current,"url"),full));
+        if (attempt<3) {
+            assert(!strcmp(m_str(current,"scan_error"),attempt==1?"worker_failed":"invalid_result"));
+            assert(!strcmp(m_str(current,"checked"),"2026-01-10T00:00:00Z"));
+            assert(*m_str(current,"scan_error_at") && !m_ai_service_failed(current));
+        } else {
+            assert(!m_get(current,"scan_error") && !m_get(current,"scan_error_at"));
+            assert(!strcmp(m_str(m_get(m_get(current,"probe"),"services"),"claude"),"browser_check"));
+        }
+        json_object_put(status);
+    }
+    scan_failure=0;
+    assert(scans==7 && reloads==1);
     json_object_put(m.config);
     m.config = m_json_parse("{\"hosts_enabled\":false,\"groups\":["
         "{\"id\":\"mixed\",\"enabled\":true,\"ai_dns\":true,\"ai_transport\":\"dot\"}],"
@@ -859,7 +1001,7 @@ int main(void) {
     dns_ai_profiles_add(&profiles, 79);
     assert(m_ai_apply_ready(&m, profiles));
     m_ai_tick(&m);
-    assert(scans == 4 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
+    assert(scans == 8 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
     J *stored = read_small(&m, AI_STATE);
     assert(!strcmp(m_str(m_get(stored, "7"), "url"), full) &&
            !strcmp(m_str(m_get(stored, "79"), "url"), grok_url));

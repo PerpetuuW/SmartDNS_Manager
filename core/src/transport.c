@@ -233,10 +233,40 @@ void upstream_disconnect(struct upstream *s) {
 }
 void upstream_free(struct upstream *s) { upstream_disconnect(s); }
 
-static int ssl_wait(SSL *ssl, int result, uint64_t deadline) {
-    int error = SSL_get_error(ssl,result);
-    if (error!=SSL_ERROR_WANT_READ && error!=SSL_ERROR_WANT_WRITE) return -1;
-    return dns_wait(SSL_get_fd(ssl),error==SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,deadline);
+/* OpenSSL's error queue is thread-local and can be overwritten by cleanup. */
+struct tls_failure tls_failure_capture(SSL *ssl,const char *stage,int category,int saved_errno,unsigned alert) {
+    struct tls_failure f={.code=ERR_peek_last_error(),.category=category,.alert=alert};
+    if (ssl) f.verify=SSL_get_verify_result(ssl);
+    if (category==SSL_ERROR_SYSCALL) f.system=saved_errno;
+    if (category || f.code || f.verify || alert) f.stage=stage;
+    return f;
+}
+
+const char *tls_failure_text(const struct tls_failure *f,char *out,size_t size) {
+    if (!f->stage) return "";
+    char reason[256]="",verify[160]="",alert[48]="";
+    if (f->code) ERR_error_string_n(f->code,reason,sizeof(reason));
+    else if (f->category==SSL_ERROR_SYSCALL) {
+        if (f->system) snprintf(reason,sizeof(reason),"errno=%d (%s)",f->system,strerror(f->system));
+        else strcpy(reason,"unexpected EOF");
+    } else if (f->category==SSL_ERROR_ZERO_RETURN) strcpy(reason,"close_notify");
+    if (f->verify!=X509_V_OK)
+        snprintf(verify,sizeof(verify)," X509=%ld (%s)",f->verify,X509_verify_cert_error_string(f->verify));
+    if (f->alert) snprintf(alert,sizeof(alert)," TLS alert=%u",f->alert);
+    const char *kind=f->category==SSL_ERROR_SSL ? "SSL_ERROR_SSL " :
+                     f->category==SSL_ERROR_SYSCALL ? "SSL_ERROR_SYSCALL " :
+                     f->category==SSL_ERROR_ZERO_RETURN ? "SSL_ERROR_ZERO_RETURN " : "";
+    snprintf(out,size,"OpenSSL %s: %s%s%s%s",f->stage,kind,reason,verify,alert);
+    return out;
+}
+
+static int ssl_wait(struct upstream *s,int result,uint64_t deadline,const char *stage) {
+    int saved_errno=errno;
+    int error=SSL_get_error(s->tls,result);
+    if (error==SSL_ERROR_WANT_READ || error==SSL_ERROR_WANT_WRITE)
+        return dns_wait(s->fd,error==SSL_ERROR_WANT_READ ? POLLIN : POLLOUT,deadline);
+    s->health.tls_error=tls_failure_capture(s->tls,stage,error,saved_errno,0);
+    return -1;
 }
 static int tls_connect(struct upstream *s, const char *ip, uint64_t deadline) {
     s->fd = open_numeric(ip,s->port,SOCK_STREAM,deadline);
@@ -244,6 +274,7 @@ static int tls_connect(struct upstream *s, const char *ip, uint64_t deadline) {
     /* DoH headers and DoT length prefixes are sent before the DNS payload. */
     const int no_delay = 1;
     setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay));
+    ERR_clear_error();
     SSL_CTX *context = transport_tls_context();
     s->tls = context ? SSL_new(context) : NULL;
     if (!s->tls || !SSL_set_fd(s->tls,s->fd)) return -1;
@@ -257,28 +288,30 @@ static int tls_connect(struct upstream *s, const char *ip, uint64_t deadline) {
     }
     for (;;) {
         ERR_clear_error();
+        errno=0;
         int result = SSL_connect(s->tls);
         if (result==1) return 0;
-        if (ssl_wait(s->tls,result,deadline)) return -1;
+        if (ssl_wait(s,result,deadline,"SSL_connect")) return -1;
     }
 }
-static int tls_exact(SSL *ssl, uint8_t *data, size_t length, bool write, uint64_t deadline) {
+static int tls_exact(struct upstream *s, uint8_t *data, size_t length, bool write, uint64_t deadline) {
     while (length) {
         int block = (int)(length>16384 ? 16384 : length);
         ERR_clear_error();
-        int result = write ? SSL_write(ssl,data,block) : SSL_read(ssl,data,block);
+        errno=0;
+        int result = write ? SSL_write(s->tls,data,block) : SSL_read(s->tls,data,block);
         if (result<=0) {
-            if (ssl_wait(ssl,result,deadline)) return -1;
+            if (ssl_wait(s,result,deadline,write ? "SSL_write" : "SSL_read")) return -1;
             continue;
         }
         data += result; length -= (size_t)result;
     }
     return 0;
 }
-static int tls_line(SSL *ssl, char *line, size_t capacity, uint64_t deadline) {
+static int tls_line(struct upstream *s, char *line, size_t capacity, uint64_t deadline) {
     size_t used=0;
     while (used+1<capacity) {
-        if (tls_exact(ssl,(uint8_t *)line+used,1,false,deadline)) return -1;
+        if (tls_exact(s,(uint8_t *)line+used,1,false,deadline)) return -1;
         if (used && line[used]=='\n' && line[used-1]=='\r') {
             line[used-1]=0; return (int)(used+1);
         }
@@ -289,11 +322,11 @@ static int tls_line(SSL *ssl, char *line, size_t capacity, uint64_t deadline) {
 static int dot_exchange(struct upstream *s,const uint8_t *query,size_t size,
                          uint8_t *answer,size_t *length,uint64_t deadline) {
     uint8_t prefix[2]; dns_put16(prefix,(uint16_t)size);
-    if (tls_exact(s->tls,prefix,2,true,deadline) ||
-        tls_exact(s->tls,(uint8_t *)query,size,true,deadline) ||
-        tls_exact(s->tls,prefix,2,false,deadline)) return -1;
+    if (tls_exact(s,prefix,2,true,deadline) ||
+        tls_exact(s,(uint8_t *)query,size,true,deadline) ||
+        tls_exact(s,prefix,2,false,deadline)) return -1;
     *length=dns_u16(prefix);
-    return *length<12 ? -1 : tls_exact(s->tls,answer,*length,false,deadline);
+    return *length<12 ? -1 : tls_exact(s,answer,*length,false,deadline);
 }
 static int doh_exchange(struct upstream *s,const uint8_t *query,size_t size,
                          uint8_t *answer,size_t *length,uint64_t deadline) {
@@ -305,13 +338,13 @@ static int doh_exchange(struct upstream *s,const uint8_t *query,size_t size,
         "Accept-Encoding: identity\r\nContent-Length: %zu\r\nConnection: keep-alive\r\n\r\n",
         s->path,ipv6 ? "[" : "",s->host,ipv6 ? "]" : "",s->port,size);
     if (n<=0 || n>=(int)sizeof(header) ||
-        tls_exact(s->tls,(uint8_t *)header,(size_t)n,true,deadline) ||
-        tls_exact(s->tls,(uint8_t *)query,size,true,deadline)) return -1;
-    int received=tls_line(s->tls,header,sizeof(header),deadline);
+        tls_exact(s,(uint8_t *)header,(size_t)n,true,deadline) ||
+        tls_exact(s,(uint8_t *)query,size,true,deadline)) return -1;
+    int received=tls_line(s,header,sizeof(header),deadline);
     if (received<0 || (strncmp(header,"HTTP/1.1 200 ",13) && strncmp(header,"HTTP/1.0 200 ",13))) return -1;
     bool content=false,chunked=false,close_connection=false,has_length=false;
     size_t body_size=0,header_size=(size_t)received;
-    while ((received=tls_line(s->tls,header,sizeof(header),deadline))>0) {
+    while ((received=tls_line(s,header,sizeof(header),deadline))>0) {
         header_size+=(size_t)received;
         if (header_size>16384) return -1;
         if (!*header) break;
@@ -339,25 +372,25 @@ static int doh_exchange(struct upstream *s,const uint8_t *query,size_t size,
     *length=0;
     if (chunked) {
         for (;;) {
-            if (tls_line(s->tls,header,sizeof(header),deadline)<0) return -1;
+            if (tls_line(s,header,sizeof(header),deadline)<0) return -1;
             char *end;
             unsigned long count=strtoul(header,&end,16);
             if (end==header || (*end && *end!=';') || count>DNS_MAX_PACKET-*length) return -1;
             if (!count) {
                 size_t trailers=0;
                 do {
-                    received=tls_line(s->tls,header,sizeof(header),deadline);
+                    received=tls_line(s,header,sizeof(header),deadline);
                     if (received<0 || (trailers+=(size_t)received)>16384) return -1;
                 } while (*header);
                 break;
             }
-            if (tls_exact(s->tls,answer+*length,(size_t)count,false,deadline)) return -1;
+            if (tls_exact(s,answer+*length,(size_t)count,false,deadline)) return -1;
             *length+=(size_t)count;
             uint8_t crlf[2];
-            if (tls_exact(s->tls,crlf,2,false,deadline) || memcmp(crlf,"\r\n",2)) return -1;
+            if (tls_exact(s,crlf,2,false,deadline) || memcmp(crlf,"\r\n",2)) return -1;
         }
     } else {
-        if (!has_length || body_size<12 || tls_exact(s->tls,answer,body_size,false,deadline)) return -1;
+        if (!has_length || body_size<12 || tls_exact(s,answer,body_size,false,deadline)) return -1;
         *length=body_size;
     }
     if (close_connection) upstream_disconnect(s);
@@ -497,6 +530,8 @@ static int exchange_address(struct upstream *s,const char *ip,const uint8_t *que
         return quic_exchange(s,ip,query,length,answer,answer_length,deadline);
     uint64_t start=dns_now_ms();
     if (tls_connect(s,ip,deadline)) {
+        if (s->fd>=0 && !s->health.tls_error.stage && ERR_peek_last_error())
+            s->health.tls_error=tls_failure_capture(s->tls,"TLS setup",0,0,0);
         s->health.certificate_error|=s->tls && SSL_get_verify_result(s->tls)!=X509_V_OK;
         return -1;
     }
@@ -579,6 +614,9 @@ done:
             }
         } else {
             server->health.certificate_error |= attempt->connection.health.certificate_error;
+            const struct tls_failure *failure=&attempt->connection.health.tls_error;
+            if (winner<0 && failure->stage && (!server->health.tls_error.stage || failure->verify))
+                server->health.tls_error=*failure;
             upstream_disconnect(&attempt->connection);
         }
         if (attempt->cancel[0]>=0) close(attempt->cancel[0]);
@@ -608,6 +646,7 @@ int upstream_exchange(struct upstream *s,const struct bootstrap_servers *bootstr
     s->health.connect_ms=0;
     s->health.reused=false;
     s->health.certificate_error=false;
+    s->health.tls_error=(struct tls_failure){0};
     s->health.timed_out=false;
     if (persistent) {
         if (s->protocol==DNS_DOQ || s->protocol==DNS_DOH3)
@@ -657,6 +696,7 @@ done:
     s->health.connected=s->tls || s->quic;
     s->health.timed_out=result && (s->health.timed_out || s->last_used>=deadline) && !dns_cancelled();
     s->health.certificate_error=result && s->health.certificate_error;
+    if (!result) s->health.tls_error=(struct tls_failure){0};
     if (s->health.timed_out) s->health.timeouts++;
     if (result) { s->health.failures++; s->health.last_failure=s->health.checked; }
     else s->health.last_success=s->health.checked;

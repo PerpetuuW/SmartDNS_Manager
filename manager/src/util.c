@@ -529,7 +529,27 @@ static bool normalize_domain(char *s, bool allow_zone_mask) {
   return true;
 }
 bool m_domain(char *s) { return normalize_domain(s, false); }
-bool m_group_domain(char *s) { return normalize_domain(s, true); }
+bool m_group_domain(char *s) {
+  size_t n = strlen(s);
+  if (!n || n > 253) return false;
+  if (s[n-1] == '*') {
+    /* Match wire-format fragments. Punycode only works on complete labels. */
+    size_t first = *s == '*', label = 0;
+    for (size_t i = first; i < n-1; ++i) {
+      char c = s[i];
+      if (c == '.') {
+        if (!label || s[i-1] == '-') return false;
+        label = 0;
+      } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (label && c == '-')) {
+        if (++label > 63) return false;
+      } else return false;
+    }
+    return label && s[n-2] != '-';
+  }
+  if (*s == '*' && s[1] != '.')
+    return !strchr(s+1,'*') && normalize_domain(s+1,false) && strlen(s) <= 253;
+  return normalize_domain(s, true);
+}
 bool m_public(const char *s) { return dns_public_address(s); }
 bool m_contains(J *a, const char *s) {
   if (!a || !s || !json_object_is_type(a, json_type_array))
@@ -559,8 +579,8 @@ char **m_keys(J *o, size_t *n) {
   qsort(keys, *n, sizeof(*keys), key_cmp);
   return keys;
 }
-int m_exec_env(const char *path, char *const argv[], char *const envp[],
-               struct buffer *out, unsigned seconds) {
+static int exec_capture(const char *path, char *const argv[], char *const envp[],
+                        struct buffer *out, unsigned seconds, bool merge_errors) {
   int pipefd[2];
   if (pipe(pipefd))
     return -1;
@@ -576,7 +596,7 @@ int m_exec_env(const char *path, char *const argv[], char *const envp[],
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     setpgid(0, 0);
     dup2(pipefd[1], 1);
-    dup2(pipefd[1], 2);
+    if (merge_errors) dup2(pipefd[1], 2);
     close(pipefd[0]);
     close(pipefd[1]);
     if (envp) execve(path, argv, envp);
@@ -620,6 +640,14 @@ int m_exec_env(const char *path, char *const argv[], char *const envp[],
       incomplete = true;
   close(pipefd[0]);
   return !incomplete && status >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+int m_exec_env(const char *path, char *const argv[], char *const envp[],
+               struct buffer *out, unsigned seconds) {
+  return exec_capture(path, argv, envp, out, seconds, true);
+}
+/* Structured output must never include diagnostics. Inherit the service log. */
+int m_exec_stdout(const char *path, char *const argv[], struct buffer *out, unsigned seconds) {
+  return exec_capture(path, argv, NULL, out, seconds, false);
 }
 int m_exec(const char *path, char *const argv[], struct buffer *out, unsigned seconds) {
   return m_exec_env(path, argv, NULL, out, seconds);

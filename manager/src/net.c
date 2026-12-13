@@ -301,34 +301,50 @@ static SSL *tls_open(struct manager *m, const char *host, const char *port,
   }
   if (connected)
     *connected = true;
+  ERR_clear_error();
   SSL *ssl = SSL_new(transport_tls_context());
   if (!ssl) {
+    char detail[512];
+    struct tls_failure f=tls_failure_capture(NULL,"SSL_new",SSL_ERROR_SSL,0,0);
+    m_error(m,"%s",tls_failure_text(&f,detail,sizeof(detail)));
     close(*fd);
     *fd = -1;
     return NULL;
   }
-  SSL_set_fd(ssl, *fd);
-  SSL_set_tlsext_host_name(ssl, host);
   uint8_t numeric[16];
-  if (inet_pton(AF_INET, host, numeric) == 1 ||
-      inet_pton(AF_INET6, host, numeric) == 1)
-    X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host);
-  else
-    SSL_set1_host(ssl, host);
+  bool ip = inet_pton(AF_INET, host, numeric)==1 || inet_pton(AF_INET6, host, numeric)==1;
+  if (!SSL_set_fd(ssl,*fd) || !SSL_set_tlsext_host_name(ssl,host) ||
+      !(ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl),host) : SSL_set1_host(ssl,host))) {
+    struct tls_failure f=tls_failure_capture(ssl,"TLS setup",SSL_ERROR_SSL,0,0);
+    char detail[512];
+    m_error(m,"%s",tls_failure_text(&f,detail,sizeof(detail)));
+    SSL_free(ssl);
+    close(*fd);
+    *fd=-1;
+    return NULL;
+  }
   for (;;) {
     ERR_clear_error();
+    errno=0;
     int n = SSL_connect(ssl);
     if (n == 1)
       return ssl;
+    int saved_errno=errno;
     int e = SSL_get_error(ssl, n);
-    if ((e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) ||
-        dns_wait(*fd, e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, end))
+    if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
+      struct tls_failure f=tls_failure_capture(ssl,"SSL_connect",e,saved_errno,0);
+      char detail[512];
+      m_error(m,"%s",tls_failure_text(&f,detail,sizeof(detail)));
       break;
+    }
+    if (dns_wait(*fd, e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, end)) {
+      m_error(m,"%s",dns_now_ms()>=end ? "Тайм-аут TLS" : "Соединение прервано при проверке TLS");
+      break;
+    }
   }
   SSL_free(ssl);
   close(*fd);
   *fd = -1;
-  m_error(m, "Не удалось подтвердить TLS-сертификат или соединение");
   return NULL;
 }
 int m_source_url(const char *url, struct upstream *u) {

@@ -16,6 +16,7 @@
 #define DNS_AI_PROFILE_COUNT (2U * DNS_AI_LEGACY_PROFILE_COUNT)
 #define DNS_AI_STATE_LIMIT (512U << 10)
 #define AI_RECOVERY_CLIENT_MS 750U
+#define AI_STANDBYS 3U
 unsigned dns_ai_profile(const char *text);
 
 /* Preserve the legacy IDs written to snapshots and to the resolver state. */
@@ -58,7 +59,8 @@ size_t dns_make_question(uint8_t packet[512], const char *name, uint16_t type, u
 int dns_age(uint8_t *packet, size_t length, uint32_t age, uint32_t *ttl);
 int dns_validate(const uint8_t *packet,size_t length);
 size_t dns_udp_limit(const uint8_t *packet,size_t length);
-bool dns_temporary_error(const uint8_t *packet, size_t length);
+enum dns_failure_kind { DNS_FAILURE_STOP, DNS_FAILURE_OPAQUE, DNS_FAILURE_TEMPORARY };
+enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length);
 bool dns_service_marker(const char *name);
 bool dns_public_address(const char *address);
 
@@ -75,11 +77,15 @@ struct host_table {
     struct host_row *rows;
     size_t count;
     struct host_meta *meta;
-    size_t meta_count;
+    size_t meta_count, fragment_count;
+    bool has_inclusive;
     char *text;
     bool local_disabled, has_group_routes;
     struct dns_ai_profiles ai_profiles;
     char *ai_routes[DNS_AI_PROFILE_COUNT];
+    char *ai_standby[DNS_AI_PROFILE_COUNT][AI_STANDBYS];
+    int64_t ai_standby_until[DNS_AI_PROFILE_COUNT][AI_STANDBYS];
+    int64_t ai_verified[DNS_AI_PROFILE_COUNT];
     bool ai_service_failed[DNS_AI_PROFILE_COUNT];
 };
 int hosts_load(const char *path, struct host_table *out, char *error, size_t capacity);
@@ -90,5 +96,6 @@ int hosts_answer(const struct host_table *table, const uint8_t *query, size_t le
                  const char **rule, const char **exclusion);
 const char *hosts_metadata(const struct host_table *table, const char *name, char kind);
 const char *hosts_exclusion(const struct host_table *table,const char *name);
+bool hosts_pattern_matches(const char *pattern, const char *name);
 const char *hosts_route(const struct host_table *table, const char *name, const char **group);
 #endif

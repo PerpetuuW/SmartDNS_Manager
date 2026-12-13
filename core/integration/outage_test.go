@@ -105,6 +105,7 @@ func TestProfileOutageRecovery(t *testing.T) {
 	releaseGroup := make(chan struct{})
 	var groupRecovery atomic.Bool
 	var requests [3]atomic.Int64
+	var proofs atomic.Int64
 	servfail := map[string][]uint16{
 		"opaque.ordinary.test.":  nil,
 		"bogus.ordinary.test.":   {dns.ExtendedErrorCodeDNSBogus},
@@ -130,11 +131,54 @@ func TestProfileOutageRecovery(t *testing.T) {
 			w.WriteHeader(503)
 			return
 		}
+		if q.Question[0].Qtype == dns.TypeDS {
+			proofs.Add(1)
+			if !q.AuthenticatedData || q.CheckingDisabled || q.IsEdns0() == nil || !q.IsEdns0().Do() {
+				t.Error("DS lookup requires DO and AD without CD")
+			}
+			name := q.Question[0].Name
+			reply := new(dns.Msg).SetReply(q)
+			reply.AuthenticatedData = true
+			proof := &dns.NSEC{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeNSEC, Class: 1, Ttl: 17}, NextDomain: "next.test.", TypeBitMap: []uint16{dns.TypeNS}}
+			reply.Ns = []dns.RR{proof}
+			switch name {
+			case "www.plain.test.":
+				reply.AuthenticatedData = false
+				reply.Ns = nil
+			case "plain.test.":
+				if i != 2 {
+					t.Error("wrong proof resolver")
+				}
+			case "hash.test.", "wrong.test.":
+				hash := dns.HashName("hash.test.", 1, 2, "A1")
+				reply.Ns = []dns.RR{&dns.NSEC3{Hdr: dns.RR_Header{Name: hash + ".test.", Rrtype: dns.TypeNSEC3, Class: 1, Ttl: 17}, Hash: 1, Iterations: 2, SaltLength: 1, Salt: "A1", HashLength: 20, NextDomain: hash, TypeBitMap: []uint16{dns.TypeNS}}}
+			case "signed.test.":
+				proof.TypeBitMap = []uint16{dns.TypeNS, dns.TypeDS}
+			case "secure.test.":
+				reply.Ns = nil
+				reply.Answer = []dns.RR{&dns.DS{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeDS, Class: 1, Ttl: 17}, KeyTag: 123, Algorithm: 13, DigestType: 2, Digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
+			case "apex.test.":
+				proof.TypeBitMap = []uint16{dns.TypeNS, dns.TypeSOA}
+			case "host.test.":
+				proof.TypeBitMap = []uint16{dns.TypeA}
+			case "unauth.test.":
+				reply.AuthenticatedData = false
+			default:
+				reply.Ns = nil
+			}
+			wire, err := reply.Pack()
+			if err != nil {
+				t.Error(err)
+			}
+			w.Header().Set("Content-Type", "application/dns-message")
+			w.Write(wire)
+			return
+		}
 		requests[i].Add(1)
 		switch q.Question[0].Name {
 		case "slow.chat.test.":
 			time.Sleep(1900 * time.Millisecond)
-		case "silent.chat.test.":
+		case "silent.chat.test.", "silent.gem.test.":
 			<-r.Context().Done()
 			return
 		}
@@ -163,6 +207,29 @@ func TestProfileOutageRecovery(t *testing.T) {
 		reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name,
 			Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
 		name := q.Question[0].Name
+		switch name {
+		case "www.plain.test.", "hash.test.", "wrong.test.", "signed.test.", "host.test.", "unauth.test.", "secure.test.", "apex.test.",
+			"chain.ordinary.test.", "unsigned.ordinary.test.", "negative.ordinary.test.", "unsigned-negative.ordinary.test.":
+			switch i {
+			case 0:
+				reply.SetRcode(q, dns.RcodeRefused)
+				reply.Answer = nil
+			case 1:
+				reply.SetRcode(q, dns.RcodeServerFailure)
+				reply.Answer = nil
+			case 2:
+				if !q.AuthenticatedData || q.CheckingDisabled {
+					t.Error("reserve must be asked for authenticated data")
+				}
+				if name == "negative.ordinary.test." || name == "unsigned-negative.ordinary.test." {
+					reply.SetRcode(q, dns.RcodeNameError)
+					reply.Answer = nil
+				}
+				if name == "chain.ordinary.test." || name == "negative.ordinary.test." {
+					reply.AuthenticatedData = true
+				}
+			}
+		}
 		if codes, found := servfail[name]; found && (i == 0 || (i == 1 && name == "network.ordinary.test.")) {
 			reply.SetRcode(q, dns.RcodeServerFailure)
 			reply.Answer = nil
@@ -231,7 +298,19 @@ func TestProfileOutageRecovery(t *testing.T) {
 		rcode     int
 		exchanges [3]int64
 	}{
-		{"opaque.ordinary.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
+		{"opaque.ordinary.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
+		{"chain.ordinary.test.", false, false, dns.RcodeSuccess, [3]int64{1, 1, 1}},
+		{"www.plain.test.", false, false, dns.RcodeSuccess, [3]int64{1, 1, 1}},
+		{"hash.test.", false, false, dns.RcodeSuccess, [3]int64{1, 1, 1}},
+		{"wrong.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
+		{"signed.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
+		{"secure.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
+		{"apex.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
+		{"host.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
+		{"unauth.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
+		{"unsigned.ordinary.test.", false, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
+		{"negative.ordinary.test.", true, false, dns.RcodeNameError, [3]int64{2, 2, 2}},
+		{"unsigned-negative.ordinary.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 2, 2}},
 		{"bogus.ordinary.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
 		{"expired.ordinary.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
 		{"missing.ordinary.test.", true, false, dns.RcodeServerFailure, [3]int64{2, 0, 0}},
@@ -240,6 +319,7 @@ func TestProfileOutageRecovery(t *testing.T) {
 		{"opaque.ordinary.test.", false, true, dns.RcodeSuccess, [3]int64{1, 1, 0}},
 	} {
 		before := counts()
+		dsBefore := proofs.Load()
 		client := &dns.Client{Timeout: 3 * time.Second}
 		for i := 0; i < 2; i++ {
 			query := new(dns.Msg).SetQuestion(tc.name, dns.TypeA)
@@ -248,11 +328,20 @@ func TestProfileOutageRecovery(t *testing.T) {
 				query.SetEdns0(1232, true)
 			}
 			reply, _, err := client.Exchange(query, address)
+			if err == nil && (tc.name == "www.plain.test." || tc.name == "hash.test.") && len(reply.Answer) > 0 && reply.Answer[0].Header().Ttl > 17 {
+				t.Fatal("answer outlives delegation proof")
+			}
+			if err == nil && !tc.edns && reply.AuthenticatedData {
+				t.Fatalf("%s: internal AD request leaked into reply", tc.name)
+			}
 			if err != nil || reply.Rcode != tc.rcode || (len(reply.Answer) != 0) != (tc.rcode == dns.RcodeSuccess) {
 				t.Fatalf("%s CD=%t: expected rcode %d, got %v (%v)", tc.name, tc.cd, tc.rcode, reply, err)
 			}
 		}
 		after := counts()
+		if n := proofs.Load() - dsBefore; (tc.name == "www.plain.test." && n != 2) || (tc.name == "hash.test." && n != 1) || (tc.name == "chain.ordinary.test." && n != 0) {
+			t.Fatalf("%s: unexpected DS queries %d", tc.name, n)
+		}
 		for i, want := range tc.exchanges {
 			if after[i]-before[i] != want {
 				t.Fatalf("%s CD=%t: exchanges %v -> %v, want %v", tc.name, tc.cd, before, after, tc.exchanges)
@@ -441,11 +530,13 @@ func TestProfileOutageRecovery(t *testing.T) {
 			t.Fatal("both groups must resume immediately")
 		}
 		timeouts := make(chan bool, 2)
-		for i := 0; i < cap(timeouts); i++ {
-			go func() {
-				reply, _, err := client.Exchange(new(dns.Msg).SetQuestion("silent.chat.test.", dns.TypeA), address)
+		// Two independent timeouts on the shared endpoint. Identical questions
+		// now share one exchange and must count as only one transport failure.
+		for _, name := range []string{"silent.chat.test.", "silent.gem.test."} {
+			go func(name string) {
+				reply, _, err := client.Exchange(new(dns.Msg).SetQuestion(name, dns.TypeA), address)
 				timeouts <- err == nil && reply.Rcode == dns.RcodeServerFailure
-			}()
+			}(name)
 		}
 		for i := 0; i < cap(timeouts); i++ {
 			if !<-timeouts {

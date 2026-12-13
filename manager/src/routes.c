@@ -461,7 +461,9 @@ static J *engine_action(struct manager *m, J *a) {
     upstream_free(&u);
     json_object_put(profile);
     if (r) {
-      m_error(m, "DNS-сервер не ответил");
+      char detail[512];
+      m_error(m,"%s",u.health.tls_error.stage ? tls_failure_text(&u.health.tls_error,detail,sizeof(detail)) :
+              u.health.timed_out ? "Тайм-аут DNS" : "DNS-сервер не ответил");
       return NULL;
     }
     return json_object_new_string("DNS-сервер ответил; TLS проверен");

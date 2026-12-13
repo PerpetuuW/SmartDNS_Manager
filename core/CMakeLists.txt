@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(smartdns_core VERSION 0.9.12 LANGUAGES C)
+project(smartdns_core VERSION 0.9.13 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -12,7 +12,7 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/builtin_hosts.c
             ${CMAKE_CURRENT_SOURCE_DIR}/../packaging/seed/russiafancy.hosts
             ${CMAKE_CURRENT_BINARY_DIR}/builtin_hosts.c smartdns_builtin_hosts
     DEPENDS ../packaging/seed/russiafancy.hosts ../scripts/embed-certs.py)
-add_library(smartdns_wire src/wire.c src/hosts.c src/cache.c ${CMAKE_CURRENT_BINARY_DIR}/builtin_hosts.c)
+add_library(smartdns_wire src/wire.c src/hosts.c src/cache.c src/ai_runtime.c ${CMAKE_CURRENT_BINARY_DIR}/builtin_hosts.c)
 target_include_directories(smartdns_wire PUBLIC include)
 find_package(PkgConfig REQUIRED)
 find_package(OpenSSL 3.5 REQUIRED)
@@ -35,7 +35,7 @@ add_library(smartdns_transport src/transport.c src/selection.c src/quic.c src/ht
 target_link_libraries(smartdns_transport PUBLIC smartdns_wire PkgConfig::QUIC PkgConfig::HTTP3 OpenSSL::SSL OpenSSL::Crypto)
 add_library(smartdns_puff STATIC ../third_party/puff/puff.c)
 target_include_directories(smartdns_puff INTERFACE ../third_party/puff)
-add_executable(smartdns-core src/main.c)
+add_executable(smartdns-core src/main.c src/delegation.c)
 target_link_libraries(smartdns-core PRIVATE smartdns_transport smartdns_telemetry)
 find_package(Threads REQUIRED)
 file(GLOB MANAGER_ASSET_INPUTS CONFIGURE_DEPENDS ../manager/web/*)
@@ -83,7 +83,7 @@ target_compile_options(test_ai_dns PRIVATE -UNDEBUG -ffunction-sections -fdata-s
 target_link_options(test_ai_dns PRIVATE -Wl,--gc-sections)
 target_link_libraries(test_ai_dns PRIVATE smartdns_transport smartdns_telemetry Threads::Threads)
 add_test(NAME ai_dns COMMAND test_ai_dns)
-foreach(test IN ITEMS manager_http source_cache)
+foreach(test IN ITEMS manager_http source_cache dot_relay)
     add_executable(test_${test} tests/test_${test}.c ../manager/src/util.c)
     target_include_directories(test_${test} PRIVATE ../manager/include)
     target_compile_options(test_${test} PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)

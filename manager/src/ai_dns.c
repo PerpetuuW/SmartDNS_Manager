@@ -28,6 +28,7 @@ extern const unsigned char smartdns_ai_catalog[];
 extern const size_t smartdns_ai_catalog_size;
 
 static unsigned domain_profile(const char *domain) {
+  if (*domain == '*' && domain[1] != '.') domain++;
   static const struct { const char *suffix; unsigned service; } domains[] = {
     {"chatgpt.com", 1}, {"openai.com", 1}, {"oaistatic.com", 1}, {"oaiusercontent.com", 1},
     {"oaistatsig.com", 1}, {"cdn.openaimerge.com", 1}, {"chat.com", 1},
@@ -131,8 +132,7 @@ bool m_ai_url(const char *url) {
   return valid;
 }
 
-/* A failed scanner process may set phase to unavailable while retaining the
- * previous verdict. Only a completed selection with no replacement qualifies. */
+/* Only a completed selection with no replacement confirms a service failure. */
 bool m_ai_service_failed(J *row) {
   if (m_bool(row, "confirmed_failure")) return true;
   return !strcmp(m_str(row, "phase"), "unavailable") &&
@@ -428,6 +428,7 @@ static enum evidence http_evidence(enum check_kind kind, int status,
 struct ai_candidate { const char *id, *name, *url; };
 enum aaaa_quality { AAAA_UNKNOWN, AAAA_POOR, AAAA_GOOD };
 struct ai_probe {
+  char tls_error[512];
   uint64_t latency, first_exchange_ms, connect_ms;
   unsigned reused;
   bool inconclusive;
@@ -526,6 +527,8 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
     uint64_t deadline = family ? end : current + (end - current) / 2;
     struct dns_question q;
     int exchange = upstream_exchange(server, boot, NULL, question, size, wire, &length, deadline);
+    if (exchange<0 && server->health.tls_error.stage)
+      tls_failure_text(&server->health.tls_error,probe->tls_error,sizeof(probe->tls_error));
     if (aaaa && family && exchange == UPSTREAM_DNS_ERROR) *aaaa = AAAA_POOR;
     if (!probe->dns_ok && !probe->errors) probe->first_exchange_ms = dns_now_ms() - current;
     if (exchange || dns_question(wire, length, &q)) {
@@ -563,9 +566,12 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
         int status = 0;
         bool challenge = false;
         enum evidence result = AI_FAILED;
+        m->error[0]=0;
         if (!m_https_probe(m, url, ip, deadline, &body, &status, &challenge, prefix_limit)) {
           probe->tls_ok++;
           result = http_evidence(kind, status, body.data ? body.data : "", challenge);
+        } else if (!strncmp(m->error,"OpenSSL ",8)) {
+          snprintf(probe->tls_error,sizeof(probe->tls_error),"HTTPS %.80s: %.410s",domain,m->error);
         }
         free(body.data);
         if (result == AI_FAILED) {
@@ -619,12 +625,15 @@ static bool candidate_score(struct manager *m, const char *url, unsigned profile
     if ((services & (1U << i)) && probe->services[i] != AI_CONFIRMED &&
         probe->services[i] != AI_CLAUDE_BROWSER) valid = false;
   if (valid && sample) {
-    /* A warm connection used by the HTTPS checks can mask client timeouts. */
-    upstream_disconnect(&server);
+    /* Candidates must pass a cold start. On the active route the engine
+     * reuses the established session, including after a health probe. */
+    if (!current) upstream_disconnect(&server);
     uint8_t q[512];
     size_t n = dns_make_question(q, sample->name, sample->type, 0), length = 0;
     uint64_t deadline = dns_now_ms() + AI_RECOVERY_CLIENT_MS;
     int exchange = n ? upstream_exchange(&server, boot, NULL, q, n, wire, &length, deadline) : -1;
+    if (exchange<0 && server.health.tls_error.stage)
+      tls_failure_text(&server.health.tls_error,probe->tls_error,sizeof(probe->tls_error));
     if (exchange < 0 && (server.health.timed_out || dns_now_ms() >= deadline)) probe->timeouts++;
     valid = !exchange && length >= 12;
     if (valid) {
@@ -881,6 +890,8 @@ static char probe_failure(const struct ai_probe *probe) {
   return probe->timeouts ? 't' : 'f';
 }
 
+static int64_t proof_until(J *, unsigned, time_t);
+
 static uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
                            unsigned profile, bool ok, time_t now) {
   static const char *const evidence[] = {"failed", "unknown", "cloudflare_challenge", "confirmed", "blocked", "browser_check"};
@@ -895,7 +906,7 @@ static uint64_t save_probe(J *history, const char *url, const struct ai_probe *p
   m_num(row, "successes", successes);
   m_num(row, "failures", failures);
   m_num(row, "consecutive", consecutive);
-  unsigned backoff = 30U << consecutive;
+  unsigned backoff = consecutive >= 4 ? 1800U : consecutive >= 2 ? 300U : 60U;
   if (!ok && probe_failure(probe) == 'r') backoff = 1920U;
   m_num(row, "until", ok ? 0 : now + backoff);
   m_num(row, "at", now);
@@ -906,6 +917,17 @@ static uint64_t save_probe(J *history, const char *url, const struct ai_probe *p
   m_num(row, "dns_replies", probe->dns_ok);
   m_num(row, "errors", probe->errors);
   m_num(row, "timeouts", probe->timeouts);
+  if (!ok && *probe->tls_error) {
+    m_text(row,"tls_error",probe->tls_error);
+    if (strcmp(m_str(previous,"tls_error"),probe->tls_error)) {
+      struct upstream server;
+      if (!upstream_init(&server,url)) {
+        fprintf(stderr,"SmartDNS DNS-AI probe profile=%u host=%s port=%s: %s\n",
+                profile,server.host,server.port,probe->tls_error);
+        upstream_free(&server);
+      }
+    }
+  }
   if (dns_ai_services(profile) & DNS_AI_GEMINI) {
     static const char *const quality[] = {"unknown", "poor", "good"};
     m_text(row, "gemini_aaaa", quality[gemini_quality(probe)]);
@@ -916,13 +938,26 @@ static uint64_t save_probe(J *history, const char *url, const struct ai_probe *p
   for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
     if (dns_ai_services(profile) & (1U << i)) m_text(proof, ai_services[i].id, evidence[probe->services[i]]);
   m_add(row, "services", proof);
+  /* Keep the last independent proof through a single transport-only
+   * timeout. Never extend its timestamp or keep chains of old snapshots. */
+  if (!ok && consecutive==1 && probe->timeouts && !probe->dns_ok &&
+      probe->errors==probe->timeouts && probe->transport_errors==probe->errors &&
+      !probe->inconclusive && probe_failure(probe)=='t' &&
+      proof_until(previous,profile,now)>now)
+    m_add(row,"prior_proof",json_object_get(previous));
   if (!previous && json_object_object_length(history) >= 8) {
     const char *oldest = NULL;
     int64_t timestamp = INT64_MAX;
+    /* Failed catalog probes must not push recent standbys out of the
+     * bounded history. Within each class remove the oldest record first. */
+    bool keep=false;
     json_object_object_foreach(history, key, value) {
-      if (m_int(value, "at") < timestamp) {
-        timestamp = m_int(value, "at");
-        oldest = key;
+      bool confirmed=proof_until(value,profile,now)>now;
+      int64_t at=m_int(value,"at");
+      if (!oldest || (keep && !confirmed) || (keep==confirmed && at<timestamp)) {
+        timestamp=at;
+        oldest=key;
+        keep=confirmed;
       }
     }
     if (oldest) json_object_object_del(history, oldest);
@@ -991,18 +1026,56 @@ static void sweep_save(const struct ai_sweep *s, J *result) {
   m_add(result, "search", summary);
 }
 
-static const char *standby_url(const struct ai_candidate *list, size_t count,
-                               struct ai_candidate selected, J *history, time_t now) {
-  const char *best = "";
-  int64_t newest = 0;
-  for (size_t i = 0; i < count; i++) {
-    J *row = m_get(history, list[i].url);
-    if (strcmp(list[i].id, selected.id) && recent_success(row, now) && m_int(row, "at") > newest) {
-      best = list[i].url;
-      newest = m_int(row, "at");
+static J *last_proof(J *probe) {
+  J *prior=m_get(probe,"prior_proof");
+  return prior && m_int(probe,"consecutive")==1 ? prior : probe;
+}
+
+static int64_t proof_until(J *proof, unsigned profile, time_t now) {
+  proof=last_proof(proof);
+  if (!recent_success(proof, now) || !m_bool(proof, "encrypted_dns_ok") ||
+      !m_bool(proof, "service_tls_ok") || m_int(proof, "until") > now) return 0;
+  for (unsigned i=0; i<DNS_AI_SERVICE_COUNT; i++)
+    if ((dns_ai_services(profile) & (1U<<i)) &&
+        strcmp(m_str(m_get(proof,"services"),ai_services[i].id),"confirmed")) return 0;
+  return m_int(proof,"at") + AI_RECENT_SUCCESS_SECONDS;
+}
+
+int64_t m_ai_spare_until(J *row, const char *url, unsigned profile, time_t now) {
+  if (!*url || !strcmp(url, m_str(row,"url")) || !m_ai_route(url, profile)) return 0;
+  return proof_until(m_get(m_get(row,"history"),url),profile,now);
+}
+
+int64_t m_ai_standby_until(J *row, unsigned profile, time_t now) {
+  return m_ai_spare_until(row,m_str(row,"standby_url"),profile,now);
+}
+
+/* One recent, fully verified endpoint per independent catalog provider.
+ * Transport variants of the primary do not fill the standby slots. */
+static size_t standbys(const struct ai_candidate *list, size_t count,
+                       struct ai_candidate selected, J *history, unsigned profile,
+                       time_t now, const struct ai_candidate *out[AI_STANDBYS]) {
+  size_t used=0;
+  while (used<AI_STANDBYS) {
+    int64_t best=now;
+    bool pick_retry=false;
+    const struct ai_candidate *pick=NULL;
+    for (size_t i=0;i<count;i++) {
+      if (!strcmp(list[i].url,selected.url) || !strcmp(list[i].id,selected.id)) continue;
+      size_t j=0;
+      while (j<used && strcmp(out[j]->id,list[i].id)) j++;
+      if (j<used) continue;
+      J *record=m_get(history,list[i].url);
+      bool retry=m_get(record,"prior_proof")!=NULL;
+      int64_t until=proof_until(record,profile,now);
+      if (until>now && (!pick || (pick_retry && !retry) || (retry==pick_retry && until>best))) {
+        best=until;pick=&list[i];pick_retry=retry;
+      }
     }
+    if (!pick) break;
+    out[used++]=pick;
   }
-  return best;
+  return used;
 }
 
 static bool read_question(J *row, const char *name_key, const char *type_key, struct dns_question *q) {
@@ -1067,6 +1140,8 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
         !strcmp(m_str(m_get(prior_history, current.url), "gemini_aaaa"), "poor");
     if (probe.services[1] == AI_CF_CHALLENGE) claude_challenge_url = current.url;
     save_probe(history, current.url, &probe, profile, current_ok, now);
+    /* A displaced primary must pass a fresh check before becoming a spare. */
+    if (!current_ok) json_object_object_del(m_get(history,current.url),"prior_proof");
     if (!current_ok) {
       region = probe_failure(&probe) == 'r';
       transport_failed = !probe.dns_ok && probe.transport_errors && probe.transport_errors == probe.errors;
@@ -1079,12 +1154,19 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   }
   int64_t next_alternative = m_int(previous, "next_alternative");
   if (next_alternative > now + AI_ALTERNATIVE_SECONDS) next_alternative = 0;
+  /* Do not wait out the 30-minute timer if the last independent proof
+   * expired. Use one candidate on the existing healthy-route check. */
+  const struct ai_candidate *prior_pool[AI_STANDBYS];
+  size_t prior_available=standbys(list,count,current,prior_history,profile,now,prior_pool);
+  if (current_ok && !prior_available && !sample && m_int(previous,"next")<=now) next_alternative=0;
   if (strcmp(phase, "retry") && count && (!current_ok || next_alternative <= now)) {
     unsigned budget = current_ok ? 1 : *current.url ? 4 : 8;
     /* Only untested addresses compete until all eligible entries have a verdict. */
     bool incomplete = strchr(sweep.verdict, '-') != NULL;
     bool prioritize = !current_ok && *current.url && incomplete;
-    const char *standby = standby_url(list, count, current, prior_history, now);
+    const struct ai_candidate **pool=prior_pool;
+    size_t available=prior_available;
+    const char *standby=available ? pool[0]->url : "";
     unsigned passes = current_ok ? 3 : prioritize ? 10 : 1;
     bool tried_transport = false;
     if (current_ok) next_alternative = now + AI_ALTERNATIVE_SECONDS;
@@ -1099,7 +1181,14 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
             endpoint_transport(candidate.url) != endpoint_transport(current.url);
         int64_t until = m_int(m_get(history, candidate.url), "until");
         if (current_ok) {
-          unsigned priority = same_provider && !current_browser ? 2 : strcmp(candidate.url, standby) ? 1 : 0;
+          /* Spend the existing single alternative probe on a missing provider,
+           * then rotate the oldest proof before it expires. */
+          size_t slot=0;
+          while (slot<available && strcmp(pool[slot]->id,candidate.id)) slot++;
+          bool refresh=available && (available==AI_STANDBYS ||
+              now-m_int(last_proof(m_get(prior_history,pool[available-1]->url)),"at")>=AI_RECENT_SUCCESS_SECONDS-AI_ALTERNATIVE_SECONDS);
+          unsigned priority=same_provider && !current_browser ? 2 :
+              (refresh ? strcmp(candidate.url,pool[available-1]->url)!=0 : slot<available);
           if (pass != priority) continue;
         } else if (prioritize) {
           J *prior = m_get(prior_history, candidate.url);
@@ -1173,10 +1262,15 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
       m_num(result, "pending_type", pending->type);
     }
   }
-  const char *standby = standby_url(list, count, selected, history, now);
-  if (*selected.url && *standby) {
+  const struct ai_candidate *pool[AI_STANDBYS];
+  size_t available=standbys(list,count,selected,history,profile,now,pool);
+  if (*selected.url && available) {
+    J *urls=json_object_new_array();
+    for (size_t i=0;i<available;i++) json_object_array_add(urls,json_object_new_string(pool[i]->url));
+    m_add(result,"standby_urls",urls);
+    const char *standby=pool[0]->url;
     m_text(result, "standby_url", standby);
-    json_timestamp(result, "standby_checked", m_int(m_get(history, standby), "at"));
+    json_timestamp(result, "standby_checked", m_int(last_proof(m_get(history, standby)), "at"));
   }
   if (ready && selected_browser) m_text(result, "claude_challenge_url", selected.url);
   else if (!ready && claude_challenge_url) m_text(result, "claude_challenge_url", claude_challenge_url);
@@ -1200,11 +1294,18 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   else if (switched) m_text(result, "switch_reason", reason);
   m_add(result, "history", history);
   m_num(result, "cursor", (int64_t)next_cursor);
+  /* Transfer the unused recovery probe to the next normal health round.
+   * Do not delay publishing a working replacement to search for its backup. */
+  if (ready && !available) {
+    if (switched && *current.url) next_alternative=0;
+    else if (next_alternative>now+AI_HEALTH_SECONDS) next_alternative=now+AI_HEALTH_SECONDS;
+  }
+  else if (ready && available && !prior_available) next_alternative=now+AI_ALTERNATIVE_SECONDS;
   m_num(result, "next_alternative", next_alternative);
   m_num(result, "failures", ready ? 0 : failures < 2 ? failures + 1 : 2);
   json_timestamp(result, "checked", now);
   m_num(result, "next", time(NULL) + (ready ? AI_HEALTH_SECONDS :
-        !strcmp(phase, "retry") ? AI_RETRY_SECONDS : AI_SEARCH_SECONDS));
+        (!strcmp(phase, "retry") || !available) ? AI_RETRY_SECONDS : AI_SEARCH_SECONDS));
   return result;
 }
 
@@ -1299,11 +1400,14 @@ J *m_ai_status(struct manager *m) {
     snprintf(key, sizeof(key), "%u", profile);
     J *saved = m_get(state, key), *row = json_object_new_object();
     static const char *fields[] = {"url","name","phase","checked","switched","switch_reason","transport","probe",
-                                  "claude_challenge_url","incident_name","standby_url","standby_checked","search"};
+                                  "claude_challenge_url","incident_name","standby_url","standby_checked","search",
+                                  "scan_error","scan_error_at"};
     for (size_t j = 0; j < sizeof(fields) / sizeof(*fields); j++) {
       J *value = m_get(saved, fields[j]);
       if (value) m_add(row, fields[j], json_object_get(value));
     }
+    J *statistics=m_get(m_get(active,"statistics"),key);
+    if (statistics) m_add(row,"statistics",json_object_get(statistics));
     const char *active_url = m_str(active, key);
     if (*active_url) {
       m_text(row, "active_url", active_url);
@@ -1394,19 +1498,29 @@ void m_ai_tick(struct manager *m) {
     if (!route_matches) sample = NULL;
     uint64_t observed = (uint64_t)m_int(sample, "at_ms");
     if (observed <= m->ai_checked_ms[i]) sample = NULL;
-    if (next > now && sample &&
+    J *stats=m_get(m_get(active,"statistics"),key);
+    uint64_t wake=(uint64_t)m_int(stats,"wake_ms");
+    bool exhausted=route_matches && wake>m->ai_checked_ms[i];
+    if (next > now && (sample || exhausted) &&
         clock_ms - m->ai_checked_ms[i] >= AI_RETRY_SECONDS * 1000U)
       next = now;
-    if (next <= now && next < earliest) {
+    /* Prioritize an exhausted profile among already due tasks only.
+     * Bounded priority keeps older work ahead during a long outage. */
+    J *available=m_get(stats,"available");
+    bool no_spare=route_matches && json_object_is_type(available,json_type_array) &&
+             !json_object_array_length(available);
+    int64_t priority=next>0 ? next : 0;
+    if (no_spare) priority-=exhausted || sample ? AI_RETRY_SECONDS : 5;
+    if (next <= now && priority < earliest) {
       due = i;
-      earliest = next;
+      earliest = priority;
       snprintf(sample_name, sizeof(sample_name), "%s", m_str(sample, "name"));
       snprintf(sample_type, sizeof(sample_type), "%u", (unsigned)(uint16_t)m_int(sample, "type"));
     }
   }
   if (active) json_object_put(active);
   if (reload || refresh_health) {
-    J *reply = m_ipc(m, "POST", reload ? "/reload" : "/ai-health", NULL);
+    J *reply = m_ipc(m, "POST", reload ? "/ai-routes" : "/ai-health", NULL);
     if (reply) json_object_put(reply);
   }
   m->ai_checking = due;
@@ -1421,9 +1535,18 @@ void m_ai_tick(struct manager *m) {
   char *args[] = {"/proc/self/exe", "ai-dns-scan", m->dir, m->conf, key,
                   *sample_name ? sample_name : NULL, sample_type, NULL};
   struct buffer output = {0};
-  int failed = m_exec(args[0], args, &output, AI_SCAN_SECONDS);
-  J *row = !failed && output.data ? m_json_parse(output.data) : NULL;
+  int failed = m_exec_stdout(args[0], args, &output, AI_SCAN_SECONDS);
+  J *row = !failed && output.data && !memchr(output.data,0,output.size) ? m_json_parse(output.data) : NULL;
   free(output.data);
+  if (row) {
+    const char *phase=m_str(row,"phase");
+    bool ready=!strcmp(phase,"ready");
+    if ((!ready && strcmp(phase,"retry") && strcmp(phase,"unavailable")) ||
+        (ready && !m_ai_route(m_str(row,"url"),due)) || !m_int(row,"next")) {
+      json_object_put(row);
+      row=NULL;
+    }
+  }
   pthread_mutex_lock(&m->lock);
   m->ai_checking = 0;
   if (!m->stop) {
@@ -1435,12 +1558,22 @@ void m_ai_tick(struct manager *m) {
         m_text(row, "incident_name", sample_name);
         m_num(row, "incident_type", atoi(sample_type));
       }
-      m_text(row, "phase", "unavailable");
-      json_timestamp(row, "checked", time(NULL));
+      /* No fresh verdict. Retain the last proof, route, incident and health
+       * cap. In particular, do not date an old browser challenge as new. */
+      if (!*m_str(row,"phase") ||
+          (!strcmp(m_str(row,"phase"),"unavailable") && !m_ai_service_failed(row)))
+        m_text(row,"phase","retry");
+      m_text(row,"scan_error",failed ? "worker_failed" : "invalid_result");
+      json_timestamp(row,"scan_error_at",time(NULL));
       m_num(row, "next", time(NULL) + AI_RETRY_SECONDS);
     }
-    bool changed = strcmp(m_str(m_get(state, key), "url"), m_str(row, "url")) != 0;
-    bool health_changed = m_ai_service_failed(m_get(state, key)) != m_ai_service_failed(row);
+    J *old=m_get(state,key);
+    bool changed = strcmp(m_str(old, "url"), m_str(row, "url")) != 0;
+    bool health_changed = m_get(row,"standby_urls") || m_get(old,"standby_urls") ||
+        m_ai_service_failed(old) != m_ai_service_failed(row) ||
+        strcmp(m_str(old,"standby_url"),m_str(row,"standby_url")) ||
+        strcmp(m_str(old,"standby_checked"),m_str(row,"standby_checked")) ||
+        m_int(m_get(old,"probe"),"at")!=m_int(m_get(row,"probe"),"at");
     m_add(state, key, row);
     row = NULL;
     char path[4096];
@@ -1449,7 +1582,7 @@ void m_ai_tick(struct manager *m) {
     const char *packed = json_object_to_json_string_length(state, JSON_C_TO_STRING_PLAIN, &size);
     if (packed && size <= DNS_AI_STATE_LIMIT && !m_write(path, packed, size) &&
         (changed || health_changed) && dns_ai_profiles_have(applied, due)) {
-      J *reply = m_ipc(m, "POST", changed ? "/reload" : "/ai-health", NULL);
+      J *reply = m_ipc(m, "POST", changed ? "/ai-routes" : "/ai-health", NULL);
       if (reply) json_object_put(reply);
     }
   }

@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/x509v3.h>
@@ -161,54 +162,170 @@ static void timeout_fd(int fd,int seconds) {
   setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof(tv));
   setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof(tv));
 }
-static int backend_connect(void) {
-  int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);
-  if (fd<0) return -1;
-  int err=0; socklen_t len=sizeof(err);
-  if (fcntl(fd,F_SETFL,O_NONBLOCK)<0 ||
-      (connect(fd,(struct sockaddr *)&backend,sizeof(backend)) &&
-       (errno!=EINPROGRESS || dns_wait(fd,POLLOUT,dns_now_ms()+1500) ||
-        getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&len) || err)) || fcntl(fd,F_SETFL,0)<0) {
-    close(fd);return -1;
+/* One owner for SSL and a bounded set of independent, nonblocking TCP exchanges.
+ * DNS IDs travel unchanged. A partial length or body must never block other replies. */
+#define DOT_WINDOW 8
+struct dot_frame {
+  uint8_t header[2], *data;
+  size_t used, size;
+};
+struct dot_request {
+  struct dot_frame query,reply;
+  size_t sent;
+  uint64_t deadline;
+  int fd;
+};
+
+static int tls_retry(SSL *tls,int result) {
+  switch (SSL_get_error(tls,result)) {
+    case SSL_ERROR_WANT_READ: return POLLIN;
+    case SSL_ERROR_WANT_WRITE: return POLLOUT;
+    default: return -1;
   }
-  /* The engine may need both the primary and reserve transport deadlines. */
-  timeout_fd(fd,DNS_REQUEST_TIMEOUT_MS/1000+1);return fd;
 }
-static int transfer(SSL *tls,int fd,unsigned char *p,size_t len,bool send_data) {
-  while (len) {
-    ssize_t n=tls ? (send_data ? SSL_write(tls,p,(int)len) : SSL_read(tls,p,(int)len)) :
-                    (send_data ? write(fd,p,len) : read(fd,p,len));
-    if (n<=0) return -1;
-    p+=n;len-=(size_t)n;
+
+/* Return 0 for a full frame, a poll event for missing bytes, -1 on failure. */
+static int dot_read(struct dot_frame *frame,int fd,SSL *tls) {
+  for (;;) {
+    uint8_t *buf=frame->data ? frame->data : frame->header;
+    size_t left=(frame->data ? frame->size : 2)-frame->used;
+    ssize_t n;
+    if (tls) {
+      ERR_clear_error();
+      n=SSL_read(tls,buf+frame->used,(int)left);
+      if (n<=0) return tls_retry(tls,(int)n);
+    } else {
+      n=read(fd,buf+frame->used,left);
+      if (n<0 && errno==EINTR) continue;
+      if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return POLLIN;
+      if (n<=0) return -1;
+    }
+    frame->used+=(size_t)n;
+    if ((size_t)n<left) continue;
+    if (frame->data) return 0;
+    frame->size=2u+dns_u16(frame->header);
+    if (frame->size<14 || !(frame->data=malloc(frame->size))) return -1;
+    memcpy(frame->data,frame->header,2);
   }
+}
+
+static int dot_send(SSL *tls,int fd,const struct dot_frame *frame) {
+  uint64_t deadline=dns_now_ms()+4000;
+  for (;;) {
+    ERR_clear_error();
+    int n=SSL_write(tls,frame->data,(int)frame->size);
+    if (n>0) return (size_t)n==frame->size ? 0 : -1;
+    int event=tls_retry(tls,n);
+    if (event<0 || dns_wait(fd,(short)event,deadline)) return -1;
+  }
+}
+
+/* Limit a failed backend exchange to its own question. */
+static void dot_servfail(struct dot_frame *frame) {
+  struct dns_question q;
+  uint8_t *p=frame->data+2;
+  if (dns_question(p,frame->size-2,&q)) {
+    frame->size=14;
+    dns_put16(p+4,0);
+  } else frame->size=2+q.end;
+  dns_put16(frame->data,(uint16_t)(frame->size-2));
+  dns_put16(p+2,0x8082|(dns_u16(p+2)&0x0110));
+  memset(p+6,0,6);
+}
+
+static void dot_close(struct dot_request *r) {
+  if (r->fd>=0) close(r->fd);
+  free(r->query.data);
+  free(r->reply.data);
+  *r=(struct dot_request){.fd=-1};
+}
+
+static int dot_start(struct dot_request *r) {
+  r->fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+  if (r->fd<0) return -1;
+  r->deadline=dns_now_ms()+1500;
+  if (connect(r->fd,(struct sockaddr *)&backend,sizeof(backend)) && errno!=EINPROGRESS) return -1;
   return 0;
 }
-static int frame(SSL *tls,int fd,unsigned char **out) {
-  unsigned char hdr[2];
-  if (transfer(tls,fd,hdr,2,false)) return -1;
-  int len=dns_u16(hdr);
-  if (len<12) return -1;
-  *out=malloc((size_t)len+2);
-  if (!*out) return -1;
-  memcpy(*out,hdr,2);
-  return transfer(tls,fd,*out+2,(size_t)len,false) ? -1 : len+2;
+
+static int dot_step(struct dot_request *r) {
+  if (r->sent<r->query.size) {
+    ssize_t n=write(r->fd,r->query.data+r->sent,r->query.size-r->sent);
+    if (n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) return POLLOUT;
+    if (n<=0) return -1;
+    r->sent+=(size_t)n;
+    if (r->sent<r->query.size) return POLLOUT;
+    r->deadline=dns_now_ms()+DNS_REQUEST_TIMEOUT_MS+1000;
+  }
+  int result=dot_read(&r->reply,r->fd,NULL);
+  if (!result && (dns_u16(r->reply.data+2)!=dns_u16(r->query.data+2) || !(r->reply.data[4]&128)))
+    return -1;
+  return result;
 }
+
+static void dot_pipeline(SSL *tls,int fd) {
+  struct dot_request requests[DOT_WINDOW]={0};
+  struct dot_frame input={0};
+  struct pollfd fds[DOT_WINDOW+1];
+  for (int i=0;i<DOT_WINDOW;i++) requests[i].fd=-1;
+  uint64_t idle=dns_now_ms()+35000;
+  for (;;) {
+    /* Drain decrypted records too, including data buffered while the window was full. */
+    fds[DOT_WINDOW]=(struct pollfd){.fd=fd};
+    bool retry=false;
+    for (int i=0;i<DOT_WINDOW;i++) {
+      struct dot_request *r=&requests[i];
+      if (r->fd>=0) continue;
+      int event=dot_read(&input,fd,tls);
+      if (event<0) goto done;
+      if (event) {
+        fds[DOT_WINDOW].events=(short)event;
+        break;
+      }
+      r->query=input;
+      input=(struct dot_frame){0};
+      idle=dns_now_ms()+35000;
+      if (dot_start(r)) {
+        dot_servfail(&r->query);
+        if (dot_send(tls,fd,&r->query)) goto done;
+        dot_close(r);
+        retry=true;
+        break;
+      }
+    }
+    uint64_t until=idle,now=dns_now_ms();
+    if (now>=idle) break;
+    for (int i=0;i<DOT_WINDOW;i++) {
+      struct dot_request *r=&requests[i];
+      fds[i]=(struct pollfd){.fd=r->fd,.events=r->sent<r->query.size ? POLLOUT : POLLIN};
+      if (r->fd>=0 && r->deadline<until) until=r->deadline;
+    }
+    int result=poll(fds,DOT_WINDOW+1,!retry && until>now ? (int)(until-now) : 0);
+    if (result<0 && errno==EINTR) continue;
+    if (result<0 || (fds[DOT_WINDOW].revents&(POLLERR|POLLHUP|POLLNVAL))) break;
+    now=dns_now_ms();
+    for (int i=0;i<DOT_WINDOW;i++) {
+      struct dot_request *r=&requests[i];
+      if (r->fd<0 || (!fds[i].revents && now<r->deadline)) continue;
+      int state=now>=r->deadline ? -1 : dot_step(r);
+      if (state>0) continue;
+      if (state<0) dot_servfail(&r->query);
+      if (dot_send(tls,fd,state<0 ? &r->query : &r->reply)) goto done;
+      dot_close(r);
+      idle=dns_now_ms()+35000;
+    }
+  }
+done:
+  free(input.data);
+  for (int i=0;i<DOT_WINDOW;i++) dot_close(&requests[i]);
+}
+
 static void *session(void *arg) {
   int fd=(int)(intptr_t)arg;
   timeout_fd(fd,4);
   SSL *tls=SSL_new(server_ctx);
-  if (tls && SSL_set_fd(tls,fd) && SSL_accept(tls)==1) {
-    timeout_fd(fd,35);
-    for (;;) {
-      unsigned char *q=NULL,*a=NULL;
-      int qlen=frame(tls,fd,&q), upstream=qlen>0 ? backend_connect() : -1;
-      int alen=upstream>=0 && !transfer(NULL,upstream,q,(size_t)qlen,true) ? frame(NULL,upstream,&a) : -1;
-      if (upstream>=0) close(upstream);
-      int ok=alen>0 && !transfer(tls,fd,a,(size_t)alen,true);
-      free(q);free(a);
-      if (!ok) break;
-    }
-  }
+  if (tls && SSL_set_fd(tls,fd) && SSL_accept(tls)==1 && !fcntl(fd,F_SETFL,O_NONBLOCK))
+    dot_pipeline(tls,fd);
   SSL_free(tls);close(fd);atomic_fetch_sub(&sessions,1);return NULL;
 }
 static int relay(const char *address) {
@@ -232,6 +349,8 @@ static int relay(const char *address) {
     int c=accept(fd,NULL,NULL);
     if (c<0) {if (errno==EINTR) continue;return -1;}
     if (atomic_load(&sessions)>=12) {close(c);continue;}
+    /* Send small consecutive replies without waiting for a delayed ACK. */
+    setsockopt(c,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
     pthread_t tid;atomic_fetch_add(&sessions,1);
     if (pthread_create(&tid,&attr,session,(void *)(intptr_t)c)) {atomic_fetch_sub(&sessions,1);close(c);}
   }

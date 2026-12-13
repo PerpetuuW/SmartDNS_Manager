@@ -49,7 +49,8 @@ def build(architecture, dependency_root):
     temporary.replace(binary)
     shutil.copyfile(build_dir / "test_telemetry_memory", output / "test_telemetry_memory")
     (output / "test_telemetry_memory").chmod(0o755)
-    for check in ("test_dns_restore","test_install_flow","test_ai_dns","test_manager_http","test_source_cache"):
+    for check in ("test_dns_restore","test_install_flow","test_ai_dns","test_manager_http","test_source_cache",
+                  "test_dot_relay"):
         shutil.copyfile(build_dir / check,output / check)
         (output / check).chmod(0o755)
     print(f"{architecture}: static C11 core ready", flush=True)

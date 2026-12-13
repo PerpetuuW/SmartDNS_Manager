@@ -138,3 +138,26 @@ button[role=switch] {display:inline-flex;align-items:center;gap:8px;min-height:3
   .group-mark {forced-color-adjust:none}
 }
 
+
+.journal-search {flex:2;min-width:0;position:relative;display:flex}
+.journal-search input {width:100%;min-width:0;padding-right:42px}
+#journal-filters .journal-search button {
+  position:absolute;right:3px;top:50%;transform:translateY(-50%);
+  width:36px;height:36px;min-height:0;padding:0;border:0;background:transparent;
+  font-size:22px;line-height:1;color:var(--muted);box-shadow:none
+}
+#journal-filters .journal-search button[hidden] {display:none}
+#journal-filters .journal-search button:hover {color:var(--text);background:var(--surface2)}
+@media(max-width:800px){.journal-search {flex-basis:100%}}
+
+/* Local preference for low-bandwidth remote desktops. Preserve the selected palette. */
+html[data-simple] *,html[data-simple] *::before,html[data-simple] *::after {
+  animation:none!important;transition:none!important;scroll-behavior:auto!important;
+  backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+  filter:none!important;box-shadow:none!important;text-shadow:none!important
+}
+html[data-simple] body::before,
+html[data-simple] :is(.panel,.card)::before,
+html[data-simple] :is(.panel,.card)::after {content:none}
+html[data-simple] #content :is(.panel,.card):hover {transform:none}
+html:root[data-theme][data-simple] {--glass-base:var(--panel);--glass-light:var(--panel)}

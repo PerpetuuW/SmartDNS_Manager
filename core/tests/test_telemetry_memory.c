@@ -23,9 +23,9 @@ static int counters_match(void) {
     telemetry_init(&quiet);
     telemetry_init(&logged);
     logged.logging = true;
-    const char *paths[] = {"hosts","cache","group","upstream","fallback","group"};
-    const unsigned types[] = {1,28,65,1,28,1};
-    const unsigned codes[] = {0,3,1,2,5,0};
+    const char *paths[] = {"hosts","cache","group","upstream","fallback","group","cache","group"};
+    const unsigned types[] = {1,28,65,1,28,1,12,28};
+    const unsigned codes[] = {0,3,1,2,5,0,2,2};
     for (size_t i = 0; i < sizeof(codes) / sizeof(*codes); i++) {
         uint8_t packet[512];
         const char *name = i == 5 ? "check.snapshot.smartdns.example.com" : "client.test";
@@ -34,12 +34,15 @@ static int counters_match(void) {
         if (dns_question(packet,size,&q)) return 0;
         dns_put16(packet+2,0x8180|codes[i]);
         struct json_object *event = telemetry_event(packet,size,packet,size,paths[i],"","","","","",false,i);
+        if (i==7) json_object_object_add(event,"dns_ai",json_object_new_boolean(true));
         telemetry_record(&logged,event);
         json_object_put(event);
-        telemetry_count_reply(&quiet,&q,paths[i],codes[i],i);
+        telemetry_count_reply(&quiet,&q,paths[i],codes[i],i,i==7);
     }
-    int ok = quiet.used == 0 && logged.used == 5 && quiet.sequence == logged.sequence &&
-        quiet.total == 5 && quiet.errors == 3 && quiet.duration == logged.duration &&
+    int ok = quiet.used == 0 && logged.used == 7 && quiet.sequence == logged.sequence &&
+        quiet.total == 7 && quiet.errors == 5 && quiet.duration == logged.duration &&
+        quiet.ptr_errors==1 && quiet.ai_errors==1 && quiet.cached_ptr_errors==1 &&
+        logged.ptr_errors==1 && logged.ai_errors==1 && logged.cached_ptr_errors==1 &&
         quiet.cached == logged.cached && quiet.local == logged.local && quiet.remote == logged.remote &&
         !memcmp(quiet.paths,logged.paths,sizeof(quiet.paths)) && !memcmp(quiet.types,logged.types,sizeof(quiet.types));
     telemetry_clear(&logged);

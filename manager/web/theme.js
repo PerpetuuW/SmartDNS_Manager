@@ -2,6 +2,19 @@
 (() => {
   const system = matchMedia('(prefers-color-scheme: dark)');
   const key = 'smartdns-theme';
+  const simpleKey = 'smartdns-simple';
+  const root = document.documentElement;
+  try { root.toggleAttribute('data-simple', localStorage.getItem(simpleKey) === '1'); } catch {}
+  document.addEventListener('change', event => {
+    if (event.target.id !== 'simple-view') return;
+    const enabled = event.target.checked;
+    root.toggleAttribute('data-simple', enabled);
+    if (enabled) {
+      for (const animation of document.getAnimations?.() || [])
+        if (animation.effect?.target?.matches('#content .panel, #content .card')) animation.cancel();
+    }
+    try { localStorage.setItem(simpleKey, enabled ? '1' : '0'); } catch {}
+  });
   let choice;
   try { choice = localStorage.getItem(key); } catch {}
   if (choice !== 'light' && choice !== 'dark') choice = null;

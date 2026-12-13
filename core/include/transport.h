@@ -6,7 +6,21 @@
 #include <time.h>
 #include <arpa/inet.h>
 
+/* Keep numeric evidence only. Render it when writing a log or an API reply. */
+struct tls_failure {
+    const char *stage;
+    unsigned long code;
+    long verify;
+    int category, system;
+    unsigned alert;
+};
+struct tls_failure tls_failure_capture(SSL *,const char *,int,int,unsigned);
+const char *tls_failure_text(const struct tls_failure *,char *,size_t);
+
 struct upstream_health {
+    struct tls_failure tls_error, probe_error;
+    time_t probe_error_at;
+    bool probe_error_active;
     uint64_t checks, failures, latency_ms, timeouts;
     unsigned connect_ms, probe_average_ms;
     uint8_t probe_samples, faster_probes;
@@ -49,6 +63,9 @@ bool dns_cancelled(void);
 /* A validated SERVFAIL/REFUSED reply is available in answer. Other nonzero
  * returns denote a failed transport or invalid packet, with no usable reply. */
 enum { UPSTREAM_DNS_ERROR = 1 };
+bool dns_unsigned_reply(struct upstream *server, const struct bootstrap_servers *bootstrap,
+                        const char *cafile, uint8_t *answer, size_t length,
+                        unsigned *probes, uint64_t deadline);
 int upstream_exchange(struct upstream *server, const struct bootstrap_servers *bootstrap,
                       const char *cafile, const uint8_t *query, size_t length,
                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length,

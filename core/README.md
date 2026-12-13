@@ -8,7 +8,7 @@ DNS: четыре рабочих потока, очередь 128, отдель�
 
 ## Сборка
 
-`python scripts/build-local.py build`, затем `package` и `verify`. Windows использует WSL Ubuntu 24.04. Сборка всех платформ: `python scripts/build-core.py`. Исходные архивы зависимостей и SHA-256 закреплены в scripts/build-core-deps.py. OpenSSL 3.5.9 собирается с threads и no-shared; LDFLAGS=-static в Configure запрещён, поскольку отключает threads. Статическая компоновка выполняется при сборке конечного файла. json-c 0.19 собирается с проверенным по SHA-256 исправлением upstream f291fa8, устраняющим утечку контейнеров при NDEBUG. ARMv7: VFPv3-D16 без NEON; MIPS32: softfloat.
+`python scripts/build-local.py build`, затем `package` и `verify`. Windows использует WSL Ubuntu 24.04. Сборка всех платформ: `python scripts/build-core.py`. Исходные архивы зависимостей и SHA-256 закреплены в scripts/build-core-deps.py. OpenSSL 3.5.10 собирается с threads и no-shared; LDFLAGS=-static в Configure запрещён, поскольку отключает threads. Статическая компоновка выполняется при сборке конечного файла. json-c 0.19 собирается с проверенным по SHA-256 исправлением upstream f291fa8, устраняющим утечку контейнеров при NDEBUG. ARMv7: VFPv3-D16 без NEON; MIPS32: softfloat.
 
 ## Проверки
 

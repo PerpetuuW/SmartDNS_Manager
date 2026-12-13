@@ -12,8 +12,8 @@ import tarfile
 import urllib.request
 
 SOURCES = {
-    "openssl": ("3.5.9", "https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz",
-                "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"),
+    "openssl": ("3.5.10", "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+                "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"),
     "ngtcp2": ("1.26.0", "https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.gz",
                "85174d674e7f8fd911a827c6e483fd417b21b1f54d7853dac464cee446c8d35f"),
     "nghttp3": ("1.19.0", "https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.gz",
@@ -100,9 +100,10 @@ def build(root, architecture, jobs):
                LDFLAGS="-static", PKG_CONFIG_LIBDIR=str(prefix / "lib/pkgconfig"),
                PKG_CONFIG_PATH=str(prefix / "lib/pkgconfig"))
     openssl = source(root, "openssl")
-    build_ssl = target / "openssl"
+    build_ssl = target / openssl.name
     thread_stamp=prefix / ("openssl-threads-locks-v2.stamp" if architecture in ('mips','mipsle') else "openssl-threads-v1.stamp")
-    if not (prefix / "lib/libssl.a").exists() or not thread_stamp.exists():
+    thread_stamp = prefix / (openssl.name + "-" + thread_stamp.name)
+    if not all((prefix / "lib" / lib).exists() for lib in ("libssl.a", "libcrypto.a")) or not thread_stamp.exists():
         build_ssl.mkdir(exist_ok=True)
         ssl_env=env.copy()
         # Configure treats LDFLAGS=-static as an instruction to disable threads.

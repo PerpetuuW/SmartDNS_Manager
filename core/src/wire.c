@@ -143,35 +143,33 @@ size_t dns_udp_limit(const uint8_t *packet,size_t length) {
     return 512;
 }
 
-/* A bare SERVFAIL can be a DNSSEC rejection. Only an explicit temporary
- * error from the upstream allows retrying it on another resolver. */
-bool dns_temporary_error(const uint8_t *packet, size_t length) {
+enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length) {
     struct dns_question question;
-    if (dns_question(packet, length, &question) || !dns_u16(packet+10)) return false;
+    if (dns_question(packet, length, &question)) return DNS_FAILURE_STOP;
     size_t pos = question.end;
     unsigned preceding = dns_u16(packet+6) + dns_u16(packet+8);
     unsigned count = preceding + dns_u16(packet+10);
     bool opt_seen = false, temporary = false;
     for (unsigned i = 0; i < count; i++) {
         size_t owner = pos;
-        if (dns_name(packet, length, &pos, NULL) || pos + 10 > length) return false;
+        if (dns_name(packet, length, &pos, NULL) || pos + 10 > length) return DNS_FAILURE_STOP;
         uint16_t type = dns_u16(packet+pos), size = dns_u16(packet+pos+8);
         size_t end = pos+10+size;
-        if (end > length) return false;
+        if (end > length) return DNS_FAILURE_STOP;
         if (type == 41) {
             if (i < preceding || opt_seen || packet[owner] || dns_u16(packet+pos+4))
-                return false;
+                return DNS_FAILURE_STOP;
             opt_seen = true;
             for (size_t option = pos+10; option < end;) {
-                if (end-option < 4) return false;
+                if (end-option < 4) return DNS_FAILURE_STOP;
                 uint16_t code = dns_u16(packet+option), option_length = dns_u16(packet+option+2);
                 option += 4;
-                if (option_length > end-option) return false;
+                if (option_length > end-option) return DNS_FAILURE_STOP;
                 if (code == 15) {
-                    if (option_length < 2) return false;
+                    if (option_length < 2) return DNS_FAILURE_STOP;
                     unsigned info = dns_u16(packet+option);
                     /* Not Ready, No Reachable Authority, Network Error. */
-                    if (info != 14 && info != 22 && info != 23) return false;
+                    if (info != 14 && info != 22 && info != 23) return DNS_FAILURE_STOP;
                     temporary = true;
                 }
                 option += option_length;
@@ -179,7 +177,8 @@ bool dns_temporary_error(const uint8_t *packet, size_t length) {
         }
         pos = end;
     }
-    return pos == length && temporary;
+    if (pos != length) return DNS_FAILURE_STOP;
+    return temporary ? DNS_FAILURE_TEMPORARY : DNS_FAILURE_OPAQUE;
 }
 
 bool dns_public_address(const char *s) {

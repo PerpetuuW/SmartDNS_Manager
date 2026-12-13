@@ -165,7 +165,9 @@ static int probe_server(struct manager *m, const char *url) {
                  : -1;
   free(answer);
   upstream_free(&s);
-  return r ? m_error(m, "DNS-сервер не ответил или не прошёл TLS-проверку") : 0;
+  char detail[512];
+  return r ? m_error(m,"%s",s.health.tls_error.stage ? tls_failure_text(&s.health.tls_error,detail,sizeof(detail)) :
+                     "DNS-сервер не ответил или не прошёл TLS-проверку") : 0;
 }
 int m_set_profile(struct manager *m, J *p) {
   const char *mode = m_str(p, "mode"), *endpoint = m_str(p, "endpoint");
@@ -261,6 +263,11 @@ int m_set_profile(struct manager *m, J *p) {
   }
   if (!alive) {
     free(next.data);
+    if (!strncmp(m->error,"OpenSSL ",8)) {
+      char detail[sizeof(m->error)];
+      snprintf(detail,sizeof(detail),"%s",m->error);
+      return m_error(m,"Профиль оставлен без изменений. %s",detail);
+    }
     return m_error(m, "Ни один выбранный DNS-сервер не ответил; профиль "
                       "сохранён без изменений");
   }
@@ -425,6 +432,8 @@ J *m_diagnose(struct manager *m, const char *raw, const char *public_dns) {
     }
   free(ips);
   json_object_put(all_ips);
+  J *attempts=m_get(trace,"attempts");
+  if (attempts) json_object_get(attempts);
   json_object_put(trace);
   if (*public_dns) {
     const char *url = !strcmp(public_dns, "cloudflare")
@@ -455,8 +464,11 @@ J *m_diagnose(struct manager *m, const char *raw, const char *public_dns) {
               json_object_array_add(out, json_object_new_string(ip));
           }
           json_object_put(event);
-        } else
-          m_text(r, "public_dns_error", "Публичный DNS не ответил");
+        } else {
+          char detail[512];
+          m_text(r,"public_dns_error",server.health.tls_error.stage ?
+                 tls_failure_text(&server.health.tls_error,detail,sizeof(detail)) : "Публичный DNS не ответил");
+        }
         m_add(r, "public_dns", out);
         m_text(r, "public_dns_note",
                "Обычные IP; это не адреса Smart DNS-прокси");
@@ -481,6 +493,8 @@ J *m_diagnose(struct manager *m, const char *raw, const char *public_dns) {
     if (oldest_domain) json_object_object_del(diagnostics, oldest_domain);
   }
   m_save(m);
+  /* Do not persist the upstream URLs from the live diagnostic trace. */
+  if (attempts) m_add(r,"attempts",attempts);
   return r;
 }
 int m_select_ips(struct manager *m) {

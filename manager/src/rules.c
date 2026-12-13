@@ -439,17 +439,10 @@ invalid:
   m_error(m, "Неверная строка HOSTS: %zu", line);
   return NULL;
 }
-static bool covers(const char *pattern, const char *name) {
-  if (!strcmp(pattern, name))
-    return true;
-  size_t a = strlen(pattern), b = strlen(name);
-  return a > 2 && !strncmp(pattern, "*.", 2) && b > a - 2 &&
-         name[b - a + 1] == '.' && !strcmp(name + b - a + 2, pattern + 2);
-}
 const char *m_matching_rule(J *list, const char *name) {
   if (!list) return NULL;
   for (size_t i = 0; i < json_object_array_length(list); i++)
-    if (covers(json_object_get_string(json_object_array_get_idx(list, i)),
+    if (hosts_pattern_matches(json_object_get_string(json_object_array_get_idx(list, i)),
                name))
       return json_object_get_string(json_object_array_get_idx(list, i));
   return NULL;

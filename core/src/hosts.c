@@ -19,6 +19,43 @@ static int meta_compare(const void *a, const void *b) {
     int name = strcmp(x->name, y->name);
     return name ? name : (int)x->kind - y->kind;
 }
+/* Keep text fragments in a separate tail of the same allocation. Longest
+ * literal wins, then anchored prefix, then lexical order for equal lengths. */
+static bool fragment(const char *s) {
+    size_t n = strlen(s);
+    return n && s[n-1] == '*';
+}
+static int load_compare(const void *a, const void *b) {
+    const struct host_meta *x = a, *y = b;
+    bool fx = fragment(x->name), fy = fragment(y->name);
+    if (fx != fy) return fx ? 1 : -1;
+    if (fx) {
+        size_t nx = strlen(x->name) - (*x->name == '*');
+        size_t ny = strlen(y->name) - (*y->name == '*');
+        if (nx != ny) return nx > ny ? -1 : 1;
+        if ((*x->name == '*') != (*y->name == '*')) return *x->name == '*' ? 1 : -1;
+    }
+    return meta_compare(a,b);
+}
+bool hosts_pattern_matches(const char *pattern, const char *name) {
+    if (!strcmp(pattern,name)) return true;
+    size_t n = strlen(pattern), len = strlen(name);
+    if (n > 1 && pattern[n-1] == '*') {
+        bool anywhere = *pattern == '*';
+        size_t literal = n - 1 - anywhere;
+        if (!literal || literal > len) return false;
+        if (!anywhere) return !strncmp(name,pattern,literal);
+        for (size_t i=0; i<=len-literal; i++)
+            if (!strncmp(name+i,pattern+1,literal)) return true;
+        return false;
+    }
+    if (*pattern != '*') return false;
+    bool subdomains = pattern[1] == '.';
+    const char *suffix = pattern + 1 + subdomains;
+    size_t size = strlen(suffix);
+    return (len == size ? !subdomains : len > size && name[len-size-1] == '.') &&
+           !strcmp(name+len-size,suffix);
+}
 static bool valid_name(char *s) {
     size_t n = strlen(s), label = 0;
     if (n && s[n - 1] == '.') s[--n] = 0;
@@ -37,6 +74,24 @@ static bool valid_name(char *s) {
     }
     return label > 0 && label <= 63;
 }
+static bool valid_pattern(char *s, struct host_table *t) {
+    size_t n = strlen(s);
+    if (!n || n > 253) return false;
+    if (fragment(s)) {
+        char *literal = s + (*s == '*');
+        if (n < 2 || s[n-2] == '.' || (*s == '*' && s[1] == '.')) return false;
+        s[n-1] = 0;
+        bool ok = !strchr(literal,'*') && valid_name(literal);
+        s[n-1] = '*';
+        if (ok) t->fragment_count++;
+        return ok;
+    }
+    if (*s == '*' && s[1] != '.') {
+        t->has_inclusive = true;
+        return !strchr(s+1,'*') && strchr(s+1,'.') && valid_name(s+1);
+    }
+    return valid_name(s);
+}
 unsigned dns_ai_profile(const char *text) {
     if (*text < '0' || *text > '9') return DNS_AI_PROFILE_COUNT;
     unsigned profile = (unsigned)(*text++ - '0');
@@ -48,7 +103,10 @@ unsigned dns_ai_profile(const char *text) {
 }
 void hosts_free(struct host_table *table) {
     free(table->rows); free(table->meta); free(table->text);
-    for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) free(table->ai_routes[i]);
+    for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
+        free(table->ai_routes[i]);
+        for (unsigned j=0;j<AI_STANDBYS;j++) free(table->ai_standby[i][j]);
+    }
     memset(table, 0, sizeof(*table));
 }
 
@@ -99,7 +157,8 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
             if (!kind) continue;
             char *name = strtok_r(NULL, " \t\r", &state);
             char *value = kind == 'e' ? "" : strtok_r(NULL, " \t\r", &state);
-            if (!name || !value || !valid_name(name) ||
+            if (!name || !value ||
+                !((kind == 'g' || kind == 'e') ? valid_pattern(name,&t) : valid_name(name)) ||
                 (kind == 'u' && strlen(value) >= 2048)) goto invalid;
             if (kind == 'a' || kind == 'u') t.has_group_routes = true;
             if (kind == 'a') {
@@ -141,7 +200,9 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
         if (!any) goto invalid;
     }
     if (t.count > 1) qsort(t.rows, t.count, sizeof(*t.rows), row_compare);
-    if (t.meta_count > 1) qsort(t.meta, t.meta_count, sizeof(*t.meta), meta_compare);
+    if (t.meta_count > 1) qsort(t.meta, t.meta_count, sizeof(*t.meta),
+                                t.fragment_count ? load_compare : meta_compare);
+    t.meta_count -= t.fragment_count;
     size_t unique = 0;
     for (size_t i = 0; i < t.count; i++) {
         if (unique && !row_compare(&t.rows[unique-1], &t.rows[i])) continue;
@@ -173,19 +234,41 @@ static size_t lower(const struct host_table *t, const char *name) {
     }
     return left;
 }
+static const struct host_meta *find_rule(const struct host_table *t, const char *key, char kind) {
+    struct host_meta search = {(char *)key,NULL,kind};
+    const struct host_meta *found = bsearch(&search,t->meta,t->meta_count,sizeof(*t->meta),meta_compare);
+    /* Imported HOSTS labels do not select a DNS route. */
+    return found && kind == 'g' && !strncmp(found->value,"auto:",5) ? NULL : found;
+}
 static const struct host_meta *match_metadata(const struct host_table *t, const char *name, char kind) {
-    if (!t->meta_count) return NULL;
-    char pattern[DNS_MAX_NAME];
-    const char *candidate=name;
-    for (;;) {
-        struct host_meta key={(char *)candidate,NULL,kind};
-        const struct host_meta *found=bsearch(&key,t->meta,t->meta_count,sizeof(*t->meta),meta_compare);
-        /* Imported HOSTS sections label local answers but do not select a DNS route. */
-        if (found && !(kind == 'g' && !strncmp(found->value, "auto:", 5))) return found;
-        const char *dot=strchr(candidate==name ? candidate : candidate+2,'.');
-        if (!dot) return NULL;
-        memmove(pattern+1,dot,strlen(dot)+1); pattern[0]='*'; candidate=pattern;
+    if (t->meta_count) {
+        const struct host_meta *found = find_rule(t,name,kind);
+        if (found) return found;
+        char pattern[DNS_MAX_NAME+2];
+        size_t n = strlen(name);
+        if (n >= DNS_MAX_NAME) return NULL;
+        memcpy(pattern+2,name,n+1);
+        for (char *suffix=pattern+2;;) {
+            if (suffix != pattern+2) {
+                suffix[-2] = '*';
+                found = find_rule(t,suffix-2,kind);
+                if (found) return found;
+            }
+            if (t->has_inclusive) {
+                suffix[-1] = '*';
+                found = find_rule(t,suffix-1,kind);
+                if (found) return found;
+            }
+            char *dot = strchr(suffix,'.');
+            if (!dot) break;
+            suffix = dot+1;
+        }
     }
+    for (size_t i=0; i<t->fragment_count; i++) {
+        const struct host_meta *rule = &t->meta[t->meta_count+i];
+        if (rule->kind == kind && hosts_pattern_matches(rule->name,name)) return rule;
+    }
+    return NULL;
 }
 const char *hosts_exclusion(const struct host_table *t, const char *name) {
     const struct host_meta *match = match_metadata(t, name, 'e');
