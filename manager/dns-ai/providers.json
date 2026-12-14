@@ -375,7 +375,8 @@
           "services": [
             "chatgpt"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
@@ -384,7 +385,8 @@
           "services": [
             "chatgpt"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "doq",
@@ -393,7 +395,8 @@
           "services": [
             "chatgpt"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
