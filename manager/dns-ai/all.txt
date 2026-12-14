@@ -15,6 +15,7 @@ https://dns.zapret.moe/dns-query
 https://dns.wlrus.cfd/dns-query
 https://sync.bezmezhau.com/dns-query
 https://dns.bezmezhau.com/dns-query
+https://dns2.xrock.cc/dns-query
 https://dns.geohide.ru/dns-query
 https://geohide.ru/dns-query
 https://us.geohide.ru/dns-query
@@ -24,7 +25,9 @@ h3://dns.dns-ai.ru/dns-query
 h3://eu.geohide.ru/dns-query
 h3://dns.geohide.ru/dns-query
 quic://dns.dns-ai.ru:853
+quic://dns2.xrock.cc
 tls://dns.magicdns.ru
 tls://dns.dagami.ru
 tls://luma.dagami.ru
 tls://doh.dagami.ru
+tls://dns2.xrock.cc

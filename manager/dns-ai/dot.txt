@@ -2,3 +2,4 @@ tls://dns.magicdns.ru
 tls://dns.dagami.ru
 tls://luma.dagami.ru
 tls://doh.dagami.ru
+tls://dns2.xrock.cc

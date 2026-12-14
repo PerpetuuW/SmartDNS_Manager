@@ -325,6 +325,41 @@
           "local_transport_ok": true
         }
       ]
+    },
+    {
+      "id": "xrock",
+      "name": "RockBlack (XRock)",
+      "website": "https://status.dns.xrock.cc/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns2.xrock.cc/dns-query",
+          "status": "experimental",
+          "services": [
+            "chatgpt"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns2.xrock.cc",
+          "status": "experimental",
+          "services": [
+            "chatgpt"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "doq",
+          "url": "quic://dns2.xrock.cc",
+          "status": "experimental",
+          "services": [
+            "chatgpt"
+          ],
+          "local_transport_ok": true
+        }
+      ]
     }
   ]
 }
