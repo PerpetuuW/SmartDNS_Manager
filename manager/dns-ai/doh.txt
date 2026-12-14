@@ -13,7 +13,6 @@ https://ad.dagami.ru/dns-query
 https://lunemi.ru/dns-query
 https://dns.zapret.moe/dns-query
 https://dns.wlrus.cfd/dns-query
-https://dns.geodema.love/dns-query
 https://sync.bezmezhau.com/dns-query
 https://dns.bezmezhau.com/dns-query
 https://dns.geohide.ru/dns-query

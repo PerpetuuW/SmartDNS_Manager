@@ -331,8 +331,8 @@
         {
           "protocol": "doh",
           "url": "https://dns.geodema.love/dns-query",
-          "status": "experimental",
-          "reachability": "reachable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         }
       ]
     },
