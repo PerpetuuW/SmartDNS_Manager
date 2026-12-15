@@ -309,16 +309,16 @@
         {
           "protocol": "doh",
           "url": "https://dns.meoww.cfd/dns-query",
-          "status": "unavailable",
+          "status": "experimental",
           "local_transport_ok": true,
-          "reachability": "unreachable"
+          "reachability": "reachable"
         },
         {
           "protocol": "doh3",
           "url": "h3://dns.meoww.cfd/dns-query",
-          "status": "unavailable",
+          "status": "experimental",
           "local_transport_ok": true,
-          "reachability": "unreachable"
+          "reachability": "reachable"
         }
       ]
     },
@@ -331,8 +331,8 @@
         {
           "protocol": "doh",
           "url": "https://dns.geodema.love/dns-query",
-          "status": "unavailable",
-          "reachability": "unreachable"
+          "status": "experimental",
+          "reachability": "reachable"
         }
       ]
     },
@@ -439,19 +439,6 @@
       "endpoints": [
         {
           "url": "https://xbox-dns.ru/dns-query",
-          "protocol": "doh",
-          "status": "experimental",
-          "reachability": "reachable"
-        }
-      ]
-    },
-    {
-      "id": "shecan",
-      "name": "Shecan",
-      "enabled": true,
-      "endpoints": [
-        {
-          "url": "https://free.shecan.ir/dns-query",
           "protocol": "doh",
           "status": "experimental",
           "reachability": "reachable"
