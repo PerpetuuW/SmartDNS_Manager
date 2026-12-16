@@ -331,8 +331,8 @@
         {
           "protocol": "doh",
           "url": "https://dns.geodema.love/dns-query",
-          "status": "experimental",
-          "reachability": "reachable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         }
       ]
     },
@@ -414,7 +414,8 @@
             "chatgpt",
             "grok"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
