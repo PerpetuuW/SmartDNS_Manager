@@ -360,6 +360,24 @@
           "local_transport_ok": true
         }
       ]
+    },
+    {
+      "id": "weavevpn",
+      "name": "WeaveVPN",
+      "website": "https://weavevpn.com/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "doh",
+          "url": "https://dns.weavevpn.com/dns-query",
+          "status": "experimental",
+          "services": [
+            "chatgpt",
+            "grok"
+          ],
+          "local_transport_ok": true
+        }
+      ]
     }
   ]
 }
