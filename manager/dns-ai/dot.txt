@@ -1,3 +1,4 @@
+tls://dns.dns-ai.ru
 tls://dns.magicdns.ru
 tls://dns.dagami.ru
 tls://luma.dagami.ru

@@ -62,8 +62,8 @@
         {
           "protocol": "dot",
           "url": "tls://dns.dns-ai.ru",
-          "status": "unavailable",
-          "reachability": "unreachable"
+          "status": "experimental",
+          "reachability": "reachable"
         },
         {
           "protocol": "doh",
@@ -331,8 +331,8 @@
         {
           "protocol": "doh",
           "url": "https://dns.geodema.love/dns-query",
-          "status": "unavailable",
-          "reachability": "unreachable"
+          "status": "experimental",
+          "reachability": "reachable"
         }
       ]
     },
