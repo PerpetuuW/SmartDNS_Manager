@@ -1,9 +1,91 @@
 /* SPDX-License-Identifier: MIT */
-#include "transport.h"
+#include "../src/dns_internal.h"
 #include <assert.h>
 #include <string.h>
 
+pthread_mutex_t health_lock=PTHREAD_MUTEX_INITIALIZER;
+
+static void test_incidents(void) {
+    struct sockaddr_in addr[2]={0};
+    int sockets[2];
+    for (int i=0;i<2;i++) {
+        addr[i].sin_family=AF_INET;
+        addr[i].sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+        sockets[i]=socket(AF_INET,SOCK_STREAM,0);
+        socklen_t len=sizeof(addr[i]);
+        assert(sockets[i]>=0 && !bind(sockets[i],(struct sockaddr *)&addr[i],len));
+        assert(!getsockname(sockets[i],(struct sockaddr *)&addr[i],&len));
+    }
+    /* One listening socket and one bound but refusing connections. */
+    assert(!listen(sockets[0],1));
+    struct upstream s={.health={.failed=true,.timed_out=true}};
+    strcpy(s.host,"dual.test");
+    s.protocol=DNS_DOQ;
+    observe_network(&s,true,false);
+    s.protocol=DNS_DOT;
+    observe_network(&s,false,false);
+    s.protocol=DNS_DOQ;
+    strcpy(s.host,"other.test");
+    observe_network(&s,false,false);
+    struct json_object *snap=json_object_new_object();
+    network_snapshot(snap);
+    assert(!json_object_array_length(json_object_object_get(snap,"network_history")));
+    strcpy(s.host,"private.test");
+    observe_network(&s,false,true);
+    network_wait_result(true,"missing",32,800);
+    for (int i=0;i<20;i++) {
+        network_tick(addr);
+        poll(NULL,0,1);
+    }
+    network_tick(NULL);
+    close(sockets[0]); close(sockets[1]);
+    s.health=(struct upstream_health){0};
+    observe_network(&s,true,false);
+    network_snapshot(snap);
+    struct json_object *events=json_object_object_get(snap,"network_history");
+    assert(json_object_array_length(events)==1);
+    struct json_object *event=json_object_array_get_idx(events,0);
+    assert(!json_object_get_boolean(json_object_object_get(event,"active")));
+    assert(!strcmp(json_object_get_string(json_object_object_get(event,"tcp_cloudflare")),"ok"));
+    assert(!strcmp(json_object_get_string(json_object_object_get(event,"tcp_google")),"failed"));
+    assert(json_object_get_int(json_object_object_get(event,"stale_misses"))==1);
+    assert(json_object_get_int(json_object_object_get(event,"max_queue_ms"))==32);
+    assert(json_object_object_get(json_object_object_get(event,"transports"),"DoT"));
+    assert(!strstr(json_object_to_json_string(snap),"private.test"));
+    for (int i=0;i<10;i++) {
+        network_pause(&(struct configuration){0});
+        observe_network(&s,true,false);
+    }
+    network_snapshot(snap);
+    assert(json_object_array_length(json_object_object_get(snap,"network_history"))==8);
+    json_object_put(snap);
+}
+
+static void test_watchdog(void) {
+    struct upstream servers[3]={0};
+    struct configuration c={0};
+    assert(!strcmp(watchdog_state(&c,100),"unknown"));
+    c.upstreams=servers; c.upstream_count=1;
+    c.fallbacks=servers+1; c.fallback_count=1;
+    c.gateways=servers+2; c.gateway_count=1;
+    watchdog_sample(&servers[0].health,false,100);
+    assert(!strcmp(watchdog_state(&c,101),"unknown"));
+    watchdog_sample(&servers[1].health,false,110);
+    watchdog_sample(&servers[2].health,true,110);
+    assert(!strcmp(watchdog_state(&c,111),"down"));
+    assert(!strcmp(watchdog_state(&c,90100),"unknown"));
+    watchdog_sample(&servers[1].health,true,90101);
+    assert(!strcmp(watchdog_state(&c,90102),"up"));
+    c.gateway_mode=true;
+    watchdog_sample(&servers[2].health,false,90103);
+    assert(!strcmp(watchdog_state(&c,90104),"down"));
+    c.gateway_fallback=true;
+    assert(!strcmp(watchdog_state(&c,90104),"up"));
+}
+
 int main(void) {
+    test_watchdog();
+    test_incidents();
     struct upstream servers[3] = {0};
     struct pool_choice choice = {0}, reserve = {0};
     servers[0].health.latency_ms = 80;

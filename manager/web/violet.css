@@ -39,31 +39,31 @@ body::before {
 }
 #sidebar,.topbar {background:transparent}
 .logo,.topbar .section-symbol {box-shadow:0 6px 22px var(--halo)}
-.section-symbol,.top-actions .icon,nav a,.side-note,.resource-process {background:var(--glass-base)}
+.section-symbol,.top-actions .icon,nav a,.resource-process {background:var(--glass-base)}
 nav a.active,nav a.active:hover {background:var(--action-fill);color:#fff;box-shadow:0 6px 20px var(--halo)}
 nav a:hover:not(.active) {background:var(--accent-soft)}
 #theme {font:22px/1 system-ui,sans-serif;color:var(--accent)}
-.panel,.card,body[data-dashboard=ready] .overview-metrics .card {
+.panel,.card,.side-note,body[data-dashboard=ready] .overview-metrics .card {
   position:relative;isolation:isolate;border-radius:20px;
   background:linear-gradient(128deg,var(--glass-light),transparent 65%),var(--glass-base);
   box-shadow:inset 0 1px var(--glass-edge),var(--shadow);
   -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
 }
 @media (hover:hover) {
-  #content :is(.panel,.card) {transition:transform .25s,border-color .25s}
-  #content :is(.panel,.card):hover {border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
+  :is(#content .panel,#content .card,.side-note) {transition:transform .25s,border-color .25s}
+  :is(#content .panel,#content .card,.side-note):hover {border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}
 }
 @media (hover:hover) and (prefers-reduced-motion:no-preference) {
-  #content :is(.panel,.card):hover {transform:translateY(-2px)}
+  :is(#content .panel,#content .card,.side-note):hover {transform:translateY(-2px)}
 }
-:is(.panel,.card)::before,:is(.panel,.card)::after {
+:is(.panel,.card,.side-note)::before,:is(.panel,.card,.side-note)::after {
   content:"";pointer-events:none;position:absolute;z-index:-1;border-radius:inherit;
 }
-:is(.panel,.card)::before {
+:is(.panel,.card,.side-note)::before {
   inset:0;background:radial-gradient(ellipse 180px 100px at 0 0,var(--glass-corner),transparent),
     linear-gradient(90deg,transparent,color-mix(in srgb,var(--blue) 65%,transparent),transparent) top / 100% 1px no-repeat;
 }
-:is(.panel,.card)::after {
+:is(.panel,.card,.side-note)::after {
   inset:0 0 auto auto;width:110px;height:95px;
   background:radial-gradient(circle,var(--glass-grid) 1px,transparent 1.4px) 2px 3px / 9px 9px;
   -webkit-mask-image:radial-gradient(ellipse at 100% 0,#000,transparent 74%);
@@ -157,7 +157,51 @@ html[data-simple] *,html[data-simple] *::before,html[data-simple] *::after {
   filter:none!important;box-shadow:none!important;text-shadow:none!important
 }
 html[data-simple] body::before,
-html[data-simple] :is(.panel,.card)::before,
-html[data-simple] :is(.panel,.card)::after {content:none}
-html[data-simple] #content :is(.panel,.card):hover {transform:none}
+html[data-simple] :is(.panel,.card,.side-note)::before,
+html[data-simple] :is(.panel,.card,.side-note)::after {content:none}
+html[data-simple] :is(#content .panel,#content .card,.side-note):hover {transform:none}
 html:root[data-theme][data-simple] {--glass-base:var(--panel);--glass-light:var(--panel)}
+
+/* Keep the journal controls above the scrolling rows. */
+.journal-panel.panel {padding:clamp(10px,1vw,16px)}
+.journal-toolbar,.journal-pages,.journal-toggle,.journal-files {
+ display:flex;align-items:center;gap:6px
+}
+.journal-toolbar {flex-wrap:wrap;gap:6px 12px;color:var(--muted);font-size:13px}
+#journal-counts {margin-right:auto;font-variant-numeric:tabular-nums}
+.journal-pages,.journal-files {white-space:nowrap}
+#journal-range {margin-right:4px;font-variant-numeric:tabular-nums}
+.journal-toolbar :is(button,a.button) {font-size:13px;min-height:34px;padding:5px 9px}
+.journal-toolbar .journal-pages button {width:34px;padding:0}
+.journal-toggle {position:relative;gap:2px}
+.journal-toolbar button[role=switch] {padding-inline:0;gap:6px}
+.journal-toolbar button.journal-help {
+ border-radius:50%;width:24px;height:24px;min-height:24px;padding:0;color:var(--muted)
+}
+.journal-tip {
+ display:none;position:absolute;top:100%;right:0;z-index:5;width:min(295px,100%);
+ padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--panel);
+ color:var(--text);line-height:1.45;box-shadow:0 6px 24px #0003
+}
+.journal-help:focus+.journal-tip {display:block}
+@media(hover:hover){.journal-help:not(.dismissed):hover+.journal-tip,.journal-tip:hover {display:block}}
+#journal-filters {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) auto;gap:8px;margin:9px 0}
+#journal-filters :is(input,select,button:not(.journal-search button)) {min-height:36px;padding-block:6px}
+#journal-live .table-wrap {margin:0}
+@media(min-width:801px){
+ .journal-tip {width:260px}
+ .journal-pages+.journal-toggle .journal-tip {left:0;right:auto}
+}
+@media(max-width:800px){
+ .journal-toolbar {display:grid;grid-template-columns:1fr auto;gap:6px}
+ .journal-files,.journal-toggle {grid-column:1/-1}
+ .journal-files>* {flex:1;text-align:center}
+ .journal-tip {left:0}
+ #journal-filters {grid-template-columns:minmax(0,1fr) auto}
+ .journal-search {grid-column:1/-1}
+ #journal-live>.table-wrap {max-height:70dvh}
+}
+@media(max-width:420px){
+ #journal-counts,.journal-pages {grid-column:1/-1}
+ .journal-files {white-space:normal}
+}

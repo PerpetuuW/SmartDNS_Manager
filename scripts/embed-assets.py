@@ -1,4 +1,5 @@
 import gzip
+import re
 from pathlib import Path
 import sys
 
@@ -22,10 +23,21 @@ def array(name, data, public=False):
 
 text = ['#include <stddef.h>', '#include <string.h>']
 assets = []
-for number, path in enumerate(sorted((root / "manager/web").iterdir())):
-    if not path.is_file():
-        continue
-    raw = path.read_bytes().replace(b"{{MANAGER_VERSION}}", version)
+web = root / "manager/web"
+files = {p.name: p.read_bytes() for p in web.iterdir() if p.is_file()}
+
+# Keep the development page directly usable. On the router, serve the tab
+# scripts in document order in one response, with explicit ASI boundaries.
+tab_script = re.compile(rb'<script src="/([a-z0-9-]+\.js)" defer data-tab></script>')
+tabs = [name.decode("ascii") for name in tab_script.findall(files["index.html"])]
+if not tabs or len(tabs) != len(set(tabs)):
+    raise ValueError("Missing or duplicate panel tab scripts")
+files["observe.js"] = b"\n;\n".join([files["observe.js"], *(files.pop(name) for name in tabs)])
+files["index.html"] = tab_script.sub(b"", files["index.html"])
+
+for number, filename in enumerate(sorted(files)):
+    path = web / filename
+    raw = files[filename].replace(b"{{MANAGER_VERSION}}", version)
     data = gzip.compress(raw, compresslevel=9, mtime=0)
     name = f"asset_{number}"
     text.extend(array(name, data))

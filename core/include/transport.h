@@ -21,8 +21,10 @@ struct upstream_health {
     struct tls_failure tls_error, probe_error;
     time_t probe_error_at;
     bool probe_error_active;
+    uint64_t watchdog_until_ms;
+    bool watchdog_ok;
     uint64_t checks, failures, latency_ms, timeouts;
-    unsigned connect_ms, probe_average_ms;
+    unsigned connect_ms, exchange_ms, probe_average_ms, success_ms;
     uint8_t probe_samples, faster_probes;
     bool timed_out, reused, connected, certificate_error;
     time_t checked, last_success, last_failure;
@@ -38,19 +40,27 @@ struct upstream {
     size_t address_count;
     uint64_t address_expires, last_used;
     struct upstream_health health;
-    bool short_idle, public_only;
+    bool short_idle, public_only, isolated;
 };
+#define SDM_ISOLATION_BIT 0x01000000U
+#define SDM_ISOLATION_ACTIVE "/opt/var/run/smartdns-dns-isolated"
+#define SDM_ISOLATION_V4 SDM_ISOLATION_ACTIVE ".4"
+#define SDM_ISOLATION_V6 SDM_ISOLATION_ACTIVE ".6"
+bool dns_mark_upstream(int fd, const char *ip);
 struct pool_choice {
     size_t index;
     uint64_t switched_ms;
     const char *reason;
 };
+void upstream_select_health(struct pool_choice *choice, struct upstream_health **samples,
+                            size_t count, size_t measured, uint64_t now);
 void upstream_select(struct pool_choice *choice, struct upstream *servers, size_t count,
                      size_t measured, uint64_t now);
 struct bootstrap_servers {
     const char **addresses;
     size_t count;
 };
+void upstream_key(const struct upstream *, char key[2048]);
 int upstream_init(struct upstream *server, const char *url);
 void upstream_free(struct upstream *server);
 void upstream_disconnect(struct upstream *server);
@@ -59,10 +69,15 @@ void transport_cleanup(void);
 SSL_CTX *transport_tls_context(void);
 uint64_t dns_now_ms(void);
 int dns_wait(int fd, short events, uint64_t deadline);
+void dns_on_wait(uint64_t at,void (*callback)(void *),void *arg);
+uint64_t dns_wait_slice(uint64_t now,uint64_t remaining);
+void dns_set_cancel_fd(int fd);
 bool dns_cancelled(void);
 /* A validated SERVFAIL/REFUSED reply is available in answer. Other nonzero
  * returns denote a failed transport or invalid packet, with no usable reply. */
 enum { UPSTREAM_DNS_ERROR = 1 };
+bool upstream_recovery_probe(struct upstream *,const struct bootstrap_servers *,
+                             uint8_t answer[DNS_MAX_PACKET],uint64_t deadline);
 bool dns_unsigned_reply(struct upstream *server, const struct bootstrap_servers *bootstrap,
                         const char *cafile, uint8_t *answer, size_t length,
                         unsigned *probes, uint64_t deadline);

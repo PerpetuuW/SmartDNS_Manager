@@ -43,6 +43,7 @@ func nativeBinary(t *testing.T) string {
 func launchNative(t *testing.T, binary, config string) (*http.Client, func()) {
 	t.Helper()
 	command := exec.Command(binary, "-c", config)
+	command.Env = append(os.Environ(), "SDM_NO_NETWORK_PROBES=1")
 	var output bytes.Buffer
 	command.Stderr = &output
 	if err := command.Start(); err != nil {

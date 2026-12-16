@@ -11,7 +11,7 @@
     root.toggleAttribute('data-simple', enabled);
     if (enabled) {
       for (const animation of document.getAnimations?.() || [])
-        if (animation.effect?.target?.matches('#content .panel, #content .card')) animation.cancel();
+        if (animation.effect?.target?.matches('#sidebar .side-note, #content .panel, #content .card')) animation.cancel();
     }
     try { localStorage.setItem(simpleKey, enabled ? '1' : '0'); } catch {}
   });

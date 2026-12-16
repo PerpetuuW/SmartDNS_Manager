@@ -123,6 +123,13 @@ static const char *priority_route_state(FILE *conf) {
   return other ? "fallback" : "unknown";
 }
 void m_priority_status(J *out) {
+  if (!access("/etc/openwrt_release",F_OK)) {
+    size_t size=0;
+    char *route=m_read(SDM_WRT_STATE,32,&size);
+    m_text(out,"dot_priority",route && access("/var/run/smartdns-dnsmasq-reload",F_OK) ? route : "unknown");
+    free(route);
+    return;
+  }
   char target[64];
   ssize_t n=readlink(SDM_PRIORITY_INIT,target,sizeof(target));
   const char *state="unknown";

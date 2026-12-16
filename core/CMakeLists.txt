@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(smartdns_core VERSION 0.9.13 LANGUAGES C)
+project(smartdns_core VERSION 0.10.0 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -35,7 +35,16 @@ add_library(smartdns_transport src/transport.c src/selection.c src/quic.c src/ht
 target_link_libraries(smartdns_transport PUBLIC smartdns_wire PkgConfig::QUIC PkgConfig::HTTP3 OpenSSL::SSL OpenSSL::Crypto)
 add_library(smartdns_puff STATIC ../third_party/puff/puff.c)
 target_include_directories(smartdns_puff INTERFACE ../third_party/puff)
-add_executable(smartdns-core src/main.c src/delegation.c)
+add_executable(smartdns-core src/config.c
+    src/routing.c
+    src/health.c
+    src/upstream.c
+    src/recovery.c
+    src/connections.c
+    src/resolver.c
+    src/control.c
+    src/workers.c
+    src/main.c src/delegation.c)
 target_link_libraries(smartdns-core PRIVATE smartdns_transport smartdns_telemetry)
 find_package(Threads REQUIRED)
 file(GLOB MANAGER_ASSET_INPUTS CONFIGURE_DEPENDS ../manager/web/*)
@@ -50,8 +59,16 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     DEPENDS ${MANAGER_ASSET_INPUTS} ../manager/default.json ../scripts/embed-assets.py)
 target_sources(smartdns-core PRIVATE ../manager/src/util.c ../manager/src/rules.c
     ../manager/src/net.c ../manager/src/operations.c ../manager/src/api.c
-    ../manager/src/routes.c ../manager/src/server.c ../manager/src/priority.c ../manager/src/install.c ../manager/src/tasks.c ../manager/src/dns_restore.c
-    ../manager/src/update.c ../manager/src/ai_dns.c ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
+    ../manager/src/routes.c ../manager/src/server.c ../manager/src/priority.c ../manager/src/install_keenetic.c
+    ../manager/src/install_openwrt.c
+    ../manager/src/install_priority.c
+    ../manager/src/install_upgrade.c
+    ../manager/src/install_recovery.c
+    ../manager/src/install.c ../manager/src/tasks.c ../manager/src/dns_restore.c
+    ../manager/src/update.c ../manager/src/ai_catalog.c
+    ../manager/src/ai_probe.c
+    ../manager/src/ai_history.c
+    ../manager/src/ai_dns.c ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     ${CMAKE_CURRENT_BINARY_DIR}/update_key.c ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c)
 target_include_directories(smartdns-core PRIVATE ../manager/include)
 target_link_libraries(smartdns-core PRIVATE smartdns_puff)
@@ -92,7 +109,10 @@ foreach(test IN ITEMS manager_http source_cache dot_relay)
     add_test(NAME ${test} COMMAND test_${test})
 endforeach()
 target_sources(test_source_cache PRIVATE ../manager/src/rules.c)
-add_executable(test_selection tests/test_selection.c)
+add_executable(test_selection tests/test_selection.c src/health.c)
+target_include_directories(test_selection PRIVATE ../manager/include)
+target_compile_options(test_selection PRIVATE -ffunction-sections -fdata-sections)
+target_link_options(test_selection PRIVATE -Wl,--gc-sections)
 target_compile_options(test_selection PRIVATE -UNDEBUG)
-target_link_libraries(test_selection PRIVATE smartdns_transport)
+target_link_libraries(test_selection PRIVATE smartdns_transport smartdns_telemetry Threads::Threads)
 add_test(NAME selection COMMAND test_selection)

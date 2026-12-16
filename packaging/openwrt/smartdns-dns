@@ -18,4 +18,326 @@ start_service() {
 service_stopped() {
  # Installer and uninstaller hold their own lock while changing routes.
  /usr/sbin/smartdns-manager openwrt-release || :
+ [ ! -f /etc/smartdns-manager/dns-isolation.enabled ] || isolation teardown || :
 }
+
+# rc.common runs these actions independently of DNS service start/stop.
+extra_command "isolation" "SmartDNS and D2K compatibility"
+iso_detect() {
+ backend=absent
+ if [ -f /etc/init.d/d2k ] || [ -f /opt/etc/init.d/S99d2k ] ||
+    [ -x /opt/sbin/d2kd ] || [ -x /opt/sbin/d2kc ]; then backend=stopped; fi
+ if command -v nft >/dev/null; then
+   if tables=$(nft list tables 2>/dev/null); then
+     if printf '%s\n' "$tables" | grep -qx 'table inet d2k'; then backend=nft; return; fi
+   elif [ "$backend" != absent ]; then backend=busy; fi
+ elif [ "$backend" != absent ] && ! command -v iptables >/dev/null; then backend=unsupported
+ fi
+ for tool in iptables ip6tables; do
+   command -v "$tool" >/dev/null || continue
+   if "$tool" -t mangle -S D2K_OUT >/dev/null 2>&1; then backend=iptables; return
+   elif [ "$?" = 4 ] && [ "$backend" != absent ]; then backend=busy; fi
+ done
+}
+# Probe capabilities, not package names. Only an explicit on/repair may install.
+iso_missing() {
+ need=
+ if ! ip -4 rule show >/dev/null 2>&1 ||
+    { grep -q . /proc/net/if_inet6 2>/dev/null && ! ip -6 rule show >/dev/null 2>&1; }; then
+   need=ip-full
+ fi
+ target=$backend
+ case "$target" in
+   stopped|unsupported)
+     if grep -Eq '^[[:space:]]*FW_BACKEND=[[:space:]]*["'\'']?iptables["'\'']?([[:space:]]|$)' /opt/d2k/config 2>/dev/null; then
+       target=iptables
+     else target=nft; fi;;
+ esac
+ if [ "$target" = nft ]; then
+   command -v nft >/dev/null || need="$need nftables-json"
+ else
+   variant=nft
+   if iptables -V 2>/dev/null | grep -q legacy; then variant=zz-legacy; fi
+   if ! command -v iptables >/dev/null; then
+     need="$need iptables-$variant"
+   else
+     if iptables -m addrtype -h >/dev/null 2>&1; then :
+     elif [ "$?" != 4 ]; then need="$need iptables-mod-extra"; fi
+     if iptables -m connmark -j CONNMARK -h >/dev/null 2>&1; then :
+     elif [ "$?" != 4 ]; then need="$need iptables-mod-conntrack-extra"; fi
+   fi
+   if grep -q . /proc/net/if_inet6 2>/dev/null && ! command -v ip6tables >/dev/null; then
+     need="$need ip6tables-$variant"
+   fi
+ fi
+ need=${need# }
+}
+iso_deps() {
+ case "$backend" in absent|busy) return 0;; esac
+ # Never use Entware or replace repository settings.
+ if [ -x /usr/bin/apk ]; then pm=/usr/bin/apk; verb=add
+ elif [ -x /bin/opkg ]; then pm=/bin/opkg; verb=install
+ else pm=; fi
+ installed= refreshed=no
+ for pass in 1 2 3; do
+   iso_missing
+   [ -n "$need" ] || return 0
+   if [ -z "$pm" ]; then echo "no_pm:$need"; return 1; fi
+   if [ "$action" != on ]; then echo "missing:$need"; return 1; fi
+   if [ "$pass" = 3 ] || [ "$need" = "$installed" ]; then echo "install:$need"; return 1; fi
+   if [ "$refreshed" = no ]; then
+     "$pm" update >/dev/null 2>&1 || { echo feed; return 1; }
+     refreshed=yes
+   fi
+   installed=$need
+   "$pm" "$verb" $need >/dev/null 2>&1 || { echo "install:$need"; return 1; }
+   hash -r
+   iso_detect
+   case "$backend" in absent|busy) echo "$backend"; return 1;; esac
+ done
+}
+# Check routing and firewall mark values before reserving bit 24.
+iso_conflict() {
+ printf '%s\n' "$policy" "$rules" | awk '
+ /sdm-dns-(in|out|save)/ {next}
+ /mark|MARK/ {
+   for(i=1;i<=NF;i++) {
+     # A clear mask such as ct mark set ct mark & 0xf7ffffff
+     # preserves this bit. Tests of a mark and actual writes still count.
+     if($(i-1)=="&" && /mark set .*mark &/) continue
+     if($(i-1)!="mark" && $(i-1)!="fwmark" && $(i-1)!="set" &&
+        $(i-1)!="|" && $(i-1)!="&" && $(i-1)!="^" &&
+        $(i-1)!~ /^--(set-x|set-|or-|xor-)?mark$/) continue
+     x=tolower($i); sub(/\/.*/,"",x)
+     if(sub(/^0x/,"",x)) {
+       if(length(x)>=7 && substr(x,length(x)-6,1) ~ /[13579bdf]/) found=1
+     } else if(x ~ /^[0-9]+$/ && int(x/16777216)%2) found=1
+   }
+ }
+ END {exit !found}'
+}
+# Only remove our own rules in these two D2K chains. Apply both directions
+# as a single transaction. in_input excludes forwarded device traffic.
+iso_nft_layout() {
+ layout=$(printf '%s\\n' "$rules" | awk '
+   $1=="chain" {c=$2; next}
+   $1=="}" {c=""}
+   !c || $1=="type" || $1=="policy" || !NF {next}
+   ($1=="ip" && $3=="127.0.0.1" || $1=="ip6" && $3=="::1") &&
+   ((c=="out" && $2=="daddr") || (c=="in_input" && $2=="saddr")) &&
+   / return( # handle [0-9]+)?$/ {next}
+   c=="out" {o++; if (/comment "sdm-dns-out"/) a=o}
+   c=="in_input" {i++; if (/comment "sdm-dns-in"/) b=i}
+   END {
+     if (b>1 && a>1) print "order_both"
+     else if (b>1) print "order_in"
+     else if (a>1) print "order_out"
+     else if (!b) print "missing_in"
+     else if (!a) print "missing_out"
+   }') || { layout=rules; return 1; }
+ [ -z "$layout" ]
+}
+iso_nft() {
+ rules=$(nft -a list table inet d2k 2>/dev/null) || { state=busy; return 1; }
+ deletes=$(printf '%s\n' "$rules" | awk '
+   $1=="chain" {c=$2}
+   $1=="}" {c=""}
+   ((c=="out" && /comment "sdm-dns-out"/) || (c=="in_input" && /comment "sdm-dns-in"/)) &&
+   $(NF-1)=="handle" && $NF ~ /^[0-9]+$/ {print "delete rule inet d2k",c,"handle",$NF}')
+ if [ "$action" = off ] || [ "$action" = teardown ]; then
+   if [ -n "$deletes" ]; then printf '%s\n' "$deletes" | nft -f - || return 1; fi
+   return 0
+ fi
+ state=chains
+ for chain in out in_input; do
+   printf '%s\n' "$rules" | grep -q "chain $chain {" || return 0
+ done
+ state=policy
+ policy=$(ip -4 rule show) || return 0
+ if grep -q . /proc/net/if_inet6 2>/dev/null; then
+   policy6=$(ip -6 rule show) || return 0
+   policy="$policy
+$policy6"
+ fi
+ # Stream other tables, which may contain very large address sets.
+ marks=$({ nft list ruleset && echo sdm-read-ok; } | awk '/mark|sdm-read-ok/')
+ case "$marks" in *sdm-read-ok) ;; *) state=busy; return;; esac
+ if (rules=$marks; iso_conflict); then
+   state=conflict
+   if [ "$action" != details ] && [ -n "$deletes" ]; then
+     printf '%s\n' "$deletes" | nft -f - || state=rules
+   fi
+   return 0
+ fi
+ state=ready
+ if ! iso_nft_layout; then
+   if [ "$action" = details ]; then
+     [ ! -f "$wanted" ] || state=$layout
+     return 0
+   fi
+   [ "$layout" != rules ] || { state=rules; return 0; }
+   state=rules
+   nft -f - <<EOF || return 0
+$deletes
+insert rule inet d2k out meta mark & $bit != 0 ct direction original meta skuid 0 ct mark set ct mark | $bit return comment "sdm-dns-out"
+insert rule inet d2k in_input ct direction reply ct mark & $bit != 0 return comment "sdm-dns-in"
+EOF
+   rules=$(nft -a list table inet d2k 2>/dev/null) || { state=busy; return 0; }
+   iso_nft_layout || return 0
+ fi
+ state=active
+}
+# Ignore only loopback RETURNs in the relevant direction. An unknown rule
+# ahead of the isolation block must never be assumed harmless.
+iso_xt_layout() {
+ layout=$(printf '%s\n' "$rules" | awk '
+   $1!="-A" || ($2!="D2K_IN" && $2!="D2K_OUT") {next}
+   {
+     incoming=($2=="D2K_IN")
+     if ($3==(incoming ? "-s" : "-d") && ($4=="127.0.0.1/32" || $4=="::1/128" || $4=="::1") &&
+         $(NF-1)=="-j" && $NF=="RETURN") next
+     gsub(/"/,"")
+     if (incoming) {
+       n++
+       if (/ --comment sdm-dns-in /) iv=n
+     } else {
+       m++
+       if (/ --comment sdm-dns-save /) sv=m
+       if (/ --comment sdm-dns-out /) ov=m
+     }
+   }
+   END {
+     badout=(sv>1 || (ov && ov!=(sv ? 2 : 1)))
+     if (iv>1 && badout) print "order_both"
+     else if (iv>1) print "order_in"
+     else if (badout) print "order_out"
+     else if (!iv) print "missing_in"
+     else if (!sv) print "missing_save"
+     else if (!ov) print "missing_out"
+   }') || { layout=rules; return 1; }
+ [ -z "$layout" ]
+}
+iso_xt_rule() {
+ chain=$1 pos=$2
+ shift 2
+ if "$fw" -t mangle -C "$chain" "$@" 2>/dev/null; then
+   [ "$op" != del ] || "$fw" -t mangle -D "$chain" "$@"
+ else
+   [ "$?" = 1 ] || return 1
+   [ "$op" != add ] || "$fw" -t mangle -I "$chain" "$pos" "$@"
+ fi
+}
+iso_xt_rules() {
+ op=$1
+ # Only move our own rules in the affected direction.
+ if [ "${2:-}" != order_out ]; then
+   iso_xt_rule D2K_IN 1 -m conntrack --ctdir REPLY -m connmark --mark "$mask" -m addrtype --dst-type LOCAL -m comment --comment sdm-dns-in -j RETURN || return 1
+ fi
+ [ "${2:-}" != order_in ] || return 0
+ # A saved mark may follow local RETURNs. Insert a missing return after
+ # that save, not blindly at physical position 2.
+ out_pos=2
+ if [ "$1" = add ] && [ "$layout" != order_out ] && [ "$layout" != order_both ]; then
+   out_pos=$(printf '%s\n' "$rules" | awk '
+     $1=="-A" && $2=="D2K_OUT" {n++; if (/sdm-dns-save/) pos=n+1}
+     END {print pos ? pos : 2}') || return 1
+ fi
+ iso_xt_rule D2K_OUT 1 -m mark --mark "$mask" -m conntrack --ctdir ORIGINAL -m addrtype --src-type LOCAL -m comment --comment sdm-dns-save -j CONNMARK --set-xmark "$mask" &&
+ iso_xt_rule D2K_OUT "$out_pos" -m mark --mark "$mask" -m conntrack --ctdir ORIGINAL -m addrtype --src-type LOCAL -m comment --comment sdm-dns-out -j RETURN
+}
+iso_xt() {
+ fw=iptables
+ [ "$1" != 6 ] || fw=ip6tables
+ state=unused
+ command -v "$fw" >/dev/null || return 0
+ state=busy
+ rules=$("$fw" -t mangle -S 2>/dev/null) || {
+   if [ "$action" = off ] || [ "$action" = teardown ]; then return 1; fi
+   return 0
+ }
+ state=stopped
+ case "$rules" in *"-N D2K_OUT"*) ;; *) return 0;; esac
+ if [ "$action" = off ] || [ "$action" = teardown ]; then iso_xt_rules del; return; fi
+ state=chains
+ case "$rules" in *"-N D2K_IN"*) ;; *) return 0;; esac
+ state=policy
+ policy=$(ip "-$1" rule show) || return 0
+ if iso_conflict; then
+   state=conflict
+   if [ "$action" != details ]; then iso_xt_rules del || state=rules; fi
+   return 0
+ fi
+ state=ready
+ if ! iso_xt_layout; then
+   if [ "$action" = details ]; then
+     [ ! -f "$wanted" ] || state=$layout
+     return 0
+   fi
+   state=rules
+   case "$layout" in
+     order_*) iso_xt_rules del "$layout" || return 0;;
+     rules) return 0;;
+   esac
+   iso_xt_rules add || return 0
+   rules=$("$fw" -t mangle -S 2>/dev/null) || { state=busy; return 0; }
+   iso_xt_layout || return 0
+ fi
+ state=active
+}
+iso_flag() {
+ flag=$active.$1
+ if [ "$action" != details ]; then
+   case "$state" in
+     active) [ -f "$flag" ] || : > "$flag";;
+     busy|policy) ;;
+     *) rm -f "$flag" "$flag.failed";;
+   esac
+ fi
+ if [ "$state" = active ]; then
+   if [ ! -f "$flag" ]; then state=ready
+   elif [ -f "$flag.failed" ]; then state=socket; fi
+ fi
+}
+isolation() (
+ PATH=$PATH:/opt/sbin:/opt/bin
+ action=$1
+ wanted=/etc/smartdns-manager/dns-isolation.enabled
+ active=/var/run/smartdns-dns-isolated
+ bit=0x01000000 mask=$bit/$bit
+ case "$action" in details|sync|off|on|teardown) ;; *) exit 1;; esac
+ if [ "$action" != details ]; then
+   mkdir "$active.lock" 2>/dev/null || { echo busy; exit 1; }
+   trap 'rmdir "$active.lock"' EXIT
+ fi
+ if [ "$action" = sync ] && [ ! -f "$wanted" ]; then exit 0; fi
+ iso_detect
+ case "$action" in
+   details) iso_deps || exit 0;;
+   on|sync) iso_deps || exit 1;;
+ esac
+ case "$action" in
+   off|teardown)
+     case "$backend" in
+       busy|unsupported) echo "$backend"; exit 1;;
+       nft) iso_nft || exit 1;;
+       iptables) iso_xt 4 && iso_xt 6 || exit 1;;
+     esac
+     rm -f "$active.4" "$active.6" "$active.4.failed" "$active.6.failed"
+     [ "$action" != off ] || rm -f "$wanted"
+     exit 0;;
+ esac
+ case "$backend" in
+   nft) iso_nft; both=$state
+        iso_flag 4; v4=$state; state=$both; iso_flag 6; v6=$state;;
+   iptables) iso_xt 4; iso_flag 4; v4=$state; iso_xt 6; iso_flag 6; v6=$state;;
+   *) state=$backend; iso_flag 4; iso_flag 6; v4=$backend; v6=unused;;
+ esac
+ case "$v4:$v6" in
+   active:active|active:unused) overall=active;;
+   active:*|*:active) overall=partial;;
+   ready:*|*:ready) overall=ready;;
+   *) overall=$v4;;
+ esac
+ if [ "$action" = details ]; then printf '%s\n%s %s %s\n' "$overall" "$v4" "$v6" "$backend"; exit 0; fi
+ case "$overall" in active|partial|stopped) [ -f "$wanted" ] || : > "$wanted";; *) echo "$overall"; exit 1;; esac
+)

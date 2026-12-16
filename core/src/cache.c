@@ -46,11 +46,15 @@ void cache_clear_ai(struct dns_cache *cache,unsigned profile) {
         cache->used--;
     }
 }
+static bool discard_expired(const struct cache_item *item,time_t now) {
+    unsigned grace=item->ai_profile ? 600 : item->normal_stale ? 60 : 0;
+    return now>=item->expires && now-item->expires>=grace;
+}
 void cache_prune(struct dns_cache *cache,time_t now) {
     for (size_t i=0;i<slots(cache);i++) {
         struct cache_item *item=&cache->items[i];
         if (item->wire && (now<item->created ||
-            (now>=item->expires && (!item->ai_profile || now-item->expires>=600)))) {
+            discard_expired(item,now))) {
             free(item->wire); free(item->upstream);
             memset(item,0,sizeof(*item));
             if (i<cache->capacity) cache->used--;
@@ -82,9 +86,13 @@ void cache_forget(struct dns_cache *cache,const uint8_t *query,size_t length) {
 
 /* Reuse existing bounded cache slots. Never extend signed answers, CD/DO
  * requests, negative results, or messages with client-specific EDNS options. */
-void cache_mark_ai(struct dns_cache *cache,const uint8_t *query,size_t length,unsigned profile) {
+static void mark_address(struct dns_cache *cache,const uint8_t *query,size_t length,unsigned profile) {
     struct cache_item *item=find(cache,query,length,key_hash(query,length));
-    if (item) item->owner_profile=(uint8_t)profile;
+    if (item) {
+        item->owner_profile=(uint8_t)profile;
+        item->normal_stale=false;
+        item->ai_profile=0;
+    }
     if (!item || length>512 || (query[3]&16)) return;
     struct dns_question q;
     if (dns_question(query,length,&q) || q.class_id!=1 || (q.type!=1 && q.type!=28)) return;
@@ -105,21 +113,49 @@ void cache_mark_ai(struct dns_cache *cache,const uint8_t *query,size_t length,un
         if (i<dns_u16(r+6) && type==q.type) address=true;
         pos+=10+dns_u16(r+pos+8);
     }
-    if (address) item->ai_profile=profile;
+    if (address) {
+        item->ai_profile=profile;
+        item->normal_stale=!profile;
+    }
+}
+void cache_mark_ai(struct dns_cache *cache,const uint8_t *query,size_t length,unsigned profile) {
+    if (profile) mark_address(cache,query,length,profile);
+}
+void cache_mark_normal(struct dns_cache *cache,const uint8_t *query,size_t length) {
+    if (length>=12 && !(query[3]&0x30)) mark_address(cache,query,length,0);
 }
 
-int cache_stale_ai(struct dns_cache *cache,const uint8_t *query,size_t size,unsigned profile,
+static int stale_address(struct dns_cache *cache,const uint8_t *query,size_t size,unsigned profile,
                    uint8_t *answer,size_t *length,time_t now) {
     struct cache_item *item=find(cache,query,size,key_hash(query,size));
-    if (!profile || !item || item->ai_profile!=profile || now<item->expires ||
-        now-item->expires>=600) return 0;
+    if (!item || item->ai_profile!=profile || (!profile && !item->normal_stale) ||
+        now<item->expires || discard_expired(item,now)) return 0;
     *length=item->size-size;
     memcpy(answer,item->wire+size,*length);
     uint32_t ttl;
     if (dns_age(answer,*length,UINT32_MAX,&ttl)) return 0;
     dns_put16(answer,dns_u16(query));
-    item->refresh=true;
+    item->refresh=profile!=0;
     return 1;
+}
+
+int cache_stale_ai(struct dns_cache *cache,const uint8_t *query,size_t size,unsigned profile,
+                   uint8_t *answer,size_t *length,time_t now) {
+    return profile && stale_address(cache,query,size,profile,answer,length,now);
+}
+const char *cache_stale_miss(struct dns_cache *cache,const uint8_t *query,size_t size,time_t now) {
+    struct dns_question q;
+    if (!cache->capacity) return "disabled";
+    if (dns_question(query,size,&q) || (q.type!=1 && q.type!=28)) return "type";
+    struct cache_item *item=find(cache,query,size,key_hash(query,size));
+    if (!item) return "missing";
+    if (!item->normal_stale) return "ineligible";
+    return discard_expired(item,now) ? "expired" : "unusable";
+}
+
+int cache_stale_normal(struct dns_cache *cache,const uint8_t *query,size_t size,
+                       uint8_t *answer,size_t *length,time_t now) {
+    return stale_address(cache,query,size,0,answer,length,now);
 }
 
 size_t cache_refresh_ai(struct dns_cache *cache,unsigned profile,uint8_t query[512],time_t now) {
@@ -167,6 +203,28 @@ int cache_store(struct dns_cache *cache, const uint8_t *query, size_t length,
         length > DNS_MAX_PACKET || answer_length > DNS_MAX_PACKET) return 0;
     unsigned flags = dns_u16(answer+2), rcode = flags & 15;
     if ((flags & 0x0200) || (rcode != 0 && rcode != 3)) return 0;
+    /* NODATA needs an authority SOA. A referral, bare NOERROR or an
+     * unrelated authority RR must not establish an IPv6 negative TTL. */
+    struct dns_question q;
+    size_t soa_ttl=0;
+    if (!rcode && !dns_u16(answer+6) && !dns_question(query,length,&q) && q.type==28) {
+        struct dns_question echoed;
+        if (dns_question(answer,answer_length,&echoed) || echoed.type!=28 ||
+            echoed.class_id!=q.class_id || strcmp(echoed.name,q.name)) return 0;
+        size_t pos=echoed.end;
+        for (unsigned i=0;i<dns_u16(answer+8);i++) {
+            char owner[DNS_MAX_NAME];
+            if (dns_name(answer,answer_length,&pos,owner) || pos+10>answer_length) return 0;
+            if (dns_u16(answer+pos)==6 && dns_u16(answer+pos+2)==q.class_id) {
+                size_t n=strlen(q.name),z=strlen(owner);
+                if (soa_ttl || z>n || (z && (strcmp(q.name+n-z,owner) ||
+                    (n>z && q.name[n-z-1]!='.')))) return 0;
+                soa_ttl=pos+4;
+            }
+            pos+=10+dns_u16(answer+pos+8);
+        }
+        if (!soa_ttl) return 0;
+    }
     uint8_t *data = malloc(length+answer_length);
     if (!data) return -1;
     memcpy(data, query, length);
@@ -175,13 +233,19 @@ int cache_store(struct dns_cache *cache, const uint8_t *query, size_t length,
     if (dns_age(data+length, answer_length, 0, &ttl)) { free(data); return 0; }
     if (ttl > max_ttl) ttl = max_ttl;
     if (!ttl) { free(data); return 0; }
+    if (soa_ttl) dns_put32(data+length+soa_ttl,ttl);
     uint64_t hash = key_hash(query, length);
     struct cache_item *victim = find(cache, query, length, hash);
     if (!victim) {
         for (size_t i = 0; i < 4 && i < cache->capacity; i++) {
             struct cache_item *item = &cache->items[(hash+i)%cache->capacity];
-            if (!victim || !item->wire || item->expires < victim->expires) victim = item;
-            if (!item->wire || item->expires <= now) break;
+            /* An expired address can still cover an outage. Look through
+             * all four ways before evicting it, without displacing fresh data. */
+            if (!item->wire || discard_expired(item,now)) {
+                victim=item;
+                break;
+            }
+            if (!victim || item->expires < victim->expires) victim = item;
         }
     }
     if (!victim) { free(data); return -1; }

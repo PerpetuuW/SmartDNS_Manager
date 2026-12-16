@@ -66,7 +66,16 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   compressed = request(base,'/',raw=True,headers={'Accept-Encoding':'br, gzip;q=1.0'})
   assert gzip.decompress(compressed) == page
   assert request(base,'/',raw=True,headers={'Accept-Encoding':'gzip;q=0, br'}) == page
-  for asset in ['app.js','observe.js','update.js','style.css','diagnostics.css','dashboard.css']:assert len(request(base,'/'+asset,raw=True))>100
+  assert b'data-tab' not in page
+  web=ROOT/'manager/web'
+  bundle=request(base,'/observe.js',raw=True)
+  for asset in web.iterdir():
+   if asset.suffix not in ('.js','.css'):continue
+   path='/'+asset.name
+   if path.encode() in page:
+    assert len(request(base,path,raw=True))>100,asset.name
+   else:
+    assert asset.suffix=='.js' and asset.read_bytes() in bundle,asset.name
   catalog = request(base,'/api/dns-catalog')
   assert catalog['catalog']['schema'] == 2 and catalog['catalog']['providers']
   subscription = {'id':'fixture-dns','name':'Local test','url':'https://example.com/dns.txt','enabled':False,'interval_minutes':30}
@@ -163,6 +172,18 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   # A local upload creates and loads its subscription as one action.
   uploaded_source={**cfg['sources'][0],'id':'one-step-file','name':'Uploaded','enabled':False,'url':'local:one-step-file'}
   upload={'action':'import-source','source':uploaded_source,'content':'1.1.1.1 upload.test\n'}
+  # A failed first cache write must leave the ID available for a retry.
+  cache_dir=data/'cache'
+  cache_dir.rename(data/'cache.saved')
+  try:
+   cache_dir.write_text('blocked')
+   request(base,'/api/action','POST',upload,expected=400)
+   assert all(v['id']!='one-step-file' for v in request(base,'/api/config')['sources'])
+   assert 'one-step-file' not in request(base,'/api/status')['state']['sources']
+   assert not (data/'imports/one-step-file.hosts').exists()
+  finally:
+   cache_dir.unlink()
+   (data/'cache.saved').rename(cache_dir)
   request(base,'/api/action','POST',upload)
   assert any(v['id']=='one-step-file' for v in request(base,'/api/config')['sources'])
   assert request(base,'/api/status')['state']['sources']['one-step-file']['domains']==1
@@ -173,6 +194,16 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   preview=request(base,'/api/action','POST',{'action':'preview'});request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
   # Compare each row with the applied snapshot, including disabled source rows.
   draft=copy.deepcopy(request(base,'/api/config'))
+  # Choosing the already effective provider must survive a snapshot without a HOSTS rewrite.
+  draft['selected']['dual.test']='localtest'
+  request(base,'/api/config','PUT',draft)
+  assert request(base,'/api/action','POST',{'action':'preview'})['hash']==preview['hash']
+  request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
+  assert json.loads((data/'active-config.json').read_text())['selected']==draft['selected']
+  draft['selected'].pop('dual.test')
+  request(base,'/api/config','PUT',draft)
+  request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
+  assert json.loads((data/'active-config.json').read_text())['selected']==draft['selected']
   def record(domain):
    return next(row for row in request(base,'/api/records?q='+domain)['rows'] if row['domain']==domain)
   assert not record('dual.test')['pending'] and not record('manual.test')['pending']
@@ -216,6 +247,24 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    request(base,'/api/action','POST',{'action':'import','id':'localtest','content':content})
    request(base,'/api/action','POST',{'action':'update','id':'localtest','force':True})
    assert bool(request(base,'/api/status?summary=1')['state']['pending'])==changed
+   if changed:
+    # Neither a failed state write nor a failed config write may commit an edit.
+    before=request(base,'/api/config')
+    pending=request(base,'/api/status?summary=1')['state']['pending']
+    edit={**before,'auto_update':not before['auto_update']}
+    for blocked in (state_path,data/'config.json'):
+     backup=blocked.with_suffix('.saved')
+     blocked.rename(backup)
+     try:
+      blocked.mkdir()
+      request(base,'/api/config','PUT',edit,expected=400)
+     finally:
+      blocked.rmdir()
+      backup.rename(blocked)
+     assert request(base,'/api/config')==before
+     assert json.loads((data/'config.json').read_text())==before
+     assert request(base,'/api/status?summary=1')['state']['pending']==pending
+     assert json.loads(state_path.read_text())['pending']==pending
   assert query(('127.0.0.1',dns_port),'dual.test')[-4:]==socket.inet_aton('1.1.1.1')
   assert query(('127.0.0.1',dns_port),'xn--e1afmkfd.xn--p1ai')[-4:]==socket.inet_aton('1.1.1.1')
   assert query(('127.0.0.1',dns_port),'dual.test',28)[-16:]==socket.inet_pton(socket.AF_INET6,'2606:4700:4700::1111')
@@ -223,6 +272,8 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   trace=request(base,'/api/explain','POST',{'domain':'ПРИМЕР.РФ','type':'A'});assert trace['path']=='hosts' and trace['answers']==['1.1.1.1'],trace
   runtime=request(base,'/api/runtime?limit=10');assert runtime['manager_resources']['available'] and runtime['dns_resources']['available'],runtime
   assert runtime['logging'] is False and runtime['retained']==0 and runtime['total']>0,runtime
+  assert runtime['network_incidents']==0 and not runtime['network_incident_active']
+  assert runtime['dot_priority_queries']==0
   servers=request(base,'/api/upstreams')
   assert set(servers)=={'upstreams'} and servers['upstreams'],servers
   assert [(s['server'],s['pool']) for s in servers['upstreams']]==[(s['server'],s['pool']) for s in runtime['upstreams']]
@@ -292,6 +343,59 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
      assert trace['path']=='group' and trace['group']==group,trace
     else:
      assert trace['path']!='group',trace
+  # Real DNS request, then the same journal filters as the panel.
+  sample='mstitelli-lordfilms.ru'
+  query(('127.0.0.1',dns_port),sample)
+  for term in ('', 'lord', '*lord*', '%2ALORD%2A', 'mstitelli*', '*.ru'):
+   result=request(base,'/api/runtime?limit=50&path=group&q='+term)
+   assert any(row['domain']==sample and row['group']=='zone' for row in result['rows']),term
+  for term in ('lord*','*lordfilms.ru','*.mstitelli-lordfilms.ru'):
+   result=request(base,'/api/runtime?limit=50&q='+term)
+   assert all(row['domain']!=sample for row in result['rows']),term
+  # Named profiles are references. Save, apply and reload must preserve shared
+  # IDs, with one health entry per endpoint and no probes for unused profiles.
+  named=copy.deepcopy(routing)
+  primary='tls://127.0.0.1:19011'
+  reserve='https://127.0.0.1:19012/dns-query'
+  unused='tls://127.0.0.1:19013'
+  named['dns_profiles']=[
+   dict(id='media',name='Медиа',server_selection='ordered',upstreams=[primary],fallbacks=[reserve]),
+   dict(id='extra',name='Дополнительный',server_selection='fastest',upstreams=[unused],fallbacks=[])]
+  for group_id,domain in [('audio','music.example'),('video','video.example')]:
+   named['groups'].append(dict(id=group_id,name=group_id,enabled=True,dns_profile_id='media'))
+   named['rule_groups'][domain]=group_id
+  for patch in [{'upstreams':[]},{'upstreams':['udp://wrong.invalid']},{'fallbacks':[primary]},
+                {'name':' '},{'id':'extra'},{'server_selection':'invalid'}]:
+   bad=copy.deepcopy(named)
+   bad['dns_profiles'][0].update(patch)
+   request(base,'/api/config','PUT',bad,expected=400)
+  for patch in [{'dns':primary},{'ai_dns':True},{'dns_profile_id':'absent'}]:
+   bad=copy.deepcopy(named)
+   bad['groups'][-1].update(patch)
+   request(base,'/api/config','PUT',bad,expected=400)
+  request(base,'/api/config','PUT',named)
+  def profile_servers():
+   return [s['server'] for s in request(base,'/api/runtime?limit=1')['upstreams'] if s['pool']=='group']
+  assert primary not in profile_servers()
+  request(base,'/api/action','POST',{'action':'apply-rules'})
+  servers=profile_servers()
+  assert servers.count(primary)==servers.count(reserve)==1 and unused not in servers,servers
+  for domain in ('music.example','video.example'):
+   trace=request(base,'/api/explain','POST',{'domain':domain,'type':'A'})
+   assert trace['path']=='group' and trace['group']==named['rule_groups'][domain],trace
+   assert trace['rcode']=='SERVFAIL' and trace['upstream'] in (primary,reserve,''),trace
+  named['dns_profiles'][0]['name']='Переименованный'
+  request(base,'/api/config','PUT',named)
+  changes=request(base,'/api/group-changes')['changed']
+  assert changes.get('audio') and changes.get('video'),changes
+  request(base,'/api/action','POST',{'action':'apply-rules'})
+  assert not request(base,'/api/group-changes')['changed']
+  assert request(base,'/api/action','POST',{'action':'backup'})['config']['dns_profiles']==named['dns_profiles']
+  request(base,'/api/config','PUT',{**named,'dns_profiles':[]},expected=400)
+  for g in named['groups'][-2:]:g['enabled']=False
+  request(base,'/api/config','PUT',named)
+  request(base,'/api/action','POST',{'action':'apply-rules'})
+  assert not set(profile_servers()).intersection([primary,reserve,unused])
   # Disabling a dedicated DNS route (even a whole zone) must preserve HOSTS.
   disabled_routes=copy.deepcopy(routing)
   for group in disabled_routes['groups']:

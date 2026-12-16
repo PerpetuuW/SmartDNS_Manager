@@ -1,11 +1,16 @@
 /* SPDX-License-Identifier: MIT */
-/* No router/filesystem/network mutations: exercise the installer's real flow. */
+/* Exercise installer logic with local temporary files and mocked router operations. */
 #define m_exec_env fake_exec_env
 #define m_exec fake_exec
 #define m_dns fake_dns
 #define access fake_access
 #define getifaddrs fake_getifaddrs
 #define freeifaddrs fake_freeifaddrs
+#include "../../manager/src/install_keenetic.c"
+#include "../../manager/src/install_openwrt.c"
+#include "../../manager/src/install_priority.c"
+#include "../../manager/src/install_upgrade.c"
+#include "../../manager/src/install_recovery.c"
 #include "../../manager/src/install.c"
 #include "../../manager/src/priority.c"
 #undef m_exec
@@ -108,7 +113,47 @@ int fake_dns(const char *address,const char *domain,uint16_t type,bool tcp,uint8
   }
   return 0;
 }
+static void test_wrt_watch(void) {
+  char path[]="/tmp/sdm-watch-XXXXXX";
+  int fd=mkstemp(path);
+  assert(fd>=0);
+  assert(!wrt_stock_allowed(path,true));
+  assert(dprintf(fd,"dns_profile gateway\ngateway_fallback false\n")>0);
+  assert(!wrt_stock_allowed(path,true));
+  assert(!ftruncate(fd,0) && !lseek(fd,0,SEEK_SET));
+  assert(dprintf(fd,"dns_profile gateway\ngateway_fallback true\n")>0);
+  assert(wrt_stock_allowed(path,true));
+  assert(!wrt_stock_allowed(path,false));
+  assert(!ftruncate(fd,0) && !lseek(fd,0,SEEK_SET));
+  assert(dprintf(fd,"dns_profile normal\n")>0);
+  assert(wrt_stock_allowed(path,false));
+  close(fd);
+  unlink(path);
+  assert(!wrt_stock_allowed(path,true));
+
+  struct wrt_watch w={0};
+  J *report=json_object_new_object();
+  m_flag(report,"stock_allowed",true);
+  m_text(report,"state","down");
+  assert(wrt_target(&w,true,true,report)==-1);
+  assert(wrt_target(&w,true,true,NULL)==-1);
+  assert(wrt_target(&w,true,true,report)==-1);
+  assert(wrt_target(&w,true,true,report)==0);
+  m_text(report,"state","up");
+  assert(wrt_target(&w,true,true,report)==-1);
+  assert(wrt_target(&w,true,true,report)==-1);
+  assert(wrt_target(&w,true,true,report)==1);
+  assert(wrt_target(&w,true,false,NULL)==-1);
+  assert(wrt_target(&w,true,false,NULL)==0);
+  assert(wrt_target(&w,false,false,NULL)==1);
+  m_flag(report,"stock_allowed",false);
+  m_text(report,"state","down");
+  assert(wrt_target(&w,true,true,report)==1);
+  json_object_put(report);
+}
+
 int main(void) {
+    test_wrt_watch();
   const char *files[] = {"/opt/sbin/smartdns-manager", "/opt/etc/init.d/smartdns-dns"};
   const char *package_files[] = {"bin/smartdns-manager", "services/smartdns-dns"};
   J *installed = json_object_new_object(), *manifest = json_object_new_object();
@@ -128,6 +173,26 @@ int main(void) {
   struct installation i={0};i.keenetic=true;i.owner=json_object_new_object();
   J *checks=json_object_new_object(),*entry=json_object_new_object();m_flag(entry,"tcp",true);
   m_add(checks,"8.8.8.8:53",entry);m_add(i.owner,"recovery_transports",checks);
+  char dir[]="/tmp/sdm-defaults-XXXXXX";
+  assert(mkdtemp(dir));
+  snprintf(i.m.conf,sizeof(i.m.conf),"%s/dns.conf",dir);
+  unsetenv("SDM_INITIAL_UPSTREAM");
+  assert(!initial_config(&i));
+  char *defaults=m_read(i.m.conf,16384,NULL);
+  assert(defaults && strstr(defaults,"\nupstream quic://dns.quad9.net\nfallback tls://one.one.one.one\n"
+                            "fallback tls://dns.google\nfallback quic://p0.freedns.controld.com\n"));
+  unsigned reserve_count=0;
+  for (char *p=defaults;(p=strstr(p,"\nfallback "));p++) reserve_count++;
+  assert(reserve_count==8);
+  free(defaults);
+  assert(!setenv("SDM_INITIAL_UPSTREAM","tls://custom.test",1));
+  assert(!initial_config(&i));
+  char *custom=m_read(i.m.conf,16384,NULL);
+  assert(custom && strstr(custom,"\nupstream tls://custom.test\n") && !strstr(custom,"\nfallback "));
+  free(custom);
+  unsetenv("SDM_INITIAL_UPSTREAM");
+  assert(!unlink(i.m.conf) && !rmdir(dir));
+  i.m.conf[0]=0;
   struct buffer bootstrap={0};bootstrap_config(&i,&bootstrap);
   assert(!strncmp(bootstrap.data,"bootstrap 8.8.8.8:53\n",21));free(bootstrap.data);
   snprintf(i.m.init,sizeof(i.m.init),"test-dns");m_text(i.owner,"target","192.0.2.1:5354");

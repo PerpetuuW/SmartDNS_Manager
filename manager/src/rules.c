@@ -46,6 +46,65 @@ int m_interval_minutes(J *settings) {
     return 0;
   }
 }
+J *m_named_profile(J *config, const char *id) {
+  J *profiles = m_get(config, "dns_profiles");
+  if (!*id || !json_object_is_type(profiles, json_type_array)) return NULL;
+  for (size_t i = 0; i < json_object_array_length(profiles); i++) {
+    J *p = json_object_array_get_idx(profiles, i);
+    if (!strcmp(id, m_str(p, "id"))) return p;
+  }
+  return NULL;
+}
+
+static const char *const profile_lists[] = {"upstreams", "fallbacks"};
+static int validate_profiles(struct manager *m, J *profiles) {
+  if (json_object_array_length(profiles) > 64)
+    return m_error(m, "Не более 64 DNS-профилей");
+  for (size_t i = 0; i < json_object_array_length(profiles); i++) {
+    J *p = json_object_array_get_idx(profiles, i);
+    const char *name = m_str(p, "name"), *id = m_str(p, "id");
+    const char *mode = m_str(p, "server_selection");
+    if (!m_id(id) || !*name || strlen(name) > 256 || !name[strspn(name, " \r\n\t")] ||
+        (strcmp(mode,"ordered") && strcmp(mode,"fastest")))
+      return m_error(m, "Проверьте название и способ выбора сервера DNS-профиля");
+    for (size_t j = 0; j < i; j++) {
+      J *prev = json_object_array_get_idx(profiles,j);
+      if (!strcmp(m_str(prev,"id"),id) || !strcmp(m_str(prev,"name"),name))
+        return m_error(m, "Такой DNS-профиль уже существует");
+    }
+    J *seen = json_object_new_object();
+    for (unsigned pool = 0; pool < 2; pool++) {
+      J *list = m_get(p, profile_lists[pool]);
+      if (!json_object_is_type(list,json_type_array) || json_object_array_length(list)>64 ||
+          (!pool && !json_object_array_length(list))) {
+        json_object_put(seen);
+        return m_error(m, "Нужен основной DNS. В каждом списке допускается до 64 адресов");
+      }
+      for (size_t k = 0; k < json_object_array_length(list); k++) {
+        J *item = json_object_array_get_idx(list,k);
+        const char *url = json_object_get_string(item);
+        struct upstream server;
+        if (!json_object_is_type(item,json_type_string) || strpbrk(url," \r\n\t") ||
+            strlen(url)!=(size_t)json_object_get_string_len(item) || upstream_init(&server,url)) {
+          json_object_put(seen);
+          return m_error(m, "Профиль «%s». Неверный адрес DNS, строка %zu (%s)",name,k+1,
+                         pool ? "резерв" : "основные");
+        }
+        char key[2048];
+        upstream_key(&server,key);
+        upstream_free(&server);
+        if (m_get(seen,key)) {
+          json_object_put(seen);
+          return m_error(m, "В профиле «%s» повторяется адрес DNS",name);
+        }
+        m_flag(seen,key,true);
+      }
+    }
+    json_object_put(seen);
+  }
+  return 0;
+}
+
 int m_validate(struct manager *m, J *c) {
   if (!c || !json_object_is_type(c, json_type_object) ||
       m_int(c, "schema") != 1)
@@ -79,8 +138,8 @@ int m_validate(struct manager *m, J *c) {
       port == 5354 || port == 8090 || port == 8091)
     return m_error(m, "Неверный порт панели");
   const char *arrays[] = {"sources", "groups", "exclusions", "disabled",
-                          "disabled_imported_groups"};
-  for (size_t i = 0; i < 5; i++) {
+                          "disabled_imported_groups", "dns_profiles"};
+  for (size_t i = 0; i < sizeof(arrays)/sizeof(*arrays); i++) {
     J *v = m_get(c, arrays[i]);
     if (!v)
       m_add(c, arrays[i], json_object_new_array());
@@ -151,6 +210,7 @@ int m_validate(struct manager *m, J *c) {
     m_flag(subscription_ids, id, true);
   }
   json_object_put(subscription_ids);
+  if (validate_profiles(m,m_get(c,"dns_profiles"))) return -1;
   J *groups = m_get(c, "groups");
   if (json_object_array_length(groups) > 64)
     return m_error(m, "Не более 64 групп");
@@ -174,6 +234,12 @@ int m_validate(struct manager *m, J *c) {
                       m_ai_transport(m_str(g, "ai_transport")) < 0)) {
       json_object_put(seen);
       return m_error(m, "Неизвестный транспорт DNS-AI");
+    }
+    const char *ref = m_str(g, "dns_profile_id");
+    if ((m_get(g,"dns_profile_id") && !json_object_is_type(m_get(g,"dns_profile_id"),json_type_string)) ||
+        (*ref && (!m_named_profile(c,ref) || m_bool(g,"ai_dns") || *m_str(g,"dns")))) {
+      json_object_put(seen);
+      return m_error(m, "Проверьте DNS-профиль группы «%s». Используемый профиль нельзя удалить",name);
     }
     J *dns = m_get(g, "dns");
     if (dns) {
@@ -528,6 +594,40 @@ static int append_metadata(struct buffer *hosts, const char *prefix, J *values) 
   return 0;
 }
 
+static int append_profiles(struct manager *m, struct preview *p, J *groups) {
+  J *profiles=m_get(m->config,"dns_profiles");
+  if (!profiles || !json_object_array_length(profiles)) return 0;
+  /* Only publish profiles referenced by enabled groups with actual rules. */
+  J *assigned_groups = json_object_new_object(), *emitted = json_object_new_object();
+  json_object_object_foreach(p->assignments, pattern, owner) {
+    (void)pattern;
+    const char *group_id=json_object_get_string(owner);
+    if (!m_get(assigned_groups,group_id)) m_flag(assigned_groups,group_id,true);
+  }
+  int profile_error = 0;
+  for (size_t i=0; i<json_object_array_length(groups) && !profile_error; i++) {
+    J *g = json_object_array_get_idx(groups,i);
+    const char *ref=m_str(g,"dns_profile_id"), *id=m_str(g,"id");
+    if (!*ref || !m_bool(g,"enabled") || !m_get(assigned_groups,id)) continue;
+    J *profile=m_named_profile(m->config,ref);
+    if (!profile) { profile_error=-1; break; }
+    profile_error=m_printf(&p->hosts,"# smartdns-group-profile %s %s\n",id,ref);
+    if (profile_error || m_get(emitted,ref)) continue;
+    m_flag(emitted,ref,true);
+    profile_error=m_printf(&p->hosts,"# smartdns-profile %s %s %zu",ref,
+                           m_str(profile,"server_selection"),json_object_array_length(m_get(profile,"upstreams")));
+    for (unsigned pool=0; pool<2 && !profile_error; pool++) {
+      J *list=m_get(profile,profile_lists[pool]);
+      for (size_t j=0; j<json_object_array_length(list) && !profile_error; j++)
+        profile_error=m_printf(&p->hosts," %s",json_object_get_string(json_object_array_get_idx(list,j)));
+    }
+    if (!profile_error) profile_error=m_printf(&p->hosts,"\n");
+  }
+  json_object_put(assigned_groups);
+  json_object_put(emitted);
+  return profile_error;
+}
+
 static int build_rules(struct manager *m, struct preview *p, bool listing) {
   memset(p, 0, sizeof(*p));
   p->entries = json_object_new_object();
@@ -623,7 +723,7 @@ static int build_rules(struct manager *m, struct preview *p, bool listing) {
   for (size_t i = 0; i < json_object_array_length(groups); i++) {
     J *g = json_object_array_get_idx(groups, i);
     /* Only HOSTS groups can disable local rows. DNS groups control routing. */
-    if (!m_bool(g, "ai_dns") && !*m_str(g, "dns"))
+    if (!m_bool(g, "ai_dns") && !*m_str(g, "dns") && !*m_str(g,"dns_profile_id"))
       m_flag(group_enabled, m_str(g, "id"), m_bool(g, "enabled"));
   }
   {
@@ -751,6 +851,7 @@ static int build_rules(struct manager *m, struct preview *p, bool listing) {
   J *hosts_enabled = m_get(m->config, "hosts_enabled");
   bool local_disabled = hosts_enabled && !json_object_get_boolean(hosts_enabled);
   if (local_disabled && m_printf(&p->hosts, "# smartdns-disable-local\n")) goto buffer_error;
+  if (append_profiles(m,p,groups)) goto buffer_error;
   J *ai_profiles = m_ai_group_profiles(m->config);
   for (size_t i = 0; i < json_object_array_length(groups); i++) {
     J *group = json_object_array_get_idx(groups, i);

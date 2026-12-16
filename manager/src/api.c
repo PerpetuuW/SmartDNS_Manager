@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include "priority.h"
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <stdio.h>
@@ -191,6 +192,12 @@ int m_set_profile(struct manager *m, J *p) {
     return m_error(m, "Неверный DNS-профиль");
   bool gateway_mode = !strcmp(mode, "gateway");
   size_t gateway_count = gateways ? json_object_array_length(gateways) : (size_t)(*endpoint != '\0');
+  if (gateway_mode && !strcmp(m->platform,"OpenWrt")) {
+    J *owner=m_json_file(SDM_WRT_OWNER);
+    bool shared=m_bool(owner,"wrt_shared");
+    json_object_put(owner);
+    if (shared) return m_error(m,"Перед включением Gateway включите приоритет SmartDNS в настройках");
+  }
   if (gateway_mode && !gateway_count)
     return m_error(m, "Укажите хотя бы один персональный адрес Gateway");
   size_t n;

@@ -219,7 +219,39 @@ int main(void) {
     assert(dns_u16(answer) == 456 && dns_u32(answer+pos+6) == 50);
     assert(cache_get(&cache, query, query_size, answer, &cached_size, 160) == 0);
     assert(cache_get(&cache, query, query_size, answer, &cached_size, 99) == 0);
+    {
+        struct dns_cache normal;
+        uint8_t stale[512];
+        assert(!cache_init(&normal,2));
+        assert(cache_store(&normal,query,query_size,answer,pos+16,100,1)==1);
+        cache_mark_normal(&normal,query,query_size);
+        cache_prune(&normal,160);
+        assert(cache_stale_normal(&normal,query,query_size,stale,&cached_size,160));
+        assert(!dns_u32(stale+pos+6) && dns_u16(stale)==456);
+        assert(!cache_stale_ai(&normal,query,query_size,1,stale,&cached_size,160));
+        assert(!cache_stale_normal(&normal,query,query_size,stale,&cached_size,161));
+        assert(!strcmp(cache_stale_miss(&normal,query,query_size,161),"expired"));
+        cache_prune(&normal,161);
+        assert(!strcmp(cache_stale_miss(&normal,query,query_size,161),"missing"));
+        assert(normal.used==0);
+        cache_free(&normal);
+    }
     cache_mark_ai(&cache,query,query_size,1);
+    /* A colliding lookup must use a free way before discarding a stale AI address. */
+    {
+        struct dns_cache tiny;
+        assert(!cache_init(&tiny,2));
+        assert(cache_store(&tiny,query,query_size,answer,pos+16,100,1)==1);
+        cache_mark_ai(&tiny,query,query_size,1);
+        uint8_t collision[512];
+        memcpy(collision,query,query_size);
+        collision[13]^=2;
+        assert(cache_store(&tiny,collision,query_size,answer,pos+16,102,60)==1);
+        assert(tiny.used==2);
+        assert(cache_stale_ai(&tiny,query,query_size,1,answer,&cached_size,102));
+        assert(!dns_u32(answer+pos+6));
+        cache_free(&tiny);
+    }
     cache_prune(&cache,161);
     assert(!cache_stale_ai(&cache,query,query_size,2,answer,&cached_size,161));
     assert(cache_stale_ai(&cache,query,query_size,1,answer,&cached_size,759));
@@ -240,23 +272,51 @@ int main(void) {
     assert(cache.used==1);
     cache_clear_ai(&cache,1);
     assert(!cache.used);
+    /* Absolute deadlines for a full Grok chain and a fast initial refusal. */
+    assert(ai_attempt_deadline(1000,1700,0,4)==1350);
+    assert(ai_attempt_deadline(1350,1700,1,4)==1467);
+    assert(ai_attempt_deadline(1467,1700,2,4)==1584);
+    assert(ai_attempt_deadline(1584,1700,3,4)==1700);
+    assert(ai_attempt_deadline(1020,1700,1,4)==(AI_EXCHANGE_MS==700 ? 1350 : 1247));
+    assert(ai_attempt_deadline(1350,1700,1,3)==1525);
+    assert(ai_attempt_deadline(1350,1700,1,2)==1700);
+    assert(ai_attempt_deadline(1600,1700,1,4)==1634);
+    assert(ai_attempt_deadline(1701,1700,1,4)==1700);
+    struct ai_window sporadic={0};
+    struct ai_quality quality={0};
+    assert(!ai_client_totals(&quality,1).exchanges);
+    for (unsigned i=0;i<290;i++) ai_record_client(&quality,i<3,1000+i);
+    struct ai_interval measured=ai_client_totals(&quality,299999);
+    assert(measured.exchanges==290 && measured.timeouts==3);
+    assert(!ai_client_totals(&quality,300000).exchanges);
+    ai_record_client(&quality,false,300001);
+    measured=ai_client_totals(&quality,300002);
+    assert(measured.exchanges==1 && !measured.timeouts);
+    ai_sample(&sporadic,false,true,1);
+    ai_sample(&sporadic,false,false,20000);
+    assert(!ai_slow_transport(&sporadic,20000));
+    ai_sample(&sporadic,false,true,60000);
+    assert(!ai_unstable(&sporadic,60000) && ai_slow_transport(&sporadic,60000));
+    assert(!ai_slow_transport(&sporadic,300001));
+    for (unsigned i=0;i<8;i++) ai_sample(&sporadic,true,false,60001+i);
+    assert(!ai_slow_transport(&sporadic,60010));
     struct ai_window window={0};
-    ai_sample(&window,false,1);
-    ai_sample(&window,true,2);
+    ai_sample(&window,false,false,1);
+    ai_sample(&window,true,false,2);
     assert(!ai_unstable(&window,2));
-    ai_sample(&window,false,3);
-    ai_sample(&window,true,4);
+    ai_sample(&window,false,false,3);
+    ai_sample(&window,true,false,4);
     assert(ai_unstable(&window,30000));
     assert(!ai_unstable(&window,30001));
-    ai_sample(&window,true,5);
-    ai_sample(&window,true,6);
+    ai_sample(&window,true,false,5);
+    ai_sample(&window,true,false,6);
     assert(ai_unstable(&window,6));
-    ai_sample(&window,true,7);
+    ai_sample(&window,true,false,7);
     assert(!ai_unstable(&window,7));
-    ai_sample(&window,true,8);
-    ai_sample(&window,false,9);
+    ai_sample(&window,true,false,8);
+    ai_sample(&window,false,false,9);
     assert(!ai_unstable(&window,9));
-    ai_sample(&window,false,10);
+    ai_sample(&window,false,false,10);
     assert(ai_unstable(&window,10));
     struct ai_circuit circuit={0};
     ai_outcome(&circuit,false,1);
@@ -268,6 +328,21 @@ int main(void) {
     assert(ai_blocked(&circuit,2100002) && !ai_blocked(&circuit,2100003));
     ai_outcome(&circuit,true,2100003);
     assert(!circuit.failures && !circuit.until);
+    assert(ai_penalty(&circuit)==4);
+    for (int i=0;i<7;i++) ai_outcome(&circuit,true,2100004+i);
+    assert(!ai_penalty(&circuit));
+    /* A retry may join a live owner, never a different profile or generation. */
+    bool lead=false;
+    assert(!flight_join(1,1,query,query_size,NULL,0,NULL));
+    struct dns_flight *flight=flight_join(1,1,query,query_size,NULL,0,&lead);
+    assert(flight && lead && !flight_join(1,2,query,query_size,NULL,0,NULL));
+    assert(!flight_join(2,1,query,query_size,NULL,0,NULL));
+    struct dns_flight *retry=flight_join(1,1,query,query_size,NULL,0,NULL);
+    assert(retry==flight);
+    flight_finish(flight,query,query_size,"group","","upstream");
+    assert(retry->done && retry->length==query_size && !memcmp(retry->reply,query,query_size));
+    assert(!flight_join(1,1,query,query_size,NULL,0,NULL));
+    flight_release(retry);
     cache_clear(&cache);
     assert(cache_get(&cache, query, query_size, answer, &cached_size, 110) == 0);
 
@@ -301,6 +376,20 @@ int main(void) {
     assert(cache_get(&cache,query,negative_question.end,answer,&cached_size,309)==1);
     assert(dns_u32(answer+negative_question.end+6)==1);
     assert(!cache_get(&cache,query,negative_question.end,answer,&cached_size,310));
+    const unsigned profiles[]={1,2,4,40};
+    for (unsigned index=0;index<4;index++) {
+        unsigned profile=profiles[index];
+        assert(cache_store(&cache,query,negative_question.end,short_negative,sizeof(short_negative),400,5)==1);
+        cache_mark_ai(&cache,query,negative_question.end,profile);
+        assert(cache_get(&cache,query,negative_question.end,answer,&cached_size,404)==1);
+        assert(dns_u32(answer+negative_question.end+6)==1);
+        assert(!cache_get(&cache,query,negative_question.end,answer,&cached_size,405));
+        assert(!cache_stale_ai(&cache,query,negative_question.end,profile,answer,&cached_size,405));
+        cache_clear_ai(&cache,profile);
+    }
+    short_negative[negative_question.end+3]=2;
+    assert(!cache_store(&cache,query,negative_question.end,short_negative,sizeof(short_negative),500,60));
+    short_negative[negative_question.end+3]=6;
     /* A positive answer to a SOA query uses the record TTL. */
     dns_put16(short_negative+6,1);
     dns_put16(short_negative+8,0);

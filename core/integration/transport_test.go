@@ -129,6 +129,8 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 				endpoint = "h3://" + packet.LocalAddr().String() + "/dns-query"
 			}
 			if protocol == "tls" {
+				// The cloned HTTPS fixture advertises HTTP, but this listener speaks DoT.
+				transport.NextProtos = []string{"dot"}
 				listener, err := tls.Listen("tcp", net.JoinHostPort(host, "0"), transport)
 				if err != nil {
 					t.Fatal(err)

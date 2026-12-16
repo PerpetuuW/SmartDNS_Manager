@@ -126,8 +126,8 @@ func TestProfileOutageRecovery(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if q.Question[0].Name == "example.com." {
-			// Periodic health checks must not unlock the profile in this test.
+		if q.Question[0].Name == "example.com." && !offline.Load() {
+			// Only the recovery phase permits positive probe answers.
 			w.WriteHeader(503)
 			return
 		}
@@ -189,10 +189,12 @@ func TestProfileOutageRecovery(t *testing.T) {
 			case <-r.Context().Done():
 			}
 		}
-		if q.Question[0].Name == "recovery-0.test." && i == 0 {
-			select {
-			case probeStarted <- struct{}{}:
-			default:
+		if q.Question[0].Name == "example.com." && offline.Load() && i != 1 {
+			if i == 2 {
+				select {
+				case probeStarted <- struct{}{}:
+				default:
+				}
 			}
 			select {
 			case <-releaseProbe:
@@ -272,7 +274,7 @@ func TestProfileOutageRecovery(t *testing.T) {
 	port.Close()
 	config := write("dns.conf", fmt.Sprintf("listen %s\nhosts %s\nca_file %s\nupstream %[4]s/dns/0\nupstream %[4]s/dns/1\nfallback %[4]s/dns/2\n",
 		address, hosts, ca, upstream.URL))
-	_, stop := launchNative(t, binary, config)
+	control, stop := launchNative(t, binary, config)
 	defer stop()
 	lookup := func(name string) int {
 		client := &dns.Client{Timeout: 2 * time.Second}
@@ -357,53 +359,50 @@ func TestProfileOutageRecovery(t *testing.T) {
 	if before[0] <= beforeOutage[0] || before[1] <= beforeOutage[1] || before[2] <= beforeOutage[2] {
 		t.Fatalf("incomplete initial failover: %v", before)
 	}
-	burst := func(t *testing.T, suffixes ...string) {
-		t.Helper()
-		results := make(chan int, 32)
-		for i := 0; i < cap(results); i++ {
-			go func(i int) { results <- lookup(fmt.Sprintf("burst-%d.%s", i, suffixes[i%len(suffixes)])) }(i)
-		}
-		for i := 0; i < cap(results); i++ {
-			if code := <-results; code != dns.RcodeServerFailure {
-				t.Fatalf("burst query returned %d", code)
-			}
-		}
+	// Two background checks, 32 unrelated clients and a local cache hit.
+	result := make(chan int, 1)
+	go func() { result <- lookup("recovery-0.test") }()
+	select {
+	case <-probeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("last reserve did not receive a control query")
 	}
-	burst(t, "test")
-	localCode, cachedCode := lookup("local.test"), lookup("cached.test")
-	if after := counts(); localCode != dns.RcodeSuccess || cachedCode != dns.RcodeSuccess || after != before {
-		t.Fatalf("outage: local rcode=%d, cached rcode=%d, exchanges %v -> %v", localCode, cachedCode, before, after)
+	replies := make(chan int, 32)
+	for i := 0; i < cap(replies); i++ {
+		go func(i int) { replies <- lookup(fmt.Sprintf("burst-%d.test", i)) }(i)
+	}
+	// Synchronize on the last reserve and release it within the 120 ms warm-session budget.
+	time.Sleep(35 * time.Millisecond)
+	if lookup("local.test") != dns.RcodeSuccess || lookup("cached.test") != dns.RcodeSuccess || len(replies) != 0 {
+		t.Fatal("blocked cache or early failures")
+	}
+	for i, n := range counts() {
+		if n-before[i] > 1 {
+			t.Fatalf("duplicate probe at %d", i)
+		}
 	}
 	reserveReady.Store(true)
-	for i := range requests {
-		time.Sleep(2100 * time.Millisecond)
-		before = counts()
-		result := make(chan int, 1)
-		go func(i int) { result <- lookup(fmt.Sprintf("recovery-%d.test", i)) }(i)
-		if i == 0 {
-			select {
-			case <-probeStarted:
-			case <-time.After(2 * time.Second):
-				t.Fatal("first recovery probe did not start")
-			}
-			during := counts()
-			burst(t, "test")
-			afterBurst := counts()
-			close(releaseProbe)
-			if afterBurst != during {
-				t.Fatal("clients made extra attempts during in-flight recovery")
-			}
+	close(releaseProbe)
+	if <-result != dns.RcodeSuccess {
+		t.Fatal("first waiting client did not reach reserve")
+	}
+	ok := 0
+	for i := 0; i < cap(replies); i++ {
+		switch <-replies {
+		case dns.RcodeSuccess:
+			ok++
+		case dns.RcodeServerFailure:
+		default:
+			t.Fatal("client timeout during recovery")
 		}
-		rc := <-result
-		after := counts()
-		for j := range after {
-			if (j == i && after[j] == before[j]) || (j != i && after[j] != before[j]) {
-				t.Fatalf("recovery %d contacted wrong endpoints: %v -> %v", i, before, after)
-			}
-		}
-		if (i < 2 && rc != dns.RcodeServerFailure) || (i == 2 && rc != dns.RcodeSuccess) {
-			t.Fatalf("recovery %d returned %d", i, rc)
-		}
+	}
+	t.Logf("recovered %d/32 concurrent queries", ok)
+	if ok != 32 || counts()[2] <= before[2] {
+		t.Fatal("reserve failed to reopen profile")
+	}
+	history := readNetwork(t, control)["network_history"].([]any)
+	if len(history) == 0 || history[0].(map[string]any)["active"] != false {
+		t.Fatal(history)
 	}
 	if lookup("after-recovery.test") != dns.RcodeSuccess {
 		t.Fatal("profile did not reopen immediately after the reserve recovered")

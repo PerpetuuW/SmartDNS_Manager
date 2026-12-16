@@ -320,7 +320,10 @@ static J *group_changes(struct manager *m) {
       J *item = json_object_array_get_idx(old_groups, j);
       if (!strcmp(m_str(item, "id"), id)) { old = item; break; }
     }
-    if (!old || !json_object_equal(group, old)) m_flag(changed, id, true);
+    const char *ref = m_str(group, "dns_profile_id");
+    if (!old || !json_object_equal(group, old) ||
+        (*ref && !json_object_equal(m_named_profile(active,ref),m_named_profile(m->config,ref))))
+      m_flag(changed, id, true);
   }
   J *old_rules = m_get(active, "rule_groups"), *rules = m_get(m->config, "rule_groups");
   for (unsigned pass = 0; pass < 2; pass++) {
@@ -352,11 +355,39 @@ static int import_file(struct manager *m, const char *id, const char *data,
   m_path(m, path, rel);
   return m_write(path, data, n) ? m_error(m, "Не удалось сохранить импорт") : 0;
 }
+/* Commit the config last. A failed state write must not leave a rejected
+ * edit in config.json or in the running manager. */
+static int save_edit(struct manager *m, J *next) {
+  char path[4096];
+  m_path(m, path, "config.json");
+  J *pending = NULL;
+  if (*m_str(m->state, "pending")) {
+    pending = json_object_get(m_get(m->state, "pending"));
+    m_text(m->state, "pending", "");
+    if (m_save(m)) {
+      m_add(m->state, "pending", pending);
+      return -1;
+    }
+  }
+  if (m_json_save(path, next)) {
+    if (pending) {
+      m_add(m->state, "pending", pending);
+      if (m_save(m))
+        return m_error(m, "Не удалось записать настройки и восстановить состояние");
+    }
+    return m_error(m, "Не удалось записать настройки");
+  }
+  if (pending) json_object_put(pending);
+  json_object_put(m->config);
+  m->config = json_object_get(next);
+  return 0;
+}
+
 static J *import_source(struct manager *m, J *request) {
   J *source = m_get(request, "source");
   const char *id = m_str(source, "id"), *body = m_str(request, "content");
   if (!m_id(id)) { m_error(m, "Неверный ID источника"); return NULL; }
-  char url[64], rel[96], path[4096], config_path[4096];
+  char url[64], rel[96], path[4096];
   snprintf(url, sizeof(url), "local:%s", id);
   J *next = m_copy(m->config), *sources = m_get(next, "sources");
   if (!sources) { if (next) json_object_put(next); return NULL; }
@@ -380,17 +411,39 @@ static J *import_source(struct manager *m, J *request) {
     free(prior);
     if (!same) { m_error(m, "Файл с этим ID уже существует. Выберите другой ID"); goto fail; }
   }
-  if (import_file(m, id, body, strlen(body))) goto fail;
-  m_path(m, config_path, "config.json");
-  if (m_json_save(config_path, next)) {
-    if (!exists) unlink(path);
-    m_error(m, "Не удалось сохранить источник");
+  /* The first refresh also writes source metadata and pending selections.
+   * Keep the pre-import state in this short-lived RPC task until it succeeds. */
+  J *old_state = m_copy(m->state);
+  if (!old_state) {
+    m_error(m, "Не хватает памяти для импорта");
     goto fail;
   }
-  json_object_put(m->config);
-  m->config = next;
-  m_text(m->state, "pending", "");
-  if (m_save(m) || m_update(m, false, id, false)) return NULL;
+  J *old_config = json_object_get(m->config);
+  if ((!exists && import_file(m, id, body, strlen(body))) || save_edit(m, next)) {
+    json_object_put(old_state);
+    json_object_put(old_config);
+    if (!exists) unlink(path);
+    goto fail;
+  }
+  json_object_put(next);
+  if (m_update(m, false, id, false)) {
+    char config_path[4096];
+    m_path(m, config_path, "config.json");
+    if (m_json_save(config_path, old_config)) {
+      json_object_put(old_state);
+      json_object_put(old_config);
+      m_error(m, "Не удалось загрузить источник и отменить его добавление");
+      return NULL;
+    }
+    json_object_put(m->config);
+    m->config = old_config;
+    m_replace_state(m, old_state);
+    if (!exists) unlink(path);
+    if (m_save(m)) m_error(m, "Источник удалён, но не удалось восстановить состояние");
+    return NULL;
+  }
+  json_object_put(old_state);
+  json_object_put(old_config);
   return json_object_new_string("Источник добавлен");
 fail:
   json_object_put(next);
@@ -761,6 +814,93 @@ static int export_data(struct manager *m, const char *target,
   r->body = (struct buffer){data, n, n + 1};
   return 0;
 }
+static bool isolation_socket_supported(void) {
+#ifdef SO_MARK
+  int fd=socket(AF_INET,SOCK_DGRAM,0);
+  if (fd<0) return false;
+  const unsigned bit=SDM_ISOLATION_BIT;
+  bool ok=!setsockopt(fd,SOL_SOCKET,SO_MARK,&bit,sizeof(bit));
+  close(fd);
+  return ok;
+#else
+  return false;
+#endif
+}
+
+static void isolation_status(struct manager *m,J *data) {
+  bool wrt=!strcmp(m->platform,"OpenWrt");
+  char *args[]={m->init,wrt?"isolation":"isolation-details",wrt?"details":NULL,NULL};
+  struct buffer output={0};
+  int rc=m_exec_stdout(m->init,args,&output,8);
+  char ipv4[32],ipv6[32];
+  if (!rc && output.size) {
+    char *families=strchr(output.data,'\n');
+    char backend[32]={0};
+    if (families && sscanf(families+1,"%31s %31s %31s",ipv4,ipv6,backend)>=2) {
+      if (!strcmp(backend,"nft") || !strcmp(backend,"iptables"))
+        m_text(data,"isolation_backend",!strcmp(backend,"nft")?"nftables":"iptables");
+      m_text(data,"isolation_ipv4",ipv4);
+      m_text(data,"isolation_ipv6",ipv6);
+    }
+    output.data[strcspn(output.data,"\r\n")]=0;
+  }
+  const char *state=rc || !output.size ? "unknown" : output.data;
+  if (strcmp(state,"absent") && strcmp(state,"nft") && !isolation_socket_supported())
+    state="socket";
+  const char *wanted=isolation_file(m);
+  bool enabled=wanted && !access(wanted,F_OK);
+  m_flag(data,"isolation_enabled",enabled);
+  m_flag(data,"isolation_active",enabled && !strcmp(state,"active"));
+  m_text(data,"isolation_state",state);
+  free(output.data);
+}
+
+static int isolation_change(struct manager *m,bool on,J **data) {
+  static pthread_mutex_t changing=PTHREAD_MUTEX_INITIALIZER;
+  if (on && !isolation_socket_supported())
+    return m_error(m,"Прошивка не позволяет назначить сетевую метку SO_MARK");
+  if (pthread_mutex_trylock(&changing))
+    return m_error(m,"Настройка изоляции уже выполняется");
+  bool wrt=!strcmp(m->platform,"OpenWrt");
+  char *args[]={m->init,wrt?"isolation":on?"isolation-on":"isolation-off",wrt?(on?"on":"off"):NULL,NULL};
+  struct buffer output={0};
+  /* opkg may wait for the feed. Keep other panel requests and DNS-AI running. */
+  if (m->resident) pthread_mutex_unlock(&m->lock);
+  int rc=m_exec_stdout(m->init,args,&output,on?120:12);
+  if (m->resident) pthread_mutex_lock(&m->lock);
+  pthread_mutex_unlock(&changing);
+  const char *reason=output.size?output.data:"";
+  int failed=0;
+  if (output.size) output.data[strcspn(output.data,"\r\n")]=0;
+  if (rc && wrt && !strcmp(reason,"feed"))
+    failed=m_error(m,"Не удалось обновить списки пакетов OpenWrt. Проверьте доступ к репозиторию.");
+  else if (rc && wrt && !strncmp(reason,"no_pm:",6))
+    failed=m_error(m,"Не найден штатный apk или opkg. Нужны пакеты OpenWrt — %s",reason+6);
+  else if (rc && wrt && !strncmp(reason,"install:",8))
+    failed=m_error(m,"Не удалось установить или проверить пакеты OpenWrt — %s",reason+8);
+  else if (rc && !strcmp(reason,"feed"))
+    failed=m_error(m,"Не удалось обновить списки пакетов Entware. Проверьте доступ к репозиторию.");
+  else if (rc && (!strncmp(reason,"install:",8) || !strncmp(reason,"missing:",8)))
+    failed=m_error(m,"После установки недоступны компоненты Entware — %s",reason+8);
+  else if (rc && !strncmp(reason,"opkg:",5))
+    failed=m_error(m,"Для установки %s требуется opkg",reason+5);
+  else if (rc && !strcmp(reason,"absent"))
+    failed=m_error(m,"D2K не установлен");
+  else if (rc && !strcmp(reason,"rules"))
+    failed=m_error(m,"Не удалось добавить правила. Проверьте поддержку conntrack, connmark, addrtype и comment в прошивке.");
+  else if ((rc && (!on || strcmp(reason,"stopped"))) ||
+           (!access(isolation_file(m),F_OK))!=on)
+    failed=m_error(m,"Не удалось изменить изоляцию DNS. Проверьте совместимость в настройках.");
+  else {
+    *data=json_object_new_object();
+    m_flag(*data,"enabled",on);
+    isolation_status(m,*data);
+    m_flag(*data,"active",m_bool(*data,"isolation_active"));
+  }
+  free(output.data);
+  return failed;
+}
+
 void m_route(struct manager *m, const char *method, const char *target,
              const char *body, struct response *r) {
   r->status = 200;
@@ -824,22 +964,29 @@ void m_route(struct manager *m, const char *method, const char *target,
     m_query_parameter(target, "id", id, sizeof(id));
     data = m_dns_subscription_status(m, id, false);
   } else if (!strcmp(method, "PUT") && !strcmp(path, "/api/config")) {
-    char file[4096];
-    m_path(m, file, "config.json");
-    failed = m_validate(m, input) || m_json_save(file, input);
-    if (!failed) {
-      json_object_put(m->config);
-      m->config = json_object_get(input);
-      m_text(m->state, "pending", "");
-      failed = m_save(m);
-    }
+    failed = m_validate(m, input) || save_edit(m, input);
     data = json_object_new_object();
     m_flag(data, "saved", !failed);
+  } else if (!strcmp(path, "/api/dns-isolation") && (!strcmp(method,"PUT") || !strcmp(method,"GET"))) {
+    J *enabled=m_get(input,"enabled");
+    bool wrt=!strcmp(m->platform,"OpenWrt");
+    J *owner=m_json_file(wrt?SDM_WRT_OWNER:SDM_PRIORITY_OWNER);
+    if (!isolation_file(m) || !m_bool(owner,"committed") ||
+        strcmp(m_str(owner,"platform"),wrt?"openwrt":"keenetic"))
+      failed=m_error(m,"Не найдена активная установка SmartDNS");
+    else if (!strcmp(method,"GET")) {
+      data=json_object_new_object();
+      isolation_status(m,data);
+    }
+    else if (!json_object_is_type(enabled,json_type_boolean))
+      failed=m_error(m,"Ожидается переключатель изоляции DNS");
+    else failed=isolation_change(m,json_object_get_boolean(enabled),&data);
+    if (owner) json_object_put(owner);
   } else if (!strcmp(path, "/api/dns-priority") &&
              (!strcmp(method,"GET") || !strcmp(method,"PUT"))) {
-    if (strcmp(m->platform,"Keenetic / Netcraze") ||
-        strcmp(m->dir,"/opt/etc/smartdns-manager"))
-      failed=m_error(m,"Локальный DoT доступен в установке Keenetic / Netcraze");
+    bool wrt=!strcmp(m->platform,"OpenWrt");
+    if (!isolation_file(m))
+      failed=m_error(m,"Не найдена установка SmartDNS");
     else if (!strcmp(method,"PUT")) {
       J *enabled=m_get(input,"enabled");
       if (!json_object_is_type(enabled,json_type_boolean))
@@ -853,12 +1000,13 @@ void m_route(struct manager *m, const char *method, const char *target,
       }
     }
     if (!failed) {
-      J *owner=m_json_file(SDM_PRIORITY_OWNER);
-      if (!m_bool(owner,"committed") || strcmp(m_str(owner,"platform"),"keenetic"))
+      J *owner=m_json_file(wrt?SDM_WRT_OWNER:SDM_PRIORITY_OWNER);
+      if (!m_bool(owner,"committed") || strcmp(m_str(owner,"platform"),wrt?"openwrt":"keenetic"))
         failed=m_error(m,"Не удалось прочитать режим установленного менеджера");
       else {
         data=json_object_new_object();
-        m_flag(data,"enabled",m_bool(owner,"priority"));
+        m_flag(data,"enabled",wrt ? !m_bool(owner,"wrt_shared") : m_bool(owner,"priority"));
+        isolation_status(m,data);
         m_priority_status(data);
       }
       if (owner) json_object_put(owner);

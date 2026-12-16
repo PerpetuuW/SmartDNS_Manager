@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "telemetry.h"
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +61,7 @@ void telemetry_clear(struct telemetry *t) {
     }
     t->next=t->used=0;
 }
-static const char *path_names[]={"hosts","cache","upstream","fallback","gateway","gateway_fallback","ntp","group"};
+static const char *path_names[]={"hosts","cache","upstream","fallback","gateway","gateway_fallback","ntp","group","private_ptr"};
 static const char *type_names[]={"A","AAAA","PTR","HTTPS","SVCB","MX","CNAME","NS","SOA",
     "TXT","SRV","DS","DNSKEY","RRSIG","CAA","ANY","OPT","OTHER"};
 static const uint16_t type_numbers[]={1,28,12,65,64,15,5,2,6,16,33,43,48,46,257,255,41};
@@ -131,15 +132,22 @@ struct json_object *telemetry_event(const uint8_t *query,size_t query_size,
     }
     return event;
 }
-static void count_query(struct telemetry *t,const char *path,const char *type,bool failed,double milliseconds,bool ai) {
-    bool local=!strcmp(path,"hosts"),cached=!strcmp(path,"cache");
+static void count_query(struct telemetry *t,const char *path,const char *type,bool failed,double milliseconds,bool ai,
+                        const char *note) {
+    bool local=!strcmp(path,"hosts") || !strcmp(path,"private_ptr"),cached=!strcmp(path,"cache");
     t->total++;
     t->duration+=milliseconds;
     t->errors+=failed; t->local+=local; t->cached+=cached; t->remote+=!local&&!cached;
     if (failed && !strcmp(type,"PTR")) {
         t->ptr_errors++;
         if (cached) t->cached_ptr_errors++;
-    } else if (failed && ai) t->ai_errors++;
+    } else if (failed && ai) {
+        t->ai_errors++;
+        if (note && !strcmp(note,"attempted")) t->ai_attempted++;
+        else if (note && !strcmp(note,"coalesced")) t->ai_coalesced++;
+        else if (note && !strcmp(note,"queue_timeout")) t->ai_queued++;
+        else if (note && (!strcmp(note,"endpoint_pause") || !strcmp(note,"profile_pause"))) t->ai_paused++;
+    }
     t->type_a+=!strcmp(type,"A"); t->type_aaaa+=!strcmp(type,"AAAA");
     t->type_other+=strcmp(type,"A")!=0 && strcmp(type,"AAAA")!=0;
     for (size_t i=0;i<sizeof(path_names)/sizeof(*path_names);i++)
@@ -148,13 +156,25 @@ static void count_query(struct telemetry *t,const char *path,const char *type,bo
     time_t minute=time(NULL)/60;
     struct telemetry_bucket *b=&t->buckets[(size_t)minute%1440];
     if (b->minute!=minute) { memset(b,0,sizeof(*b)); b->minute=minute; }
+    struct error_peak *p=&t->current_peak;
+    if (b->minute!=p->minute) *p=(struct error_peak){.minute=minute};
+    if (failed) {
+        if (!strcmp(type,"PTR")) p->ptr++;
+        else if (ai) p->ai++;
+    }
     b->total++; b->errors+=failed; b->local+=local; b->cache+=cached; b->remote+=!local&&!cached;
+    if (b->errors>=5) {
+        if (failed && b->errors==5) t->peak_next=(t->peak_next+1)%16;
+        p->total=b->total;
+        p->errors=b->errors;
+        t->peaks[t->peak_next]=*p;
+    }
 }
 void telemetry_count_reply(struct telemetry *t,const struct dns_question *q,const char *path,
-                           unsigned rcode,double milliseconds,bool ai) {
+                           unsigned rcode,double milliseconds,bool ai,const char *note) {
     if (dns_service_marker(q->name)) return;
     t->sequence++;
-    count_query(t,path,type_name(q->type),rcode==1 || rcode==2 || rcode==5,milliseconds,ai);
+    count_query(t,path,type_name(q->type),rcode==1 || rcode==2 || rcode==5,milliseconds,ai,note);
 }
 void telemetry_record(struct telemetry *t,struct json_object *event) {
     if (!event) return;
@@ -169,7 +189,8 @@ void telemetry_record(struct telemetry *t,struct json_object *event) {
         const char *type=json_object_get_string(json_object_object_get(event,"type"));
         bool failed=!strcmp(code,"SERVFAIL") || !strcmp(code,"REFUSED") || !strcmp(code,"FORMERR");
         count_query(t,path,type,failed,json_object_get_double(json_object_object_get(event,"milliseconds")),
-                    json_object_get_boolean(json_object_object_get(event,"dns_ai")));
+                    json_object_get_boolean(json_object_object_get(event,"dns_ai")),
+                    json_object_get_string(json_object_object_get(event,"ai_note")));
     }
     if (t->logging) {
         if (t->events[t->next]) json_object_put(t->events[t->next]);
@@ -229,6 +250,13 @@ struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
     json_number(errors,"dns_ai",t->ai_errors);
     json_number(errors,"other",t->errors-t->ptr_errors-t->ai_errors);
     json_object_object_add(out,"error_counts",errors);
+    struct json_object *ai=json_object_new_object();
+    json_number(ai,"attempted",t->ai_attempted);
+    json_number(ai,"coalesced",t->ai_coalesced);
+    json_number(ai,"paused",t->ai_paused);
+    json_number(ai,"queued",t->ai_queued);
+    json_number(ai,"other",t->ai_errors-t->ai_attempted-t->ai_coalesced-t->ai_paused-t->ai_queued);
+    json_object_object_add(out,"dns_ai_errors",ai);
     json_number(out,"cached_ptr_errors",t->cached_ptr_errors);
     json_number(out,"capacity",DNS_JOURNAL_CAPACITY); json_number(out,"retained",t->used);
     json_number(out,"offset",offset); json_number(out,"limit",limit);
@@ -239,6 +267,14 @@ struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
     for (size_t i=0;i<18;i++) if (t->types[i]) json_number(types,type_names[i],t->types[i]);
     int count=0;
     size_t search_length=strlen(search);
+    /* DNS questions are normalized to lower case. Match group masks before pagination. */
+    char pattern[DNS_MAX_NAME+2];
+    bool mask=search_length>1 && search_length<sizeof(pattern) &&
+              (search[0]=='*' || search[search_length-1]=='*');
+    if (mask) {
+        for (size_t i=0;i<search_length;i++) pattern[i]=(char)tolower((unsigned char)search[i]);
+        pattern[search_length]=0;
+    }
     for (size_t i=0;limit>0 && i<t->used;i++) {
         size_t index=(t->next+DNS_JOURNAL_CAPACITY-1-i)%DNS_JOURNAL_CAPACITY;
         struct json_object *event=t->events[index];
@@ -249,7 +285,8 @@ struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
             json_number(top,domain,n+1);
         }
         if ((*path && strcmp(path,event_path)) ||
-            (search_length && !matches_search(event,domain,search,search_length))) continue;
+            (mask ? !hosts_pattern_matches(pattern,domain) :
+             search_length && !matches_search(event,domain,search,search_length))) continue;
         if (count>=offset && json_object_array_length(rows)<(size_t)limit) {
             struct json_object *copy=NULL;
             if (!json_object_deep_copy(event,&copy,NULL)) json_object_array_add(rows,copy);
@@ -257,6 +294,17 @@ struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
         count++;
     }
     json_number(out,"filtered",count);
+    struct json_object *peaks=json_object_new_array();
+    json_object_object_add(out,"error_peaks",peaks);
+    for (unsigned i=0;i<16;i++) {
+        const struct error_peak *p=&t->peaks[(t->peak_next+16-i)%16];
+        if (!p->errors) break;
+        struct json_object *o=json_object_new_object();
+        json_timestamp(o,"at",p->minute*60);
+        json_number(o,"total",p->total); json_number(o,"errors",p->errors);
+        json_number(o,"ptr",p->ptr); json_number(o,"dns_ai",p->ai);
+        json_object_array_add(peaks,o);
+    }
     time_t now=time(NULL)/60;
     for (int i=1439;i>=0;i--) {
         const struct telemetry_bucket *b=&t->buckets[(size_t)(now-i)%1440];

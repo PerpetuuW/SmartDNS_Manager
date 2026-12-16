@@ -383,7 +383,17 @@ static void *http_worker(void *context) {
 static void *scheduler(void *context) {
   struct manager *m = context;
   uint64_t next = 0, ai_next = 0, catalog_next = dns_now_ms() + 15000;
+  uint64_t isolation_next = 0;
   while (!m->stop) {
+    if (dns_now_ms() >= isolation_next) {
+      isolation_next = dns_now_ms() + 30000;
+      const char *wanted=isolation_file(m);
+      if (wanted && !access(wanted,F_OK)) {
+        bool wrt=!strcmp(m->platform,"OpenWrt");
+        char *args[] = {m->init, wrt?"isolation":"isolation-sync", wrt?"sync":NULL, NULL};
+        m_exec(m->init, args, NULL, 12);
+      }
+    }
     if (dns_now_ms() >= next) {
       next = dns_now_ms() + 60000;
       pthread_mutex_lock(&m->lock);

@@ -165,6 +165,7 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     state->remote_size=address->ai_addrlen;
     memcpy(&state->remote,address->ai_addr,address->ai_addrlen);
     state->fd=socket(address->ai_family,SOCK_DGRAM,0);
+    server->isolated=dns_mark_upstream(state->fd,ip);
     freeaddrinfo(address);
     if (state->fd<0 || fcntl(state->fd,F_SETFL,O_NONBLOCK) ||
         connect(state->fd,(struct sockaddr *)&state->remote,state->remote_size)) goto failed;
@@ -337,6 +338,7 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
         server->quic=state;
     }
     bool handshaking=!ngtcp2_conn_get_handshake_completed2(state->conn);
+    uint64_t began=handshaking ? state->started : dns_now_ms();
     struct stream_request *request=calloc(1,sizeof(*request));
     if (!request) return -1;
     size_t frame=state->http ? 0 : 2;
@@ -371,7 +373,7 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
         uint64_t remaining=deadline-current;
         if (wait>remaining) wait=remaining;
         struct pollfd fd={state->fd,POLLIN,0};
-        int ready=poll(&fd,1,(int)wait);
+        int ready=poll(&fd,1,(int)dns_wait_slice(current,wait));
         if (ready<0 && errno!=EINTR) goto failed;
         if (ready>0 && read_packets(state)) goto failed;
         collect_requests(state);
@@ -381,6 +383,8 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
         (!frame && (request->status!=200 || !request->dns_content)) ||
         dns_u16(request->rx+frame)!=0) goto failed;
     if (handshaking) server->health.connect_ms=state->connect_ms;
+    unsigned duration=(unsigned)(dns_now_ms()-began);
+    server->health.exchange_ms=duration>server->health.connect_ms ? duration-server->health.connect_ms : 0;
     *answer_length=request->rx_size-frame;
     memcpy(answer,request->rx+frame,*answer_length);
     dns_put16(answer,dns_u16(query));
@@ -391,6 +395,9 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
     return 0;
 failed:
     {
+        unsigned elapsed=(unsigned)(dns_now_ms()-began);
+        server->health.connect_ms=handshaking ? (state->connect_ms ? state->connect_ms : elapsed) : 0;
+        server->health.exchange_ms=elapsed>server->health.connect_ms ? elapsed-server->health.connect_ms : 0;
         struct tls_failure f=tls_failure_capture(state->ssl,handshaking ? "QUIC handshake" : "QUIC",
                                                 0,0,ngtcp2_conn_get_tls_alert2(state->conn));
         if (f.stage) server->health.tls_error=f;

@@ -3,10 +3,14 @@
 Run on Linux: unshare -n python3 scripts/test-ai-group-outage.py PATH_TO_BINARY
 Repeat with --resilience for four DoT endpoints, stale answers and coalescing.
 Use --recovery for slow handshakes, temporary and protected DNS failures.
+Use --three-spares for a silent primary and two silent reserves before a delayed reply.
 Use --flapping for alternating timeouts and successes on a ready route.
 Use --warm for first failover with four slow TLS handshakes.
+Use --idle or --idle-fast to compare expensive and cheap first DNS exchanges.
 Use --priority for a burst of stalled reverse lookups with live cache and AI clients.
+Use --queue for AI requests with all workers busy, including a split TCP frame.
 Use --ptr-proxy PATH_TO_TEST_DOT_RELAY to repeat an EDNS PTR through the local DoT relay.
+Use --alpn to verify DoT protocol negotiation.
 Use --tls-errors to check the probe log, runtime and manual DNS diagnostics.
 """
 import concurrent.futures
@@ -15,6 +19,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import socketserver
 import ssl
@@ -26,6 +31,7 @@ import threading
 import time
 
 # The AI transport requires a public address. This namespace has only loopback.
+LIMIT = int(os.environ.get('SDM_TEST_AI_MS', '1500'))
 IP = '11.22.33.44'
 GROUPS = {'chatgpt': 1, 'claude': 2, 'gemini': 4, 'grok': 40}
 silent = threading.Event()
@@ -58,6 +64,8 @@ class Resolver(socketserver.BaseRequestHandler):
                 self.server.started.set()
             time.sleep(self.server.handshake_delay)
         with contextlib.suppress(OSError), self.server.context.wrap_socket(self.request, server_side=True) as conn:
+            if hasattr(self.server, 'alpn'):
+                self.server.alpn.append(conn.selected_alpn_protocol())
             with conn.makefile('rb') as stream:
                 while header := stream.read(2):
                     if header == b'PO':
@@ -99,24 +107,37 @@ class Resolver(socketserver.BaseRequestHandler):
                             continue
                     if hasattr(self.server, 'sessions'):
                         self.server.sessions.append(self.client_address)
+                        if getattr(self.server, 'first_delay', 0) and self.server.sessions.count(self.client_address)==1:
+                            time.sleep(self.server.first_delay)
                     if hasattr(self.server, 'mode') and b'\x04test\x00' in q:
                         self.server.hits[q[2:]] += 1
                         mode = self.server.mode
                         if mode == 'silent':
                             continue
+                        if mode == 'burst':
+                            time.sleep(.205)
+                        if mode == 'late-bogus':
+                            time.sleep(.30)
+                            mode = 'bogus'
                         if mode in ('temporary', 'bogus', 'opaque'):
                             # SERVFAIL with EDE Network Error, DNSSEC Bogus, or no EDE.
                             code = 23 if mode == 'temporary' else 6
                             opt = b'' if mode == 'opaque' else b'\0'+struct.pack(
                                 '!HHIHHHH', 41, 1232, 0, 6, 15, 2, code)
                             data = q[:2]+struct.pack('!5H', 0x8182, 1, 0, 0, bool(opt))+q[12:]+opt
+                        elif mode == 'formerr':
+                            data = q[:2] + struct.pack('!5H', 0x8181, 1, 0, 0, 0) + q[12:]
                         elif mode == 'refused':
                             data = q[:2] + struct.pack('!5H', 0x8185, 1, 0, 0, 0) + q[12:]
                         else:
                             if mode == 'slow':
                                 time.sleep(.25)
+                            elif mode == 'delayed':
+                                time.sleep(.100)
                             ttl = 0 if mode == 'slow' else 1 if mode == 'short' else 60
-                            data = reply(q)[:-10] + struct.pack('!IH', ttl, 4) + socket.inet_aton(self.server.ip)
+                            data = reply(q)
+                            if q[-4:-2]==b'\x00\x01':
+                                data = data[:-10] + struct.pack('!IH', ttl, 4) + socket.inet_aton(self.server.ip)
                         conn.sendall(len(data).to_bytes(2, 'big') + data)
                         continue
                     if silent.is_set():
@@ -180,10 +201,10 @@ def partial_outage(folder, url):
                 partial.add(question(f'q{index}.{name}.test', 28 if n else 1)[12:])
                 code, elapsed = lookup(name, index, tcp=bool(n))
                 print('partial', name, code, round(elapsed, 3), flush=True)
-                assert code == 2 and elapsed < .8
+                assert code == 2 and elapsed < LIMIT/1000
                 # The same resolver replies successfully for another AI service.
                 ok, delay = lookup(names[(i+1) % len(names)], 400+i*10+n)
-                assert ok == 0 and delay < .8, (ok, delay)
+                assert ok == 0 and delay < LIMIT/1000, (ok, delay)
             row.update(phase='ready', reason='reconfirmed', failures=0)
             assert not apply()
             assert lookup(name, 600+i, True)[0] == 0
@@ -230,10 +251,11 @@ def resilience(folder, primary, url):
         with concurrent.futures.ThreadPoolExecutor(max_workers=20) as clients:
             answers = list(clients.map(lambda i: request('join.chatgpt.test', i), range(20)))
         assert answers == [(primary.ip, 0)] * 20, answers
-        assert sum(primary.hits.values()) == 1 and not reserve.hits, primary.hits
+        assert sum(primary.hits.values()) == 1 and sum(reserve.hits.values()) <= 1, primary.hits
         joined = [r for r in control(folder,'GET','/journal') if r['domain']=='join.chatgpt.test']
         assert any(r.get('ai_note')=='coalesced' for r in joined), joined[:2]
-        print('20 distinct IDs, TTL 0: one external exchange', flush=True)
+        reserve.hits.clear()
+        print('20 distinct IDs, TTL 0: one owner, at most one hedge', flush=True)
         primary.mode = 'short'
         assert request('cached.chatgpt.test') == (primary.ip, 1)
         primary.mode = 'refused'
@@ -251,7 +273,7 @@ def resilience(folder, primary, url):
         cached = request('cached.chatgpt.test')
         assert cached == (primary.ip, 0), (cached, control(folder,'GET','/ai-profiles'),
                                             control(folder,'GET','/journal')[:2])
-        assert time.monotonic()-start < 1.0
+        assert time.monotonic()-start < LIMIT/1000
         assert request('missing.chatgpt.test')[0] == 2
         print('reserve silent: stale TTL 0, uncached SERVFAIL', flush=True)
         primary.mode = 'ready'
@@ -282,7 +304,7 @@ def resilience(folder, primary, url):
         for name in GROUPS:
             start = time.monotonic()
             assert request('uncached.'+name+'.test')[0] == 2
-            assert time.monotonic()-start < 1.0
+            assert time.monotonic()-start < LIMIT/1000
         reserve.mode = 'ready'
         for p in state:
             state[p]['history'][standby]['at'] = now-7300
@@ -341,14 +363,14 @@ def resilience(folder, primary, url):
             for name in GROUPS:
                 start = time.monotonic()
                 assert request('quarter.'+name+'.test')[0] == reserve.ip
-                assert time.monotonic()-start < .85
+                assert time.monotonic()-start < LIMIT/1000
             print('250 ms first reserve remains usable with three backups', flush=True)
             reserve.mode, backups[1].mode, backups[2].mode = 'silent', 'refused', 'ready'
             for name in GROUPS:
                 domain = 'third.'+name+'.test'
                 start = time.monotonic()
                 assert request(domain)[0] == backups[2].ip
-                assert time.monotonic()-start < .85
+                assert time.monotonic()-start < LIMIT/1000
                 key = question(domain, 1)[2:]
                 assert all(s.hits[key] == 1 for s in backups) and not primary.hits[key]
             print('four groups reached third standby after timeout and REFUSED', flush=True)
@@ -362,9 +384,12 @@ def resilience(folder, primary, url):
                 stats = control(folder,'GET','/ai-profiles')['statistics'][str(p)]
                 assert stats['standby'] >= 3 and stats['transport'] and stats['refused']
                 assert stats['service'] and stats['exhausted'] and stats['wake_ms']
-                assert elapsed < .85, elapsed
+                assert elapsed < LIMIT/1000, elapsed
                 print('total', name, round(elapsed, 3), 'stats without logging OK', flush=True)
-            after = control(folder, 'GET', '/runtime?summary=1')['error_counts']
+            report = control(folder, 'GET', '/runtime?summary=1')
+            after = report['error_counts']
+            assert sum(report['dns_ai_errors'].values()) == after['dns_ai'], report['dns_ai_errors']
+            assert report['dns_ai_errors']['attempted'] >= len(GROUPS)
             assert after == dict(before, dns_ai=before['dns_ai']+len(GROUPS)), (before, after)
             assert len(control(folder,'GET','/journal')) == len(rows)
             primary.mode = backups[-1].mode = 'ready'
@@ -401,7 +426,7 @@ def resilience(folder, primary, url):
                 assert request(f'pause{i}.chatgpt.test')[0] == 2
             start = time.monotonic()
             assert request('shared.grok.test')[0] == primary.ip
-            assert time.monotonic()-start < .85
+            assert time.monotonic()-start < LIMIT/1000
             assert not backups[-1].hits[question('shared.grok.test',1)[2:]]
             print('shared transport pause respected, Grok used its own standby', flush=True)
             # A single live client may recheck the primary even during a long
@@ -479,6 +504,10 @@ def recovery(folder, primary, url):
                 assert not reserve.hits[question(tag+'.'+name+'.test',1)[2:]]
             primary.mode = 'temporary'
             assert request('network.'+name)[1] == reserve.ip
+            primary.mode = 'formerr'
+            assert request('format.'+name)[1] == reserve.ip
+            assert primary.hits[question('format.'+name+'.test',1)[2:]]
+        print('all four groups: FORMERR uses standby, protected SERVFAIL stays local', flush=True)
         reserve.shutdown()
     apply('unavailable')
     for name in GROUPS:
@@ -498,6 +527,155 @@ def recovery(folder, primary, url):
         for i in range(80):
             assert request(f'return{i}.'+name)[1] == primary.ip
         print(name, 'temporary failure, protected refusals, 80/80 after recovery', flush=True)
+
+    # One live retry owns the paused profile. Its duplicate should get the
+    # same TTL-zero answer, while another name can use its own last good IP.
+    primary.mode='short'
+    assert request('last.chatgpt')==(0,primary.ip,1)
+    primary.mode='silent'
+    for i in range(3):
+        assert request(f'lost{i}.chatgpt')[0]==2
+    stats=control(folder,'GET','/ai-profiles')['statistics']['1']
+    assert stats['pause_seconds'] and not stats['available'],stats
+    primary.mode='slow'
+    key=question('owner.chatgpt.test',1)[2:]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as clients:
+        owner=clients.submit(request,'owner.chatgpt')
+        end=time.monotonic()+1
+        while not primary.hits[key] and time.monotonic()<end:
+            time.sleep(.005)
+        assert primary.hits[key]==1
+        duplicate=clients.submit(request,'owner.chatgpt')
+        assert request('last.chatgpt')==(0,primary.ip,0)
+        assert not owner.done()
+        assert duplicate.result()==owner.result()==(0,primary.ip,0)
+        assert primary.hits[key]==primary.hits[question('last.chatgpt.test',1)[2:]]==1
+    print('one recovery exchange, TTL 0 shared, stale address served before recovery',flush=True)
+
+
+def queue_deadline(folder, primary):
+    """Keep normal workers busy, then interleave retries and fresh AI traffic."""
+    primary.hits, primary.mode = Counter(), 'silent'
+    with concurrent.futures.ThreadPoolExecutor(max_workers=36) as clients:
+        ordinary = [clients.submit(lookup, 'ordinary', i) for i in range(3)]
+        end = time.monotonic() + 1
+        while sum(primary.hits.values()) < 3 and time.monotonic() < end:
+            time.sleep(.005)
+        assert sum(primary.hits.values()) == 3, primary.hits
+        # A partial frame starts its clock first but enters the queue last.
+        # This client must finish before the only AI worker exits the later I/O.
+        with socket.create_connection(('127.0.0.1',5354),timeout=2) as sock:
+            packet=question('split.chatgpt.test',1)
+            started=time.monotonic()
+            sock.sendall(len(packet).to_bytes(2,'big'))
+            time.sleep(.20)
+            first = [clients.submit(lookup, name, 12, tcp)
+                     for name in GROUPS for tcp in (False, True)]
+            time.sleep(.05)
+            sock.sendall(packet)
+            time.sleep(.23)
+            second = [clients.submit(lookup, name, 20+i, bool(i%2))
+                      for name in GROUPS for i in range(4)]
+            with sock.makefile('rb') as f:
+                data=f.read(int.from_bytes(f.read(2),'big'))
+            elapsed=time.monotonic()-started
+            print('split TCP ms:',round(elapsed*1000,1),flush=True)
+            assert data[:2]==packet[:2] and data[3]&15==2 and elapsed<=LIMIT/1000, elapsed
+        times = [f.result() for f in first+second]
+        rows = [r for r in control(folder, 'GET', '/journal') if r.get('dns_ai')]
+        assert len(rows)==len(times)+1, (len(rows), times)
+        split=next(r for r in rows if r['domain']=='split.chatgpt.test')
+        assert split['ai_note']=='queue_timeout' and LIMIT-450<split['queue_ms']<LIMIT-150, split
+        assert not primary.hits[packet[2:]]
+        stats=control(folder,'GET','/ai-profiles')['statistics'][str(GROUPS['chatgpt'])]
+        assert stats['queue_expired']>=1, stats
+        report=control(folder,'GET','/runtime?summary=1')
+        causes=report['dns_ai_errors']
+        assert causes['queued'] and causes['attempted'] and sum(causes.values())==report['error_counts']['dns_ai'], causes
+        print('client errors', causes, flush=True)
+        assert all(code==2 and delay<=LIMIT/1000 for code,delay in times), times
+        assert max(r['milliseconds'] for r in rows)<= LIMIT, rows
+        assert all(any(r['group']==name for r in rows) for name in GROUPS)
+        assert any(r.get('queue_ms',0)>500 for r in rows)
+        print('queued AI UDP/TCP, wall max ms:',round(max(t for _,t in times)*1000,1),
+              'queue max ms:',max(r['queue_ms'] for r in rows),flush=True)
+        for f in ordinary:
+            f.result()
+
+
+def budget_burst(folder, primary, url):
+    # One ready socket, three cold connections, two clients per wire question.
+    with socketserver.ThreadingTCPServer((IP, 0), Resolver) as reserve:
+        reserve.daemon_threads = True
+        reserve.context, reserve.hits = primary.context, Counter()
+        reserve.ip, reserve.mode, reserve.handshake_delay = '192.0.2.2', 'burst', .315
+        primary.mode, primary.hits = 'silent', Counter()
+        threading.Thread(target=reserve.serve_forever, daemon=True).start()
+        spare = f'tls://resolver.test:{reserve.server_address[1]}'
+        state = {p: dict(url=url, phase='ready', standby_urls=[spare], history={
+            spare:dict(at=int(time.time()), successes=1, encrypted_dns_ok=True,
+                       service_tls_ok=True, services={name:'confirmed'})})
+                 for name,p in GROUPS.items()}
+        (folder/'hosts.dns-ai.json').write_text(json.dumps(state))
+        control(folder,'POST','/ai-health')
+        time.sleep(3)
+        gate=threading.Barrier(8)
+        def client(i):
+            gate.wait()
+            return lookup('chatgpt', i//2+10, bool(i%2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as clients:
+            replies=list(clients.map(client,range(8)))
+        rows=[r for r in control(folder,'GET','/journal') if r.get('dns_ai')]
+        owners=[r for r in rows if r['attempts']]
+        print('budget',LIMIT,'success',sum(rc==0 for rc,_ in replies),'of 8, ms',
+              sorted(round(t*1000) for _,t in replies),'attempts',
+              [[a['milliseconds'] for a in r['attempts']] for r in owners],flush=True)
+        assert len(rows)==8 and len(owners)==4 and sum(primary.hits.values())==4, rows
+        assert max(t for _,t in replies)<=LIMIT/1000
+        assert all(len(r['attempts'])==2 for r in owners)
+        if LIMIT==1500:
+            assert all(rc==0 for rc,_ in replies)
+            assert all(r['milliseconds'] < sum(a['milliseconds'] for a in r['attempts']) for r in owners)
+        else:
+            assert any(a.get('budget_limited') for r in owners for a in r['attempts'])
+        reserve.mode='ready'
+        primary.mode='late-bogus'
+        time.sleep(2.1)
+        assert lookup('claude',42)[0]==2, 'protected SERVFAIL bypassed'
+
+
+def three_spares(folder, primary, url):
+    """Grok incident: primary and first two standbys consume their entire slots."""
+    with contextlib.ExitStack() as stack:
+        urls = []
+        for i in range(3):
+            s = stack.enter_context(socketserver.ThreadingTCPServer((IP, 0), Resolver))
+            s.daemon_threads, s.context, s.hits = True, primary.context, Counter()
+            s.mode, s.ip = 'silent' if i < 2 else 'delayed', f'192.0.2.{i+2}'
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            stack.callback(s.shutdown)
+            urls.append(f'tls://resolver.test:{s.server_address[1]}')
+        primary.mode, primary.hits = 'silent', Counter()
+        state = {p: dict(url=url, phase='ready', standby_urls=urls, history={
+            u: dict(at=int(time.time()), successes=1, encrypted_dns_ok=True,
+                    service_tls_ok=True, services={name:'confirmed'}) for u in urls})
+            for name, p in GROUPS.items()}
+        (folder/'hosts.dns-ai.json').write_text(json.dumps(state))
+        control(folder, 'POST', '/ai-health')
+        time.sleep(3)
+        for name in ('grok', 'chatgpt', 'claude', 'gemini'):
+            code, _ = lookup(name, 2, tcp=name in ('chatgpt', 'gemini'))
+            row = next(r for r in control(folder, 'GET', '/journal')
+                       if r['domain']==f'q2.{name}.test')
+            attempts = row['attempts']
+            print(name, [x['milliseconds'] for x in attempts], row['milliseconds'], row['rcode'], flush=True)
+            path=[x['server'] for x in attempts]
+            assert path[0]==url and path[-1]==urls[-1] and len(set(path))==len(path), attempts
+            if name=='grok':
+                assert path==[url]+urls, attempts
+            assert all(x.get('failure')=='timeout' for x in attempts[:-1]), attempts
+            assert code==0 and attempts[-1]['state']=='success' and row['milliseconds']<= LIMIT
+            time.sleep(2.1)  # let shared endpoint backoff expire between groups
 
 
 def flapping(folder, primary, url):
@@ -523,10 +701,10 @@ def flapping(folder, primary, url):
             print(name, i, code, round(delay*1000), 'ms', hits, flush=True)
             assert hits == (first, second) and code == expected, (name, i, hits, code)
             # External wall time includes namespace scheduling and socket delivery.
-            assert delay < .80, delay
+            assert delay < LIMIT/1000, delay
             row = next(r for r in control(folder, 'GET', '/journal')
                        if r['domain']==f'q{i}.{name}.test')
-            assert row['milliseconds'] <= 750, row
+            assert row['milliseconds'] <= LIMIT, row
 
         apply()
         time.sleep(3)
@@ -537,21 +715,29 @@ def flapping(folder, primary, url):
                 replies = list(clients.map(lambda _: lookup(name, 0), range(4)))
             worst = max(delay for _, delay in replies)
             print(name, 'joined timeout', round(worst*1000), 'ms', flush=True)
-            assert all(code == 2 for code, _ in replies) and worst < .80, replies
+            assert all(code == 2 for code, _ in replies) and worst < LIMIT/1000, replies
             assert primary.hits[question(f'q0.{name}.test', 1)[2:]] == 1
             joined = [r for r in control(folder, 'GET', '/journal') if r['domain']==f'q0.{name}.test']
-            assert len(joined)==4 and max(r['milliseconds'] for r in joined)<=750, joined
+            assert len(joined)==4 and max(r['milliseconds'] for r in joined)<= LIMIT, joined
             assert any(r.get('ai_note')=='coalesced' for r in joined), joined
+            causes=control(folder,'GET','/runtime?summary=1')['dns_ai_errors']
+            assert causes['attempted'] and causes['coalesced']>=3, causes
             check(name, 2, 'ready', 0, 1, 0)
             state[profile].update(standby_urls=[spare], history={spare:dict(
                 at=int(time.time()), successes=1, encrypted_dns_ok=True,
                 service_tls_ok=True, services={name:'confirmed'})})
             apply()
             check(name, 4, 'silent', 0, 1, 1)
+            stats = control(folder,'GET','/ai-profiles')['statistics'][str(profile)]
+            assert stats['unstable'] and stats['standby'] and stats.get('wake_ms'), stats
+            assert stats['slow_transport'] and stats['timeouts']>=2, stats
+            assert (stats['client_exchanges'],stats['client_timeouts'])==(3,2), stats
             # A fresh service verdict must not erase client transport history.
             state[profile]['probe'] = dict(at=int(time.time()))
             apply()
             check(name, 6, 'ready', 0, 0, 1)
+            stats = control(folder,'GET','/ai-profiles')['statistics'][str(profile)]
+            assert (stats['client_exchanges'],stats['client_timeouts'])==(3,2), stats
             reserve.mode = 'silent'
             check(name, 8, 'ready', 0, 1, 1)
             check(name, 10, 'silent', 2, 1, 1)
@@ -593,14 +779,15 @@ def warm_standby(folder, primary, url, proc):
                 service_tls_ok=True, services={name:verdict})})
 
         assign('chatgpt', 1, urls[0], age=7300)
-        assign('claude', 2, urls[1], verdict='browser_check')
+        assign('claude', 2, urls[1], verdict='cloudflare_challenge')
         apply()
         time.sleep(3)
         assert not any(s.sessions for s in backups)
         initial = resources()
         print('expired and unconfirmed skipped', initial, flush=True)
         for (name, profile), endpoint in zip(GROUPS.items(), urls):
-            assign(name, profile, endpoint)
+            # A confirmed region followed by a login challenge is conditional.
+            assign(name, profile, endpoint, verdict='browser_check' if name=='claude' else 'confirmed')
         apply()
         time.sleep(6)
         print('prepared', [len(s.sessions) for s in backups], resources(), flush=True)
@@ -612,7 +799,7 @@ def warm_standby(folder, primary, url, proc):
             row = next(r for r in control(folder, 'GET', '/journal') if r['domain']==f'q100.{name}.test')
             print(name, code, round(delay*1000), row['upstream'], row['answers'], flush=True)
             assert [a['server'] for a in row['attempts']] == [url, urls[i]], row
-            results.append(code==0 and reserve.ip in row['answers'] and row['milliseconds']<=750)
+            results.append(code==0 and reserve.ip in row['answers'] and row['milliseconds']<= LIMIT)
             primary.mode = 'ready'
             assert lookup(name, 102)[0]==0
         assert all(results), results
@@ -625,6 +812,13 @@ def warm_standby(folder, primary, url, proc):
         time.sleep(1.5)
         assert len(backups[0].sessions)==2
         print('shared standby retained', resources(), flush=True)
+        # With one shared first choice the next confirmed spare can be warm too.
+        state[1]['standby_urls'].append(urls[1])
+        state[1]['history'][urls[1]]=dict(state[1]['history'][urls[0]])
+        apply()
+        time.sleep(3)
+        assert len(backups[1].sessions)==3 and len(backups[0].sessions)==2
+        print('second standby prepared', resources(), flush=True)
         for row in state.values():
             row.update(standby_urls=[], history={})
         apply()
@@ -829,14 +1023,16 @@ def priority(folder, server):
                     except TimeoutError as err:
                         raise AssertionError((i, name, server.hits[q[2:]])) from err
                     assert data[:2] == q[:2] and data.endswith(socket.inet_aton(IP)), (i, data)
-            code, ms = ask('delay.chatgpt.test', 1, 720, True)
-            print('silent AI:', code, ms, flush=True)
-            assert code == 2 and ms <= 750, (code, ms)
             assert sum(server.hits[question(n, 12)[2:]] for n in names) == 2
             assert not any(f.done() for f in pending + general)
         finally:
             server.gate.set()
         assert all(f.result()[0] == 0 for f in pending+general)
+        # The PTR deadline is now as short as the AI limit. Release the PTR gate first.
+        code, ms = ask('delay.chatgpt.test', 1, 720, True)
+        print('silent AI:', code, ms, flush=True)
+        assert code == 2 and ms <= LIMIT, (code, ms)
+
         assert server.hits[question('hold.test', 1)[2:]] == 1
         assert server.hits[question('cached.test', 1)[2:]] == 1
         # TTL zero must not create a new cache entry after the owner has finished.
@@ -864,7 +1060,7 @@ def priority(folder, server):
             server.gate.set()
 
 
-def tls_errors(folder, log):
+def tls_errors(folder, log, port):
     end = time.monotonic() + 8
     while True:
         rows = control(folder, 'GET', '/runtime')['upstreams']
@@ -875,6 +1071,14 @@ def tls_errors(folder, log):
     assert {r['pool'] for r in rows} == {'primary', 'reserve', 'group'}
     lines = log.read_text()
     assert 'private-path' not in lines and 'private-query' not in lines, lines
+    # Each failed handshake should identify the peer and print OpenSSL's
+    # function and source location without losing the panel diagnostic.
+    prefix = f'smartdns: SSL_connect host=resolver.test ip={IP} port={port} '
+    failures = re.findall(
+        re.escape(prefix) + r'result=-?\d+ ssl_error=1 errno=\d+\n'
+        r'[^\n]*:error:[0-9A-Fa-f]+:SSL routines:[^:\n]+:certificate verify failed:[^:\n]+\.c:\d+:',
+        lines)
+    assert len(failures) >= len(rows), lines
     for row in rows:
         msg = row['last_probe_tls_error']
         assert row['probe_tls_failed'] and row['last_probe_tls_at']
@@ -898,8 +1102,15 @@ def run(binary, folder):
         tls.daemon_threads = True
         tls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.context.load_cert_chain(cert, key)
+        if '--alpn' in sys.argv:
+            tls.alpn = []
+            tls.context.set_alpn_protocols(['dot'])
         for server in (bootstrap, tls):
             threading.Thread(target=server.serve_forever, daemon=True).start()
+        idle='--idle' in sys.argv or '--idle-fast' in sys.argv
+        if idle:
+            tls.sessions, tls.handshake_delay = [], .20
+            tls.first_delay = .25 if '--idle' in sys.argv else 0
         url = f'tls://resolver.test:{tls.server_address[1]}'
         hosts = folder/'hosts'
         hosts.write_text('# smartdns-disable-local\n' + ''.join(
@@ -907,7 +1118,7 @@ def run(binary, folder):
             for name, profile in GROUPS.items()))
         (folder/'hosts.dns-ai.json').write_text(json.dumps({p: {'url': url} for p in GROUPS.values()}))
         config = folder/'dns.conf'
-        if any(m in sys.argv for m in ('--resilience', '--flapping', '--warm', '--ptr-proxy')):
+        if any(m in sys.argv for m in ('--budget-burst', '--resilience', '--three-spares', '--flapping', '--warm', '--ptr-proxy', '--queue')):
             (folder/'config.json').write_text('{"query_log_enabled":true}')
         config.write_text(f'listen 127.0.0.1:5354\nhosts {hosts}\nbootstrap 127.0.0.1:{bootstrap.server_address[1]}\nca_file {cert}\nupstream {url}\n')
         if mismatch:
@@ -922,14 +1133,38 @@ def run(binary, folder):
             for _ in range(100):
                 if (folder/'dns.conf.sock').exists(): break
                 time.sleep(.05)
+            if '--alpn' in sys.argv:
+                for name in GROUPS:
+                    assert lookup(name, 0)[0] == 0
+                assert tls.alpn and set(tls.alpn) == {'dot'}, tls.alpn
+                print('DoT ALPN verified', tls.alpn)
+                return
             if mismatch:
-                return tls_errors(folder, log)
+                return tls_errors(folder, log, tls.server_address[1])
+            if idle:
+                # Let the initial health probes finish before recording the
+                # client socket. The next probe is not due for 30 seconds.
+                time.sleep(3)
+                assert lookup('chatgpt', 0)[0]==0
+                session=tls.sessions[-1]
+                time.sleep(13)
+                assert lookup('chatgpt', 1)[0]==0
+                reused=tls.sessions[-1]==session
+                print('after 13 s idle, first DNS delay', tls.first_delay, 'reused', reused, flush=True)
+                assert reused==bool(tls.first_delay), tls.sessions
+                return
             if '--ptr-proxy' in sys.argv:
                 return ptr_proxy(folder, tls)
             if '--priority' in sys.argv:
                 return priority(folder, tls)
+            if '--queue' in sys.argv:
+                return queue_deadline(folder,tls)
             if '--warm' in sys.argv:
                 return warm_standby(folder, tls, url, proc)
+            if '--budget-burst' in sys.argv:
+                return budget_burst(folder,tls,url)
+            if '--three-spares' in sys.argv:
+                return three_spares(folder, tls, url)
             if '--flapping' in sys.argv:
                 return flapping(folder, tls, url)
             if '--recovery' in sys.argv:
@@ -944,12 +1179,12 @@ def run(binary, folder):
             for group in ('chatgpt', 'claude'):
                 code, elapsed = lookup(group, 1)
                 print('detect', group, code, round(elapsed, 3), flush=True)
-                assert code == 2 and elapsed < .8, elapsed
+                assert code == 2 and elapsed < LIMIT/1000, elapsed
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as clients:
                 results = list(clients.map(lambda i: lookup(list(GROUPS)[i%4], i+2, i%3==0), range(24)))
             worst = max(elapsed for _, elapsed in results)
             print('shared outage: 24 mixed UDP/TCP requests, maximum seconds:', round(worst, 3), flush=True)
-            assert all(code == 2 for code, _ in results) and worst < .80
+            assert all(code == 2 for code, _ in results) and worst < LIMIT/1000
             silent.clear()
             slow.set()  # only a full-budget background check can restore this route
             assert slow_reply.wait(40), 'background probe lost its long budget'

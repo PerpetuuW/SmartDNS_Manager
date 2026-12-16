@@ -1,0 +1,86 @@
+'use strict';
+let logRecording=false,journalRequest=0,logPaused=false,logSearch='',logPath='',logOffset=0;
+function aiJournalNote(r){
+ const note={coalesced:'Объединён с таким же запросом',profile_pause:'Пауза маршрута группы',endpoint_pause:'Сервер на паузе или занят восстановлением',queue_timeout:'Истёк срок ожидания в очереди',stale:'Последний успешный ответ из кэша'}[r.ai_note];
+ const last=r.attempts?.[r.attempts.length-1];
+ const reason={timeout:'Тайм-аут',certificate:'Ошибка сертификата',transport:'Ошибка соединения'}[last?.failure];
+ const ptr={stored:'Ошибка PTR сохранена до 5 с',already_stored:'Ошибка PTR уже в кэше',
+  no_memory:'Не хватило памяти для кэширования PTR',ineligible:'Ответ PTR не подходит для кэширования',
+  disabled:'Кэш отключён',cd:'PTR с флагом CD без кэша',protected:'Защищённый отказ без кэша',skipped:'Ошибка PTR не сохранена'}[r.ptr_cache];
+ const timing=(r.attempts||[]).filter(a=>a.exchange_ms!=null);
+ const details=timing.length?`<details class="muted"><summary>Время обмена</summary>${timing.map(a=>`<div>${esc(a.server)} · ${a.reused?'повторное соединение':'новое соединение'}<br>Ожидание соединения ${ms(a.socket_wait_ms)} · подключение ${ms(a.connect_ms)} · обмен ${ms(a.exchange_ms)}</div>`).join('')}</details>`:'';
+ const miss={missing:'нет записи',disabled:'кэш выключен',type:'только A и AAAA',expired:'истекли 60 с после TTL',ineligible:'ответ не подходит',not_timeout:'нет подтверждения общего тайм-аута',unusable:'запись нельзя использовать'}[r.stale_status];
+ const label=[miss && ('Аварийный кэш — '+miss),r.normal_note==='recovery_timeout' && 'Не дождались восстановления DNS',note || (r.rcode==='SERVFAIL' && reason),r.deferred_ms>0 && ('Ожидание повтора '+num(r.deferred_ms)+' мс'),r.queue_ms>0 && ('Очередь '+num(r.queue_ms)+' мс'),ptr].filter(Boolean).join(' · ');
+ return (label?`<div class="muted">${esc(label)}</div>`:'')+details;
+}
+function queryRows(rows,compact=false){return rows.map(r=>`<tr><td class="mono">${new Date(r.time).toLocaleTimeString('ru-RU',{hour12:false})}${r.diagnostic?'<div class="muted">Проверка из панели</div>':''}</td><td><strong class="mono">${esc(r.domain)}</strong><div class="muted">${esc(r.type)}${!compact?' · '+esc(r.peer||'Локальная проверка'):''}</div></td><td>${pathBadge(r.path,r.origin)}${aiJournalNote(r)}<div class="muted mono">${esc(r.rule||r.upstream||r.exclusion||'')}</div>${r.group?`<div class="muted">${esc(groupName(r.group))}</div>`:''}</td><td class="mono">${esc((r.answers||[]).join(', ')||r.rcode)}${r.error?`<div class="error-text">${esc(r.error)}</div>`:''}</td><td class="mono">${ms(r.milliseconds)}</td><td>${ob('Разобрать','explain',`data-domain="${esc(r.domain)}" data-type="${esc(r.type)}"`,'small')}</td></tr>`).join('')}
+let journalLoading=false;
+async function journalPage(refresh=false){
+ if(refresh&&(journalLoading||!$('#journal-live')))return;
+ const request=++journalRequest;
+ journalLoading=true;
+ let data,reset=false;
+ try{
+  data=await runtimeRead();
+  // Rotation or restart can remove the entire page while a filter is active.
+  if(page==='logs'&&request===journalRequest&&logOffset>0&&logOffset>=data.filtered){
+   reset=true;
+   if(data.filtered)data=await runtimeRead(50,0);
+  }
+ }catch(err){
+  if(page==='logs'&&request===journalRequest)throw err;
+  return;
+ }finally{if(request===journalRequest)journalLoading=false}
+ if(page!=='logs'||request!==journalRequest)return;
+ if(refresh&&(logPaused||document.activeElement?.closest('#journal-filters')))return;
+ if(reset)logOffset=0;
+ logRecording=data.logging;
+ if(refresh){updateJournal(data);return}
+ const toggle=(action,label,checked,hint)=>`<div class="journal-toggle">
+  ${ob('<span class="switch-track" aria-hidden="true"></span>'+label,action,`role="switch" aria-checked="${checked}" aria-describedby="${action}-hint"`)}
+  <button type="button" class="journal-help" aria-label="Справка — ${label}" aria-describedby="${action}-hint">?</button>
+  <span class="journal-tip" role="tooltip" id="${action}-hint">${esc(hint)}</span>
+ </div>`;
+ $('#content').innerHTML=`<section class="panel journal-panel">
+ <div class="journal-toolbar">
+  <span id="journal-counts"></span>
+  <div class="journal-pages"><span id="journal-range"></span>
+   ${ob('←','log-prev','aria-label="Предыдущая страница"')}${ob('→','log-next','aria-label="Следующая страница"')}
+  </div>
+  ${toggle('pause-log','Автообновление',!logPaused,'Обновлять журнал каждые 5 секунд. Пауза не останавливает запись.')}
+  ${toggle('toggle-log','Запись',!!data.logging,`В памяти хранятся последние ${data.capacity} записи. При перезапуске DNS журнал очищается. Видны только запросы, дошедшие до SmartDNS. Если их пересылает роутер, отправителем может быть он сам.`)}
+  <div class="journal-files">${link('Скачать журнал','journal')}${ob('Очистить журнал','clear-log','','danger')}</div>
+ </div>
+ <form id="journal-filters" class="filters"><div class="journal-search"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, маска, отправитель, IP или CNAME…" value="${esc(logSearch)}"><button type="button" aria-label="Очистить поиск" title="Очистить поиск (Esc)">×</button></div><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form>
+ <div id="journal-live"></div></section>`;
+ for(const help of document.querySelectorAll('.journal-help')){
+  help.onclick=()=>help.focus();
+  help.onmouseleave=()=>help.classList.remove('dismissed');
+  help.onkeydown=e=>{if(e.key==='Escape'){help.classList.add('dismissed');help.blur()}};
+ }
+ const input=$('#journal-filters input[name=q]');
+ const clear=$('.journal-search button');
+ function syncClear(){clear.hidden=!input.value&&!logSearch}
+ function clearSearch(){
+  input.value='';
+  input.form.requestSubmit();
+ }
+ syncClear();
+ input.addEventListener('input',syncClear);
+ clear.addEventListener('click',clearSearch);
+ input.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&!e.isComposing&&!clear.hidden){e.preventDefault();clearSearch()}
+ });
+ updateJournal(data);
+}
+function updateJournal(data){const el=$('#journal-live');if(!el)return;
+ const recording=document.querySelector('[data-observe="toggle-log"]');
+ if(recording)recording.setAttribute('aria-checked',String(!!data.logging));
+ const rows=data.rows||[],template=document.createElement('template');
+ $('#journal-counts').textContent=`Сохранено ${data.retained} · найдено ${data.filtered}`;
+ $('#journal-range').textContent=`${rows.length?logOffset+1:0}–${rows.length?logOffset+rows.length:0} из ${data.filtered}`;
+ $('[data-observe="log-prev"]').disabled=!logOffset;
+ $('[data-observe="log-next"]').disabled=logOffset+50>=data.filtered;
+ template.innerHTML=`<div id="journal-live">${table(['Время','Домен / тип / отправитель','Обработка','Ответ / код','Задержка','Действия'],queryRows(rows))}</div>`;
+ patchLiveNode(el,template.content.firstElementChild);
+}

@@ -11,7 +11,7 @@ struct cache_item {
     char *upstream;
     const char *origin;
     unsigned ai_profile;
-    bool refresh;
+    bool refresh, normal_stale;
     uint8_t owner_profile; /* Includes HTTPS, negative and DNSSEC entries in route invalidation. */
 };
 struct dns_cache {
@@ -23,6 +23,9 @@ void cache_clear_ai(struct dns_cache *,unsigned);
 void cache_clear(struct dns_cache *cache);
 void cache_free(struct dns_cache *cache);
 void cache_prune(struct dns_cache *cache,time_t now);
+void cache_mark_normal(struct dns_cache *,const uint8_t *,size_t);
+int cache_stale_normal(struct dns_cache *,const uint8_t *,size_t,uint8_t *,size_t *,time_t);
+const char *cache_stale_miss(struct dns_cache *,const uint8_t *,size_t,time_t);
 void cache_mark_ai(struct dns_cache *,const uint8_t *,size_t,unsigned);
 int cache_stale_ai(struct dns_cache *,const uint8_t *,size_t,unsigned,uint8_t *,size_t *,time_t);
 size_t cache_refresh_ai(struct dns_cache *,unsigned,uint8_t [512],time_t);

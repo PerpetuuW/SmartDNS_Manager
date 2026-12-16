@@ -57,7 +57,9 @@ Keenetic: ARM64, MIPS LE/BE; OpenWrt: ARM64, ARMv7, MIPS LE/BE, amd64.
 --check не устанавливает и не перезапускает службы. Проверка на компьютере не заменяет испытания на конкретном роутере.
 
 Чистая установка: обычный DNS с основным сервером Quad9 (quic://dns.quad9.net).
-Резервные DoQ-серверы:
+Резервные серверы DoT и DoQ (при обновлении ваш список сохраняется):
+tls://one.one.one.one
+tls://dns.google
 quic://p0.freedns.controld.com
 quic://dns.nextdns.io
 quic://dns.comss.one

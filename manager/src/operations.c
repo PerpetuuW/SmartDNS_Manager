@@ -509,14 +509,16 @@ int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
   if (!strcmp(existing_hash, p->hash)) {
     if (m_verify(m, NULL))
       return -1;
-    /* Group metadata can change while the generated rules stay identical. */
+    /* Explicit choices can change while the generated rules stay identical. */
     char config_path[4096];
     m_path(m, config_path, "active-config.json");
     J *active = m_json_file(config_path);
     bool changed = !active;
     if (!active) active = m_copy(m->config);
     if (!active) return m_error(m, "Не хватает памяти для снимка групп");
-    const char *fields[] = {"groups", "rule_groups", "hosts_enabled", "manual", "disabled", "exclusions"};
+    const char *fields[] = {"groups", "dns_profiles", "rule_groups", "hosts_enabled",
+                            "manual", "disabled", "exclusions", "selected", "pinned",
+                            "disabled_imported_groups"};
     for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
       const char *key = fields[i];
       J *value = m_get(m->config, key);

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <openssl/err.h>
+#include <openssl/sslerr.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,10 +16,11 @@
 #include <sys/un.h>
 #include <unistd.h>
 static int connect_addr(const struct sockaddr *a, socklen_t n, int type,
-                        uint64_t deadline) {
+                        uint64_t deadline, const char *probe_ip) {
   int fd = socket(a->sa_family, type, 0);
   if (fd < 0)
     return -1;
+  if (probe_ip) dns_mark_upstream(fd,probe_ip);
   fcntl(fd, F_SETFD, FD_CLOEXEC);
   fcntl(fd, F_SETFL, O_NONBLOCK);
   if (connect(fd, a, n) && errno != EINPROGRESS) {
@@ -264,7 +266,7 @@ done:
 }
 static SSL *tls_open(struct manager *m, const char *host, const char *port,
                      const char *pinned, bool allow, int *fd, uint64_t end,
-                     bool *connected, unsigned connect_limit_ms) {
+                     bool *connected, unsigned connect_limit_ms, int *probe_error) {
   if (connected)
     *connected = false;
   struct addrinfo hints = {0}, *addresses = NULL;
@@ -290,12 +292,13 @@ static SSL *tls_open(struct manager *m, const char *host, const char *port,
     uint64_t attempt = connect_limit_ms ? dns_now_ms() + connect_limit_ms : end;
     if (attempt > end)
       attempt = end;
-    *fd = connect_addr(a->ai_addr, a->ai_addrlen, SOCK_STREAM, attempt);
+    *fd = connect_addr(a->ai_addr, a->ai_addrlen, SOCK_STREAM, attempt, probe_error ? pinned : NULL);
     if (*fd >= 0)
       break;
   }
   freeaddrinfo(addresses);
   if (*fd < 0) {
+    if (probe_error) *probe_error=PROBE_TCP;
     m_error(m, "HTTPS-соединение недоступно");
     return NULL;
   }
@@ -313,7 +316,9 @@ static SSL *tls_open(struct manager *m, const char *host, const char *port,
   }
   uint8_t numeric[16];
   bool ip = inet_pton(AF_INET, host, numeric)==1 || inet_pton(AF_INET6, host, numeric)==1;
-  if (!SSL_set_fd(ssl,*fd) || !SSL_set_tlsext_host_name(ssl,host) ||
+  static const unsigned char http11[]={8,'h','t','t','p','/','1','.','1'};
+  if ((probe_error && SSL_set_alpn_protos(ssl,http11,sizeof(http11))) ||
+      !SSL_set_fd(ssl,*fd) || !SSL_set_tlsext_host_name(ssl,host) ||
       !(ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl),host) : SSL_set1_host(ssl,host))) {
     struct tls_failure f=tls_failure_capture(ssl,"TLS setup",SSL_ERROR_SSL,0,0);
     char detail[512];
@@ -333,11 +338,18 @@ static SSL *tls_open(struct manager *m, const char *host, const char *port,
     int e = SSL_get_error(ssl, n);
     if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
       struct tls_failure f=tls_failure_capture(ssl,"SSL_connect",e,saved_errno,0);
+      if (probe_error) {
+        if (SSL_get_verify_result(ssl)!=X509_V_OK) *probe_error=PROBE_CERT;
+        else if ((e==SSL_ERROR_SYSCALL && (!saved_errno || saved_errno==ECONNRESET || saved_errno==EPIPE || saved_errno==ETIMEDOUT)) ||
+                 (ERR_GET_LIB(f.code)==ERR_LIB_SSL && ERR_GET_REASON(f.code)==SSL_R_UNEXPECTED_EOF_WHILE_READING))
+          *probe_error=PROBE_TLS_RETRY;
+      }
       char detail[512];
       m_error(m,"%s",tls_failure_text(&f,detail,sizeof(detail)));
       break;
     }
     if (dns_wait(*fd, e == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, end)) {
+      if (probe_error) *probe_error=PROBE_TLS_RETRY;
       m_error(m,"%s",dns_now_ms()>=end ? "Тайм-аут TLS" : "Соединение прервано при проверке TLS");
       break;
     }
@@ -382,7 +394,7 @@ static int https_request(struct manager *m, const char *url, const char *pinned,
     return m_error(m, "Для источника разрешён порт 443");
   }
   int fd = -1;
-  SSL *ssl = tls_open(m, u.host, u.port, pinned, allow, &fd, end, NULL, 2500);
+  SSL *ssl = tls_open(m, u.host, u.port, pinned, allow, &fd, end, NULL, 2500, NULL);
   if (!ssl) {
     upstream_free(&u);
     return -1;
@@ -449,10 +461,11 @@ int m_https_probe(struct manager *m, const char *url, const char *ip,
   if (m_source_url(url, &server))
     return -1;
   int fd = -1;
-  SSL *ssl = tls_open(m, server.host, server.port, ip, false, &fd, end, NULL, 0);
+  int failure=-1;
+  SSL *ssl = tls_open(m, server.host, server.port, ip, false, &fd, end, NULL, 0, &failure);
   if (!ssl) {
     upstream_free(&server);
-    return -1;
+    return failure;
   }
   struct buffer request = {0};
   J *meta = NULL;
@@ -476,7 +489,7 @@ int m_https_probe(struct manager *m, const char *url, const char *ip,
   SSL_free(ssl);
   close(fd);
   upstream_free(&server);
-  return failed ? -1 : 0;
+  return failed ? PROBE_HTTP : 0;
 }
 int m_fetch_dns_list(struct manager *m, const char *url, J *previous, bool force,
                      struct buffer *body, J **metadata, int *status) {
@@ -531,7 +544,7 @@ int m_ipc_raw(struct manager *m, const char *method, const char *target,
   memcpy(a.sun_path, m->conf, strlen(m->conf));
   memcpy(a.sun_path + strlen(m->conf), ".sock", 6);
   int fd = connect_addr((struct sockaddr *)&a, sizeof(a), SOCK_STREAM,
-                        dns_now_ms() + 1000);
+                        dns_now_ms() + 1000, NULL);
   if (fd < 0) {
     m_error(m, "DNS-служба недоступна");
     return -1;
@@ -614,7 +627,7 @@ int m_dns(const char *address, const char *domain, uint16_t type, bool tcp,
   if (dns_endpoint(address, &a, SOCK_STREAM))
     return -1;
   uint64_t end = dns_now_ms() + 1500;
-  int fd = connect_addr(a->ai_addr, a->ai_addrlen, SOCK_STREAM, end);
+  int fd = connect_addr(a->ai_addr, a->ai_addrlen, SOCK_STREAM, end, NULL);
   freeaddrinfo(a);
   if (fd < 0)
     return -1;
@@ -769,7 +782,7 @@ J *m_check_ip(struct manager *m, const char *domain, const char *ip) {
   int fd = -1;
   bool connected = false;
   SSL *ssl = tls_open(m, domain, "443", ip, m_bool(m->config, "allow_special"),
-                      &fd, start + 5000, &connected, 2500);
+                      &fd, start + 5000, &connected, 2500, NULL);
   m_flag(r, "tcp", connected);
   if (!ssl) {
     m_text(r, "status",

@@ -1,6 +1,14 @@
 <!doctype html>
 <html lang="ru" data-theme="dark">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>SmartDNS Manager</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 40 40%27%3E%3Crect width=%2740%27 height=%2740%27 rx=%2711%27 fill=%27%237762e6%27/%3E%3Ctext x=%2720%27 y=%2729%27 text-anchor=%27middle%27 font-size=%2728%27 font-family=%27sans-serif%27 fill=%27white%27%3ES%3C/text%3E%3C/svg%3E"><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/diagnostics.css"><script src="/observe.js" defer></script><script src="/update.js" defer></script><script src="/app.js" defer></script><link rel="stylesheet" href="/dashboard.css">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>SmartDNS Manager</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 40 40%27%3E%3Crect width=%2740%27 height=%2740%27 rx=%2711%27 fill=%27%237762e6%27/%3E%3Ctext x=%2720%27 y=%2729%27 text-anchor=%27middle%27 font-size=%2728%27 font-family=%27sans-serif%27 fill=%27white%27%3ES%3C/text%3E%3C/svg%3E"><script src="/theme.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/diagnostics.css"><script src="/observe.js" defer></script><script src="/dashboard.js" defer data-tab></script>
+<script src="/journal.js" defer data-tab></script>
+<script src="/diagnostics.js" defer data-tab></script>
+<script src="/profiles.js" defer data-tab></script>
+<script src="/groups.js" defer data-tab></script>
+<script src="/servers.js" defer data-tab></script>
+<script src="/records.js" defer data-tab></script>
+<script src="/sources.js" defer data-tab></script>
+<script src="/update.js" defer></script><script src="/app.js" defer></script><link rel="stylesheet" href="/dashboard.css">
 <!-- Layout layer. For the pre-Violet layout, disable only violet.css below. -->
 <link rel="stylesheet" href="/panel-theme.css">
 <link rel="stylesheet" href="/violet.css">
@@ -37,6 +45,7 @@
 <a href="#sources"><span class="nav-icon amber"><svg class="svg-icon"><use href="#i-download"/></svg></span><span>Источники</span></a>
 <a href="#records"><span class="nav-icon blue"><svg class="svg-icon"><use href="#i-list"/></svg></span><span>DNS-записи</span></a>
 <a href="#dns"><span class="nav-icon green"><svg class="svg-icon"><use href="#i-globe"/></svg></span><span>DNS-серверы</span></a>
+<a href="#profiles"><span class="nav-icon blue"><svg class="svg-icon"><use href="#i-globe"/></svg></span><span>DNS-профили</span></a>
 <a href="#groups"><span class="nav-icon violet"><svg class="svg-icon"><use href="#i-layers"/></svg></span><span>Группы правил</span></a>
 <a href="#logs"><span class="nav-icon blue"><svg class="svg-icon"><use href="#i-list"/></svg></span><span>Журнал запросов</span></a>
 <div class="nav-divider"></div>

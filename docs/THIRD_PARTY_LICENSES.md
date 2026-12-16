@@ -23,7 +23,7 @@ OpenSSL, ngtcp2, nghttp3, json-c и musl статически включены �
 
 ### Дополнительные уведомления
 
-В [components-NOTICES.txt](../third_party/licenses/components-NOTICES.txt) собраны авторские уведомления из исходников json-c, nghttp3 и ngtcp2. В состав nghttp3 входит sfparse с декодером UTF-8 Бьёрна Хёрманна (MIT). Для кода PCG в ngtcp2 доступны Apache-2.0 или MIT, здесь выбран вариант MIT. В пакетах этот файл находится в каталоге `licenses/` начиная со следующей сборки после 0.9.13.
+В [components-NOTICES.txt](../third_party/licenses/components-NOTICES.txt) собраны авторские уведомления из исходников json-c, nghttp3 и ngtcp2. В состав nghttp3 входит sfparse с декодером UTF-8 Бьёрна Хёрманна (MIT). Для кода PCG в ngtcp2 доступны Apache-2.0 или MIT, здесь выбран вариант MIT. В пакетах этот файл находится в каталоге `licenses/` начиная с версии 0.10.0.
 
 Встроенный снимок HOSTS взят из [RussiaFancyLists](https://github.com/Noktomezo/RussiaFancyLists). Адреса внешних DNS и ссылки на подписки, включая [AstraCat](https://github.com/ASTRACAT2022/host-DNS), приведены для настройки. Загружаемые списки и услуги регулируются условиями их поставщиков. Лицензия на графику не даёт прав на товарные знаки.
 

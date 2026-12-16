@@ -8,12 +8,12 @@ static bool faster(const struct upstream_health *a, const struct upstream_health
 }
 
 /* measured is a background probe index, or SIZE_MAX after a request failed. */
-void upstream_select(struct pool_choice *choice, struct upstream *servers, size_t count,
-                     size_t measured, uint64_t now) {
+void upstream_select_health(struct pool_choice *choice, struct upstream_health **samples,
+                            size_t count, size_t measured, uint64_t now) {
     if (!count) return;
-    struct upstream_health *active = &servers[choice->index].health;
+    struct upstream_health *active = samples[choice->index];
     if (measured < count) {
-        struct upstream_health *h = &servers[measured].health;
+        struct upstream_health *h = samples[measured];
         if (h->failed) {
             h->probe_samples = h->faster_probes = 0;
         } else {
@@ -27,10 +27,10 @@ void upstream_select(struct pool_choice *choice, struct upstream *servers, size_
     if (!active->failed && choice->reason && now - choice->switched_ms < 120000) return;
     size_t best = choice->index;
     for (size_t i = 0; i < count; i++) {
-        struct upstream_health *h = &servers[i].health;
+        struct upstream_health *h = samples[i];
         if (h->failed || i == choice->index) continue;
         if (!active->failed && (h->faster_probes < 2 || !faster(h, active))) continue;
-        struct upstream_health *leader = &servers[best].health;
+        struct upstream_health *leader = samples[best];
         if (leader->failed || (h->probe_samples >= 3 &&
             (leader->probe_samples < 3 || h->probe_average_ms < leader->probe_average_ms))) best = i;
     }
@@ -38,5 +38,13 @@ void upstream_select(struct pool_choice *choice, struct upstream *servers, size_
     choice->reason = active->failed ? "failure" : "latency";
     choice->index = best;
     choice->switched_ms = now;
-    for (size_t i = 0; i < count; i++) servers[i].health.faster_probes = 0;
+    for (size_t i = 0; i < count; i++) samples[i]->faster_probes = 0;
+}
+
+void upstream_select(struct pool_choice *choice, struct upstream *servers, size_t count,
+                     size_t measured, uint64_t now) {
+    struct upstream_health *samples[64];
+    if (count > 64) return;
+    for (size_t i=0; i<count; i++) samples[i]=&servers[i].health;
+    upstream_select_health(choice,samples,count,measured,now);
 }

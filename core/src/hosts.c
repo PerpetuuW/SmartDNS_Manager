@@ -154,13 +154,15 @@ int hosts_load(const char *path, struct host_table *out, char *error, size_t cap
             if (!strcmp(token, "smartdns-exclude")) kind = 'e';
             if (!strcmp(token, "smartdns-group-dns")) kind = 'u';
             if (!strcmp(token, "smartdns-group-ai")) kind = 'a';
+            if (!strcmp(token, "smartdns-group-profile")) kind = 'r';
+            if (!strcmp(token, "smartdns-profile")) kind = 'p';
             if (!kind) continue;
             char *name = strtok_r(NULL, " \t\r", &state);
-            char *value = kind == 'e' ? "" : strtok_r(NULL, " \t\r", &state);
+            char *value = kind == 'e' ? "" : strtok_r(NULL, kind == 'p' ? "\r" : " \t\r", &state);
             if (!name || !value ||
                 !((kind == 'g' || kind == 'e') ? valid_pattern(name,&t) : valid_name(name)) ||
                 (kind == 'u' && strlen(value) >= 2048)) goto invalid;
-            if (kind == 'a' || kind == 'u') t.has_group_routes = true;
+            if (kind == 'a' || kind == 'u' || kind == 'r') t.has_group_routes = true;
             if (kind == 'a') {
                 unsigned profile = dns_ai_profile(value);
                 if (profile >= DNS_AI_PROFILE_COUNT) goto invalid;
@@ -283,6 +285,10 @@ const char *hosts_route(const struct host_table *t, const char *name, const char
         *group = match->value;
         const char *endpoint = t->ai_routes[dns_ai_profile(profile)];
         return endpoint ? endpoint : "";
+    }
+    if (hosts_metadata(t, match->value, 'r')) {
+        *group = match->value;
+        return ""; /* The caller selects from the group's named profile. */
     }
     const char *endpoint = hosts_metadata(t, match->value, 'u');
     if (endpoint) *group = match->value;

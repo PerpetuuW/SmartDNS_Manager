@@ -37,7 +37,7 @@ static int counters_match(void) {
         if (i==7) json_object_object_add(event,"dns_ai",json_object_new_boolean(true));
         telemetry_record(&logged,event);
         json_object_put(event);
-        telemetry_count_reply(&quiet,&q,paths[i],codes[i],i,i==7);
+        telemetry_count_reply(&quiet,&q,paths[i],codes[i],i,i==7,NULL);
     }
     int ok = quiet.used == 0 && logged.used == 7 && quiet.sequence == logged.sequence &&
         quiet.total == 7 && quiet.errors == 5 && quiet.duration == logged.duration &&
@@ -45,6 +45,13 @@ static int counters_match(void) {
         logged.ptr_errors==1 && logged.ai_errors==1 && logged.cached_ptr_errors==1 &&
         quiet.cached == logged.cached && quiet.local == logged.local && quiet.remote == logged.remote &&
         !memcmp(quiet.paths,logged.paths,sizeof(quiet.paths)) && !memcmp(quiet.types,logged.types,sizeof(quiet.types));
+    struct json_object *snap=telemetry_snapshot(&quiet,0,0,"","");
+    struct json_object *peak=json_object_array_get_idx(json_object_object_get(snap,"error_peaks"),0);
+    ok=ok && peak && json_object_get_int(json_object_object_get(peak,"errors"))==5 &&
+       json_object_get_int(json_object_object_get(peak,"ptr"))==1 &&
+       json_object_get_int(json_object_object_get(peak,"dns_ai"))==1 &&
+       json_object_get_int(json_object_object_get(peak,"total"))==7;
+    json_object_put(snap);
     telemetry_clear(&logged);
     return ok;
 }

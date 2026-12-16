@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int fake_dns(struct upstream *, const struct bootstrap_servers *, const char *,
@@ -12,14 +13,19 @@ static int fake_https(struct manager *, const char *, const char *, uint64_t,
 static int fake_exec(const char *, char *const[], struct buffer *, unsigned);
 static J *fake_ipc(struct manager *, const char *, const char *, J *);
 static int fake_list(struct manager *, const char *, J *, bool, struct buffer *, J **, int *);
-static uint64_t fake_now(void) { return 60000; }
+static unsigned fake_elapsed, cold_full, cold_peer;
+static uint64_t fake_now(void) { return 60000+fake_elapsed; }
 #define dns_now_ms fake_now
 #define upstream_exchange fake_dns
 #define m_https_probe fake_https
 #define m_exec_stdout fake_exec
 #define m_ipc fake_ipc
 #define m_fetch_dns_list fake_list
+#include "../../manager/src/ai_catalog.c"
+#include "../../manager/src/ai_probe.c"
+#include "../../manager/src/ai_history.c"
 #include "../../manager/src/ai_dns.c"
+#define scan(...) scan_route(__VA_ARGS__,ROUTINE)
 #undef dns_now_ms
 #undef upstream_exchange
 #undef m_https_probe
@@ -31,20 +37,24 @@ static const char fast[] = "https://fast.example.net/dns-query";
 static const char full[] = "https://full.example.net/dns-query";
 static const char reserve[] = "https://reserve.example.net/dns-query";
 static unsigned ipv6_checks, scans, reloads;
-static bool expect_sample;
+static bool expect_sample,unstable,no_spare,partial_pool,slow_transport;
 static bool full_down, reserve_down, ipv6_only, ipv6_block, service_down;
 static uint64_t signal_ms, wake_ms;
 static unsigned sample_rcode;
 enum aaaa_fixture { PUBLIC_V6, NO_V6_SOA, BARE, OPT_ONLY, ZERO_V6, REFUSAL, TIMEOUT };
 static enum aaaa_fixture full_web, full_api;
 static unsigned dns_checks;
+static bool isolation_fixture;
 static bool mixed_region, gemini_full_block, deny_second_web_ip;
 static const char *uncertain_web, *denied_web;
 static bool claude_trace_challenge;
 static enum evidence grok_evidence=AI_CONFIRMED;
 static const char sample_name[] = "ws.chatgpt.com";
 static const char *incident_host = sample_name;
-static bool catalog_outage;
+static bool catalog_outage, independent_down;
+static int standby_https_error;
+static unsigned failures_left, calls;
+static uint64_t latest_deadline;
 static unsigned incident_checks;
 static const char *running_url = "";
 static const char grok_url[] = "tls://grok.example.net";
@@ -63,6 +73,10 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     bool v6 = question.type == 28;
     if (v6) ipv6_checks++;
     bool first = !strcmp(server->url, fast), preferred = !strcmp(server->url, full);
+    if (preferred && cold_full) { fake_elapsed+=cold_full; cold_full=0; }
+    if (!strcmp(server->url,"tls://peer.example.net") && cold_peer) { fake_elapsed+=cold_peer; cold_peer=0; }
+    if (independent_down && (!strcmp(server->url,reserve) || !strncmp(server->url,"tls://extra",11)))
+        return -1;
     if (catalog_outage && !preferred) { server->health.timed_out = true; return -1; }
     if ((first && !strcmp(question.name, "generativelanguage.googleapis.com")) ||
         (preferred && full_down) || (!first && !preferred && reserve_down) || (ipv6_only && !v6))
@@ -70,7 +84,7 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     memcpy(wire, query, size);
     server->health.timed_out = false;
     if (!strcmp(question.name, incident_host)) {
-        assert(deadline == fake_now() + AI_RECOVERY_CLIENT_MS);
+        assert(deadline == fake_now() + AI_EXCHANGE_MS);
         incident_checks++;
     }
     if (preferred && !strcmp(question.name, incident_host) && sample_rcode == 16) {
@@ -137,9 +151,21 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
 
 static int fake_https(struct manager *m, const char *url, const char *ip, uint64_t end,
                       struct buffer *body, int *status, bool *challenge, size_t prefix_limit) {
+    if (isolation_fixture)
+        return m_https_probe(m,url,ip,dns_now_ms()+3000,body,status,challenge,prefix_limit);
     (void)m; (void)end;
     assert(m_public(ip));
     assert(body);
+    calls++;
+    latest_deadline=end;
+    if (failures_left) {
+        failures_left--;
+        return PROBE_TLS_RETRY;
+    }
+    if (standby_https_error && (!strcmp(ip,"1.1.1.1") || strstr(ip,"::1111"))) {
+        m_error(m,"OpenSSL SSL_connect: test failure");
+        return standby_https_error;
+    }
     if (catalog_outage) {
         *status = 403;
         const char *page = "location is not supported";
@@ -233,10 +259,15 @@ static int fake_exec(const char *path, char *const args[], struct buffer *out, u
         return m_exec_stdout(child[0],child,out,5);
     }
     if (expect_sample) assert(args[5] && !strcmp(args[5], sample_name) && !strcmp(args[6], "65"));
-    else assert(!args[5]);
+    const char *flag=args[expect_sample ? 7 : 5];
+    if (slow_transport) assert(flag && !strcmp(flag,"--transport"));
+    else if (unstable) assert(flag && !strcmp(flag,"--degraded"));
+    else if (no_spare || partial_pool) assert(flag && !strcmp(flag,"--refill"));
+    else assert(!flag);
     J *row = json_object_new_object();
     m_text(row, "url", grok_phase ? grok_url : full);
     m_text(row, "phase", "ready");
+    m_add(row,"probe",m_json_parse("{\"stability\":100,\"recent_checks\":\"00\"}"));
     m_num(row, "next", time(NULL) + AI_HEALTH_SECONDS);
     const char *data = json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN);
     int result = m_buffer(out, data, strlen(data));
@@ -251,8 +282,14 @@ static J *fake_ipc(struct manager *m, const char *method, const char *path, J *b
         m_num(reply, "profiles", 1U << 7);
         m_text(reply, "7", running_url);
         if (grok_phase) m_num(reply, "profiles_grok", UINT64_C(1) << 39);
-        if (wake_ms) {
+        if (wake_ms || unstable || no_spare || partial_pool || slow_transport) {
             J *all=json_object_new_object(), *stats=json_object_new_object();
+            m_num(stats,"client_exchanges",290);
+            m_num(stats,"client_timeouts",3);
+            m_flag(stats,"unstable",unstable);
+            m_flag(stats,"slow_transport",slow_transport);
+            if (partial_pool) m_add(stats,"available",m_json_parse("[\"https://reserve.example.net/dns-query\"]"));
+            if (no_spare) m_add(stats,"available",json_object_new_array());
             m_num(stats,"wake_ms",(int64_t)wake_ms);
             m_add(all,"7",stats);
             m_add(reply,"statistics",all);
@@ -322,7 +359,7 @@ static void check_gemini_selection(struct manager *m, struct bootstrap_servers *
         enum aaaa_fixture *fixture = site ? &full_web : &full_api;
         for (*fixture = PUBLIC_V6; *fixture <= TIMEOUT; (*fixture)++) {
             unsigned before = dns_checks;
-            assert(candidate_score(m, full, DNS_AI_GEMINI, boot, wire, &probe, NULL, false));
+            assert(candidate_score(m, full, DNS_AI_GEMINI, boot, wire, &probe, NULL, false, NULL));
             assert(dns_checks == before + 4); /* A + AAAA, site and API */
             enum aaaa_quality expected = *fixture == TIMEOUT ? AAAA_UNKNOWN :
                 *fixture <= NO_V6_SOA ? AAAA_GOOD : AAAA_POOR;
@@ -334,7 +371,7 @@ static void check_gemini_selection(struct manager *m, struct bootstrap_servers *
     assert(http_evidence(AI_GEMINI_WEB, 200, "BardChatUi", false) == AI_UNKNOWN);
     assert(http_evidence(AI_GEMINI_WEB, 302, "", false) == AI_UNKNOWN);
     gemini_full_block = true;
-    assert(!candidate_score(m, full, DNS_AI_GEMINI, boot, wire, &probe, NULL, false));
+    assert(!candidate_score(m, full, DNS_AI_GEMINI, boot, wire, &probe, NULL, false, NULL));
     assert(probe.services[2] == AI_BLOCKED);
     J *fallback = scan(m, DNS_AI_GEMINI, NULL, catalog, boot, wire, NULL);
     assert(!strcmp(m_str(fallback, "url"), reserve));
@@ -524,21 +561,52 @@ static void check_claude_browser_route(struct manager *m, struct bootstrap_serve
     json_object_put(cursor);
     struct ai_probe web_probe;
     claude_trace_challenge = true;
-    assert(!candidate_score(m, full, claude, boot, wire, &web_probe, NULL, false));
+    assert(!candidate_score(m, full, claude, boot, wire, &web_probe, NULL, false, NULL));
     assert(web_probe.services[1] == AI_CF_CHALLENGE);
     claude_trace_challenge = false;
     sample_rcode = 2;
-    assert(!candidate_score(m, full, claude, boot, wire, &web_probe, sample, false));
+    assert(!candidate_score(m, full, claude, boot, wire, &web_probe, sample, false, NULL));
     sample_rcode = 0;
     gemini_full_block = true;
-    assert(!candidate_score(m, full, dns_ai_profile_id(6, 0), boot, wire, &web_probe, NULL, false));
+    assert(!candidate_score(m, full, dns_ai_profile_id(6, 0), boot, wire, &web_probe, NULL, false, NULL));
     assert(web_probe.services[1] == AI_CLAUDE_BROWSER && web_probe.services[2] == AI_BLOCKED);
     gemini_full_block = false;
     json_object_put(only_full);
     uncertain_web = NULL;
 }
 
+/* scripts/test-dns-isolation.sh supplies a private network, pinned test IPs
+ * and a local CA. Exercise the real TCP/TLS path for both phases per group. */
+static int isolation_test(void) {
+    scan_signals();
+    assert(!access("/opt/var/run/sdm-test-cert.pem",R_OK));
+    assert(!transport_init("/opt/var/run/sdm-test-cert.pem"));
+    isolation_fixture=true;
+    struct manager m={0};
+    struct upstream server;
+    assert(!upstream_init(&server,full));
+    server.public_only=true;
+    uint8_t wire[DNS_MAX_PACKET];
+    for (unsigned i=0;i<DNS_AI_SERVICE_COUNT;i++) {
+        struct ai_probe p={0};
+        probe_service(&m,ai_services[i].probe_host,ai_services[i].probe_path,
+                      ai_services[i].check,&server,NULL,wire,fake_now()+10000,&p,NULL);
+        probe_service(&m,ai_services[i].web_host,ai_services[i].web_path,
+                      ai_services[i].web_check,&server,NULL,wire,fake_now()+10000,&p,NULL);
+        assert(p.tls_ok==4 && p.dns_ok==4);
+    }
+    upstream_free(&server);
+    struct buffer body={0};
+    int status=0;
+    assert(!m_https(&m,"https://chatgpt.com/","1.0.0.1",false,&body,&status));
+    assert(status==200);
+    free(body.data);
+    transport_cleanup();
+    return 0;
+}
+
 int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--isolation")) return isolation_test();
     if (argc==2 && !strcmp(argv[1],"--probe-log")) {
         fprintf(stderr,"SmartDNS DNS-AI probe profile=7 host=reserve.example.net port=443: OpenSSL test failure\n");
         printf("{\"phase\":\"ready\",\"url\":\"%s\",\"next\":%lld,"
@@ -655,13 +723,13 @@ int main(int argc,char **argv) {
     for (unsigned i = 1; i < DNS_AI_SERVICE_COUNT; i += 2) {
         struct ai_probe denial;
         denied_web = ai_services[i].web_host;
-        assert(!candidate_score(&m, full, dns_ai_profile_id(1U << i, 0), &boot, wire, &denial, NULL, false));
+        assert(!candidate_score(&m, full, dns_ai_profile_id(1U << i, 0), &boot, wire, &denial, NULL, false, NULL));
         assert(denial.services[i] == AI_BLOCKED);
     }
     denied_web = NULL;
     deny_second_web_ip = true;
     struct ai_probe denied;
-    assert(!candidate_score(&m, full, 1, &boot, wire, &denied, NULL, false) && denied.services[0] == AI_BLOCKED);
+    assert(!candidate_score(&m, full, 1, &boot, wire, &denied, NULL, false, NULL) && denied.services[0] == AI_BLOCKED);
     deny_second_web_ip = false;
 
     check_gemini_alias(wire);
@@ -745,24 +813,200 @@ int main(int argc,char **argv) {
         reserve_down=false;
         assert(!strcmp(m_str(none,"phase"),"ready") && !m_get(none,"standby_urls"));
         assert(m_get(m_get(none,"history"),reserve));
-        assert(!m_get(m_get(none,"history"),"tls://peer.example.net"));
+        assert(m_get(m_get(none,"history"),"tls://peer.example.net"));
         assert(m_int(none,"next_alternative")<=time(NULL)+AI_HEALTH_SECONDS);
         assert(m_int(none,"next_alternative")>=time(NULL)+AI_HEALTH_SECONDS-1);
         json_object_put(none);
         J *good=scan(&m,id,seed,catalog,&boot,wire,NULL);
         assert(!strcmp(m_str(good,"standby_url"),reserve));
+        const char *peer="tls://peer.example.net";
+        assert(json_object_array_length(m_get(good,"standby_urls"))==2);
+        assert(m_ai_spare_until(good,peer,id,time(NULL))>time(NULL));
+        assert(m_int(m_get(good,"reserve_scan"),"total")==2);
+        assert(!strcmp(json_object_get_string(json_object_array_get_idx(m_get(good,"shared_standbys"),0)),peer));
+        struct ai_scan session={0};
+        struct ai_probe recovered;
+        failures_left=1;
+        calls=0;
+        assert(candidate_score(&m,reserve,id,&boot,wire,&recovered,NULL,false,&session));
+        assert(recovered.retries==1 && recovered.http_ok==4 && calls==5);
+        assert(!recovered.https_hard && !recovered.https_retry);
+        standby_https_error=PROBE_TLS_RETRY;
+        calls=0;
+        assert(!candidate_score(&m,reserve,id,&boot,wire,&recovered,NULL,false,&session));
+        assert(calls==4 && recovered.retries==2 && session.count==2);
+        assert(latest_deadline<=fake_now()+candidate_budget(id));
+        struct ai_probe tight={0};
+        struct buffer body={0};
+        int status=0;
+        bool challenge=false;
+        uint64_t stop=fake_now()+150;
+        assert(check_https(&m,&tight,AI_TRACE,"https://chatgpt.com/","1.1.1.1",
+                           stop,&body,&status,&challenge,0)==PROBE_TLS_RETRY);
+        assert(latest_deadline==stop && !tight.retries && calls==5);
+        tight.scan=&session;
+        stop=fake_now()+3000;
+        assert(check_https(&m,&tight,AI_CHATGPT_WEB,"https://chatgpt.com/","1.1.1.1",
+                           stop,&body,&status,&challenge,0)==PROBE_TLS_RETRY);
+        assert(latest_deadline==stop && tight.retries==1 && calls==7);
+        assert(!candidate_score(&m,"tls://duplicate.example.net",id,&boot,wire,&recovered,NULL,false,&session));
+        assert(calls==7 && recovered.shared_failures==2 && recovered.dns_ok==2);
+        standby_https_error=PROBE_CERT;
+        calls=0;
+        assert(!candidate_score(&m,reserve,id,&boot,wire,&recovered,NULL,false,NULL));
+        assert(!recovered.retries && recovered.https_hard && calls==2);
+        standby_https_error=0;
+        /* Force a scheduled renewal and advance only the test deadlines. */
+        J *old=m_copy(good);
+        /* Isolate loss and recovery of the only remaining standby. */
+        json_object_object_del(m_get(old,"history"),peer);
+        json_object_array_del_idx(m_get(old,"standby_urls"),1,1);
+        time_t checked=time(NULL)-5500;
+        m_num(m_get(m_get(old,"history"),reserve),"at",checked);
+        standby_https_error=PROBE_TLS_RETRY;
+        J *grace=scan_route(&m,id,old,catalog,&boot,wire,NULL,REFILL);
+        assert(m_ai_standby_until(grace,id,time(NULL))==checked+AI_RECENT_SUCCESS_SECONDS);
+        assert(m_bool(m_get(grace,"reserve_failure"),"retained"));
+        assert(!m_int(grace,"next_alternative"));
+        assert(!m_ai_standby_until(grace,id,checked+AI_RECENT_SUCCESS_SECONDS+1));
+        assert(strstr(m_str(m_get(grace,"reserve_failure"),"detail"),"IPv6"));
+        m_num(m_get(m_get(grace,"history"),reserve),"until",0);
+        J *lost=scan_route(&m,id,grace,catalog,&boot,wire,NULL,REFILL);
+        assert(!m_get(lost,"standby_urls") && !m_bool(m_get(lost,"reserve_failure"),"retained"));
+        assert(m_str(m_get(lost,"reserve_scan"),"marks")[2]=='-');
+        standby_https_error=0;
+        J *waiting=scan_route(&m,id,lost,catalog,&boot,wire,NULL,REFILL);
+        assert(!strcmp(m_str(waiting,"standby_url"),peer));
+        m_num(m_get(m_get(waiting,"history"),reserve),"until",0);
+        J *back=scan_route(&m,id,waiting,catalog,&boot,wire,NULL,REFILL);
+        assert(!strcmp(m_str(back,"standby_url"),reserve));
+        assert(m_ai_spare_until(back,peer,id,time(NULL))>time(NULL));
+        assert(m_str(m_get(back,"reserve_scan"),"marks")[2]=='s');
+        J *quick=scan_route(&m,id,grace,catalog,&boot,wire,NULL,REFILL);
+        assert(m_ai_standby_until(quick,id,time(NULL))>checked+AI_RECENT_SUCCESS_SECONDS);
+        standby_https_error=PROBE_CERT;
+        J *invalid=scan_route(&m,id,old,catalog,&boot,wire,NULL,REFILL);
+        assert(!m_get(invalid,"standby_urls"));
+        assert(strstr(m_str(m_get(invalid,"reserve_failure"),"detail"),"certificate"));
+        standby_https_error=0;
+        json_object_put(invalid); json_object_put(quick); json_object_put(back);
+        json_object_put(waiting); json_object_put(lost); json_object_put(grace); json_object_put(old);
+        J *faster=scan_route(&m,id,good,catalog,&boot,wire,NULL,SLOW_TRANSPORT);
+        assert(!strcmp(m_str(faster,"url"),peer));
+        assert(!strcmp(m_str(faster,"switch_reason"),"slow_transport"));
+        assert(!strcmp(m_str(faster,"standby_url"),reserve));
+        json_object_put(faster);
+        J *forced=scan_route(&m,dns_ai_profile_id(service,2),good,catalog,&boot,wire,NULL,SLOW_TRANSPORT);
+        assert(!strcmp(m_str(forced,"url"),reserve));
+        json_object_put(forced);
+        cold_peer=AI_EXCHANGE_MS+1;
+        J *late=scan_route(&m,id,good,catalog,&boot,wire,NULL,SLOW_TRANSPORT);
+        assert(!strcmp(m_str(late,"url"),full) && !strcmp(m_str(late,"standby_url"),reserve));
+        json_object_put(late);
+        cold_full=AI_EXCHANGE_MS+1;
+        J *once=scan(&m,id,good,catalog,&boot,wire,NULL);
+        assert(!strcmp(m_str(once,"url"),full));
+        cold_full=AI_EXCHANGE_MS+1;
+        J *twice=scan(&m,id,once,catalog,&boot,wire,NULL);
+        assert(!strcmp(m_str(twice,"url"),peer));
+        json_object_put(twice);
+        json_object_put(once);
+        fake_elapsed=0;
+        J *promoted=scan_route(&m,id,good,catalog,&boot,wire,NULL,DEGRADED);
+        assert(!strcmp(m_str(promoted,"url"),reserve));
+        assert(!strcmp(m_str(promoted,"switch_reason"),"client_failures"));
+        assert(!m_get(m_get(promoted,"history"),full));
+        json_object_put(promoted);
+        J *refilled=scan_route(&m,id,seed,catalog,&boot,wire,NULL,REFILL);
+        assert(!strcmp(m_str(refilled,"standby_url"),reserve));
+        json_object_put(refilled);
+        J *expanded=m_copy(catalog);
+        for (unsigned n=2;n<=3;n++) {
+            char entry[240];
+            snprintf(entry,sizeof(entry),"{\"id\":\"extra%u\",\"name\":\"Extra\",\"endpoints\":["
+                "{\"protocol\":\"dot\",\"url\":\"tls://extra%u.example.net\"}]}",n,n);
+            json_object_array_add(m_get(expanded,"providers"),m_json_parse(entry));
+        }
+        /* One working independent spare and two untested variants. Neither
+         * vacancy should wait for the other catalog providers to be scanned. */
+        J *mixed=m_copy(expanded), *partial=m_copy(good);
+        J *primary_provider=json_object_array_get_idx(m_get(mixed,"providers"),0);
+        json_object_array_add(m_get(primary_provider,"endpoints"),m_json_parse(
+            "{\"protocol\":\"doh\",\"url\":\"https://full.example.net:8443/dns-query\"}"));
+        json_object_object_del(m_get(partial,"history"),peer);
+        json_object_array_del_idx(m_get(partial,"standby_urls"),1,1);
+        json_object_object_del(partial,"shared_standbys");
+        J *covered=scan_route(&m,id,partial,mixed,&boot,wire,NULL,REFILL);
+        assert(!strcmp(m_str(covered,"url"),full) && !strcmp(m_str(covered,"standby_url"),reserve));
+        assert(json_object_array_length(m_get(covered,"standby_urls"))==3);
+        assert(json_object_array_length(m_get(covered,"shared_standbys"))==2);
+        assert(m_int(m_get(covered,"reserve_scan"),"checked")==2);
+        assert(m_int(covered,"next")>=time(NULL)+AI_HEALTH_SECONDS-1);
+        for (size_t left=2;left>0;left--) {
+            m_num(covered,"next",time(NULL));
+            J *next=scan_route(&m,id,covered,mixed,&boot,wire,NULL,ROUTINE);
+            assert(!strcmp(m_str(next,"url"),full));
+            assert(json_object_array_length(m_get(next,"standby_urls"))==3);
+            assert(json_object_array_length(m_get(next,"shared_standbys"))==left-1);
+            json_object_put(covered);
+            covered=next;
+        }
+        json_object_put(covered);
+        json_object_put(partial);
+        independent_down=true;
+        J *fallback=scan_route(&m,id,seed,mixed,&boot,wire,NULL,REFILL);
+        independent_down=false;
+        assert(!strcmp(m_str(fallback,"url"),full));
+        assert(json_object_array_length(m_get(fallback,"shared_standbys"))==2);
+        assert(m_int(m_get(fallback,"reserve_scan"),"checked")==4);
+        json_object_put(fallback);
+        json_object_put(mixed);
+        J *two=scan_route(&m,id,good,expanded,&boot,wire,NULL,REFILL);
+        assert(!strcmp(m_str(two,"url"),full) && json_object_array_length(m_get(two,"standby_urls"))==3);
+        assert(!strcmp(json_object_get_string(json_object_array_get_idx(m_get(two,"standby_urls"),2)),peer));
+        m_num(two,"next",time(NULL));
+        J *three=scan_route(&m,id,two,expanded,&boot,wire,NULL,ROUTINE);
+        for (size_t i=0;i<3;i++)
+            assert(strcmp(json_object_get_string(json_object_array_get_idx(m_get(three,"standby_urls"),i)),peer));
+        assert(!strcmp(m_str(three,"url"),full) && json_object_array_length(m_get(three,"standby_urls"))==3);
+        assert(!json_object_array_length(m_get(three,"shared_standbys")));
+        json_object_put(three);
+        json_object_put(two);
+        J *batch=scan_route(&m,id,seed,expanded,&boot,wire,NULL,REFILL);
+        assert(json_object_array_length(m_get(batch,"standby_urls"))==3);
+        assert(m_int(m_get(batch,"reserve_scan"),"checked")==3);
+        assert(!strcmp(m_str(batch,"url"),full));
+        json_object_put(batch);
+        for (unsigned n=4;n<=6;n++) {
+            char entry[240];
+            snprintf(entry,sizeof(entry),"{\"id\":\"extra%u\",\"name\":\"Extra\",\"endpoints\":["
+                "{\"protocol\":\"dot\",\"url\":\"tls://extra%u.example.net\"}]}",n,n);
+            json_object_array_add(m_get(expanded,"providers"),m_json_parse(entry));
+        }
+        reserve_down=true;
+        batch=scan_route(&m,id,seed,expanded,&boot,wire,NULL,REFILL);
+        assert(m_int(m_get(batch,"reserve_scan"),"checked")==4);
+        assert(!m_get(batch,"standby_urls") && !strcmp(m_str(batch,"url"),full));
+        assert(m_int(batch,"next")>=time(NULL)+AI_HEALTH_SECONDS-1);
+        reserve_down=false;
+        J *resume=scan_route(&m,id,batch,expanded,&boot,wire,NULL,REFILL);
+        assert(m_int(m_get(resume,"reserve_scan"),"checked")==7);
+        assert(json_object_array_length(m_get(resume,"standby_urls"))==3);
+        json_object_put(resume);
+        json_object_put(batch);
+        json_object_put(expanded);
         assert(m_int(good,"next_alternative")>=time(NULL)+AI_ALTERNATIVE_SECONDS-1);
         json_object_put(good);
     }
     row = scan(&m, 1, seed, catalog, &boot, wire, NULL);
     assert(m_int(row,"next_alternative")>=time(NULL)+AI_ALTERNATIVE_SECONDS-1);
     m_num(seed,"next_alternative",0);
-    assert(!m_get(m_get(row, "history"), "tls://peer.example.net"));
+    assert(m_get(m_get(row, "history"), "tls://peer.example.net"));
     assert(!strcmp(m_str(row, "standby_url"), reserve));
     assert(m_ai_standby_until(row,1,time(NULL))>time(NULL));
     assert(!m_ai_standby_until(row,2,time(NULL)));
     assert(!m_ai_standby_until(row,1,time(NULL)+7201));
-    assert(json_object_array_length(m_get(row,"standby_urls"))==1);
+    assert(json_object_array_length(m_get(row,"standby_urls"))==2);
     assert(m_int(row,"next")-time(NULL)>=AI_HEALTH_SECONDS-1);
     {
         const struct ai_candidate many[]={
@@ -776,6 +1020,46 @@ int main(int argc,char **argv) {
         for (size_t j=0;j<7;j++) m_add(proofs,many[j].url,json_object_get(verified));
         const struct ai_candidate *pool[AI_STANDBYS];
         time_t at=time(NULL);
+        const struct ai_candidate limited[]={many[0],many[1],many[1],many[2],many[3]};
+        assert(standbys(limited,3,many[0],proofs,1,at,pool)==1 && pool[0]==limited+1);
+        assert(standbys(limited,5,many[0],proofs,1,at,pool)==3 && pool[0]==limited+3);
+        assert(pool[1]==limited+1 && pool[2]==limited+4);
+        assert(!standbys(limited,5,many[0],proofs,1,at+7201,pool));
+        struct reserve_round round={.marks="--f----",.wins="0002001"};
+        assert(reserve_pick(&round,many,7,0,many[0],proofs,at,NULL,0,false)==6);
+        round.lost=many[3].url;
+        assert(reserve_pick(&round,many,7,0,many[0],proofs,at,NULL,0,false)==3);
+        round.lost=NULL;
+        round.marks[2]='-';
+        assert(reserve_pick(&round,many,7,0,many[0],proofs,at,NULL,0,false)==3);
+        J *ranking=json_object_new_object();
+        struct ai_probe healthy={.dns_ok=1,.tls_ok=1,.services={AI_CONFIRMED}};
+        for (size_t k=0;k<7;k++) {
+            strcpy(healthy.targets[AI_CHATGPT_WEB][0],k==4 ? "1.0.0.1" : "1.1.1.1");
+            save_probe(ranking,many[k].url,&healthy,1,true,at);
+        }
+        assert(standbys(many,7,many[0],ranking,1,at,pool)==3 && pool[0]==many+4);
+        save_probe(ranking,many[2].url,&healthy,1,false,at);
+        save_probe(ranking,many[2].url,&healthy,1,true,at);
+        assert(standbys(many,7,many[0],ranking,1,at,pool)==3 && pool[1]!=many+2);
+        for (unsigned k=0;k<12;k++) save_probe(ranking,many[2].url,&healthy,1,true,at);
+        assert(!strcmp(m_str(m_get(ranking,reserve),"recent_checks"),"000000000000"));
+        assert(m_int(m_get(ranking,reserve),"stability")==100);
+        json_object_put(ranking);
+        J *claude_proofs=json_object_new_object();
+        struct ai_probe trial={.dns_ok=1,.tls_ok=1,.first_exchange_ms=200};
+        trial.services[1]=AI_CLAUDE_BROWSER;
+        save_probe(claude_proofs,reserve,&trial,2,true,at);
+        assert(standbys(many,7,many[0],claude_proofs,2,at,pool)==1);
+        assert(!standbys(many,7,many[0],claude_proofs,6,at,pool));
+        trial.services[1]=AI_CONFIRMED;
+        save_probe(claude_proofs,many[4].url,&trial,2,true,at-20);
+        assert(standbys(many,7,many[0],claude_proofs,2,at,pool)==2);
+        assert(pool[0]==many+4 && pool[1]==many+2);
+        trial.services[1]=AI_CF_CHALLENGE;
+        save_probe(claude_proofs,reserve,&trial,2,false,at);
+        assert(standbys(many,7,many[0],claude_proofs,2,at,pool)==1);
+        json_object_put(claude_proofs);
         assert(standbys(many,7,many[0],proofs,1,at,pool)==3);
         assert(pool[0]==many+2 && pool[1]==many+4 && pool[2]==many+5);
         assert(!standbys(many,7,many[0],proofs,2,at,pool));
@@ -868,9 +1152,9 @@ int main(int argc,char **argv) {
     for (size_t i = 0; i < sizeof(grok_results) / sizeof(*grok_results); i++) {
         enum evidence proof = grok_results[i];
         grok_evidence = proof;
-        assert(candidate_score(&m, full, 40, &boot, wire, &grok, NULL, false) == (proof == AI_CONFIRMED));
+        assert(candidate_score(&m, full, 40, &boot, wire, &grok, NULL, false, NULL) == (proof == AI_CONFIRMED));
         assert(grok.services[3] == (enum evidence)proof);
-        assert(candidate_score(&m, full, 41, &boot, wire, &grok, NULL, false) == (proof == AI_CONFIRMED));
+        assert(candidate_score(&m, full, 41, &boot, wire, &grok, NULL, false, NULL) == (proof == AI_CONFIRMED));
         assert(grok.services[0] == AI_CONFIRMED);
     }
     grok_evidence = AI_CONFIRMED;
@@ -927,6 +1211,21 @@ int main(int argc,char **argv) {
         json_object_put(result);
     }
     assert(fetched == 4);
+    int held = catalog_lock(&m, AI_CATALOG);
+    assert(held >= 0);
+    assert(!m_ai_catalog_status(&m, true));
+    J *cached = m_ai_catalog_status(&m, false);
+    assert(cached && !m_bool(cached, "builtin") && fetched == 4);
+    json_object_put(cached);
+    close(held);
+    /* A directory in place of the cache forces the atomic rename to fail, even as root. */
+    char target[4096], backup[4096];
+    m_path(&m, target, AI_CATALOG);
+    m_path(&m, backup, AI_CATALOG ".bak");
+    assert(!rename(target, backup) && !mkdir(target, 0700));
+    fetched = 0;
+    assert(!m_ai_catalog_status(&m, true) && fetched == 1);
+    assert(!rmdir(target) && !rename(backup, target));
     m.config = m_json_parse("{\"hosts_enabled\":true,\"groups\":["
         "{\"id\":\"ai\",\"enabled\":true,\"ai_dns\":true}],"
         "\"rule_groups\":{\"chatgpt.com\":\"ai\",\"*.claude.ai\":\"ai\",\"gemini.google.com\":\"ai\"}}");
@@ -939,8 +1238,15 @@ int main(int argc,char **argv) {
     m.ai_checked_ms[7] = 0;
     signal_ms = fake_now();
     expect_sample = true;
+    unstable=true;
     m_ai_tick(&m);
     assert(scans == 2 && reloads == 1);
+    J *live_status=m_ai_status(&m);
+    assert(!strcmp(m_str(m_get(live_status,"ai"),"phase"),"degraded"));
+    assert(m_int(m_get(live_status,"ai"),"stability")==98);
+    assert(m_int(m_get(m_get(live_status,"ai"),"probe"),"stability")==100);
+    json_object_put(live_status);
+    unstable=false;
     expect_sample = false;
     J *scheduled = read_small(&m, AI_STATE);
     m_num(m_get(scheduled, "7"), "next", 0);
@@ -954,6 +1260,7 @@ int main(int argc,char **argv) {
     assert(scans == 3 && reloads == 1);
     signal_ms=0;
     wake_ms=fake_now();
+    no_spare=true;
     m.ai_checked_ms[7]=wake_ms-14999;
     m_ai_tick(&m);
     assert(scans==3);
@@ -961,11 +1268,24 @@ int main(int argc,char **argv) {
     m_ai_tick(&m);
     m_ai_tick(&m);
     assert(scans==4 && reloads==1);
+    no_spare=false;
     J *status = m_ai_status(&m);
     assert(m_int(m_get(m_get(status,"ai"),"statistics"),"wake_ms")==60000);
     wake_ms=0;
     assert(!strcmp(m_str(m_get(status, "ai"), "phase"), "ready"));
     json_object_put(status);
+    for (unsigned round=0;round<2;round++) {
+        partial_pool=true;
+        unstable=slow_transport=round==1;
+        scheduled=read_small(&m,AI_STATE);
+        m_num(m_get(scheduled,"7"),"next",0);
+        assert(!m_json_save(state_path,scheduled));
+        json_object_put(scheduled);
+        unsigned before=scans;
+        m_ai_tick(&m);
+        assert(scans==before+1);
+        unstable=slow_transport=partial_pool=false;
+    }
     for (int attempt=1;attempt<=3;attempt++) {
         scheduled=read_small(&m,AI_STATE);
         J *last=m_get(scheduled,"7");
@@ -990,7 +1310,7 @@ int main(int argc,char **argv) {
         json_object_put(status);
     }
     scan_failure=0;
-    assert(scans==7 && reloads==1);
+    assert(scans==9 && reloads==1);
     json_object_put(m.config);
     m.config = m_json_parse("{\"hosts_enabled\":false,\"groups\":["
         "{\"id\":\"mixed\",\"enabled\":true,\"ai_dns\":true,\"ai_transport\":\"dot\"}],"
@@ -1001,7 +1321,7 @@ int main(int argc,char **argv) {
     dns_ai_profiles_add(&profiles, 79);
     assert(m_ai_apply_ready(&m, profiles));
     m_ai_tick(&m);
-    assert(scans == 8 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
+    assert(scans == 10 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
     J *stored = read_small(&m, AI_STATE);
     assert(!strcmp(m_str(m_get(stored, "7"), "url"), full) &&
            !strcmp(m_str(m_get(stored, "79"), "url"), grok_url));

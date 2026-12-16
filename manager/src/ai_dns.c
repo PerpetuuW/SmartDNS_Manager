@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "manager.h"
+#include <signal.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,25 +7,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#define AI_CATALOG_URL "https://raw.githubusercontent.com/shurshick/SmartDNS_Manager/main/manager/dns-ai/providers.json"
-#define AI_STATE "active.hosts.dns-ai.json"
-#define AI_CATALOG "dns-ai-catalog.json"
-#define AI_MAX_PROVIDERS 32
-#define AI_MAX_ENDPOINTS 8
-#define AI_MAX_CANDIDATES 128
-#define AI_CATALOG_LIMIT (48U << 10)
-#define AI_PROBE_MS 3500U
-#define AI_GROK_PROBE_MS 6000U
-#define AI_CLAUDE_GEMINI_PROBE_MS 10000U
-#define AI_SCAN_SECONDS 120U
-#define AI_HEALTH_SECONDS 300
-#define AI_RETRY_SECONDS 15
-#define AI_SEARCH_SECONDS 45
-#define AI_ALTERNATIVE_SECONDS 1800
-#define AI_RECENT_SUCCESS_SECONDS 7200
-extern const unsigned char smartdns_ai_catalog[];
-extern const size_t smartdns_ai_catalog_size;
+#include "ai_internal.h"
 
 static unsigned domain_profile(const char *domain) {
   if (*domain == '*' && domain[1] != '.') domain++;
@@ -101,38 +83,6 @@ J *m_ai_group_profiles(J *config) {
   return result;
 }
 
-static const char *const ai_transports[] = {"auto", "doh3", "doh", "doq", "dot"};
-int m_ai_transport(const char *name) {
-  if (!*name) return 0;
-  for (unsigned i = 0; i < sizeof(ai_transports) / sizeof(*ai_transports); i++)
-    if (!strcmp(name, ai_transports[i])) return (int)i;
-  return -1;
-}
-
-static unsigned endpoint_transport(const char *url) {
-  if (!strncmp(url, "h3://", 5)) return 1;
-  if (!strncmp(url, "https://", 8)) return 2;
-  if (!strncmp(url, "quic://", 7)) return 3;
-  if (!strncmp(url, "tls://", 6)) return 4;
-  return 0;
-}
-
-bool m_ai_url(const char *url) {
-  if (!endpoint_transport(url) || strlen(url) > 250 || strpbrk(url, "@#?\\"))
-    return false;
-  struct upstream server;
-  if (upstream_init(&server, url))
-    return false;
-  uint8_t address[16];
-  bool valid = strchr(server.host, '.') && server.host[strlen(server.host) - 1] != '.' &&
-               strspn(server.host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") ==
-                   strlen(server.host) &&
-               inet_pton(AF_INET, server.host, address) != 1 && m_domain(server.host);
-  upstream_free(&server);
-  return valid;
-}
-
-/* Only a completed selection with no replacement confirms a service failure. */
 bool m_ai_service_failed(J *row) {
   if (m_bool(row, "confirmed_failure")) return true;
   return !strcmp(m_str(row, "phase"), "unavailable") &&
@@ -145,939 +95,6 @@ bool m_ai_route(const char *url, unsigned profile) {
          (!dns_ai_transport(profile) || endpoint_transport(url) == dns_ai_transport(profile));
 }
 
-static bool endpoint_key(const char *url, char key[352]) {
-  struct upstream server;
-  if (!m_ai_url(url) || upstream_init(&server, url)) return false;
-  for (char *p = server.host; *p; p++)
-    if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 'a' - 'A');
-  int n = snprintf(key, 352, "%u:%s:%ld", (unsigned)server.protocol, server.host,
-                   strtol(server.port, NULL, 10));
-  bool fits = n >= 0 && (size_t)n + strlen(server.path) < 352;
-  if (fits) strcpy(key + n, server.path);
-  upstream_free(&server);
-  return fits;
-}
-
-static int catalog_lock(struct manager *m, const char *name) {
-  char file[128], path[4096];
-  snprintf(file, sizeof(file), "%.100s.lock", name);
-  m_path(m, path, file);
-  int fd = open(path, O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
-  if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) {
-    close(fd);
-    return -1;
-  }
-  return fd;
-}
-
-static J *read_small(struct manager *m, const char *name) {
-  char path[4096];
-  m_path(m, path, name);
-  size_t size;
-  char *data = m_read(path, DNS_AI_STATE_LIMIT, &size);
-  J *result = data && !memchr(data, 0, size) ? m_json_parse(data) : NULL;
-  free(data);
-  return result;
-}
-
-static bool validate_catalog(J *catalog, bool unique) {
-  J *providers = m_get(catalog, "providers");
-  int64_t schema = m_int(catalog, "schema");
-  if (!json_object_is_type(m_get(catalog, "schema"), json_type_int) ||
-      (schema != 1 && schema != 2) || !json_object_is_type(providers, json_type_array))
-    return false;
-  size_t count = json_object_array_length(providers), total = 0;
-  if (!count || count > AI_MAX_PROVIDERS)
-    return false;
-  J *seen = json_object_new_object();
-  bool valid = seen != NULL;
-  for (size_t i = 0; valid && i < count; i++) {
-    J *provider = json_object_array_get_idx(providers, i);
-    const char *id = m_str(provider, "id"), *name = m_str(provider, "name");
-    valid = m_id(id) && *name && strlen(name) <= 80 && !m_get(seen, id);
-    if (!valid) break;
-    m_flag(seen, id, true);
-    J *endpoints = m_get(provider, "endpoints"), *enabled = m_get(provider, "enabled");
-    if (schema == 2 && (!json_object_is_type(endpoints, json_type_array) ||
-        (enabled && !json_object_is_type(enabled, json_type_boolean)))) {
-      valid = false;
-      break;
-    }
-    size_t n = schema == 2 ? json_object_array_length(endpoints) : 1;
-    if (!n || n > AI_MAX_ENDPOINTS) valid = false;
-    for (size_t j = 0; valid && j < n; j++) {
-      J *entry = schema == 2 ? json_object_array_get_idx(endpoints, j) : provider;
-      const char *url = m_str(entry, "url"), *status = m_str(entry, "status");
-      if ((size_t)json_object_get_string_len(m_get(entry, "url")) != strlen(url)) {
-        valid = false;
-        break;
-      }
-      unsigned protocol = endpoint_transport(url);
-      if (schema == 2)
-        valid = protocol && !strcmp(ai_transports[protocol], m_str(entry, "protocol")) &&
-                (!*status || !strcmp(status, "confirmed") || !strcmp(status, "experimental") ||
-                 !strcmp(status, "unavailable") || !strcmp(status, "retired"));
-      else {
-        struct upstream server;
-        valid = !m_source_url(url, &server);
-        if (valid) {
-          valid = !strcmp(server.path, "/dns-query");
-          upstream_free(&server);
-        }
-      }
-      char key[352];
-      valid = valid && ++total <= AI_MAX_CANDIDATES && endpoint_key(url, key) &&
-              (!unique || !m_get(seen, key));
-      if (valid && unique) m_flag(seen, key, true);
-    }
-  }
-  if (seen) json_object_put(seen);
-  return valid;
-}
-
-static bool catalog_valid(J *catalog) { return validate_catalog(catalog, true); }
-
-static J *builtin_catalog(void) {
-  if (smartdns_ai_catalog_size > AI_CATALOG_LIMIT)
-    return NULL;
-  char *data = malloc(smartdns_ai_catalog_size + 1);
-  if (!data) return NULL;
-  memcpy(data, smartdns_ai_catalog, smartdns_ai_catalog_size);
-  data[smartdns_ai_catalog_size] = 0;
-  J *catalog = m_json_parse(data);
-  free(data);
-  if (catalog_valid(catalog)) return catalog;
-  if (catalog) json_object_put(catalog);
-  return NULL;
-}
-
-static J *catalog_load(struct manager *m, bool refresh, bool force) {
-  int lock = refresh ? catalog_lock(m, AI_CATALOG) : -1;
-  J *cache = read_small(m, AI_CATALOG);
-  J *catalog = m_get(cache, "catalog");
-  if (!catalog_valid(catalog)) catalog = NULL;
-  int64_t now = time(NULL), checked = m_int(cache, "checked");
-  if (lock >= 0 && (force || checked <= 0 || checked > now || now - checked >= 6 * 3600)) {
-    struct buffer body = {0};
-    int status = 0;
-    J *meta = NULL, *remote = NULL;
-    J *previous = catalog ? m_get(cache, "http") : NULL;
-    int failed = m_fetch_dns_list(m, AI_CATALOG_URL, previous, false, &body, &meta, &status);
-    if (!failed && status == 200 && body.data && body.size <= AI_CATALOG_LIMIT &&
-        !memchr(body.data, 0, body.size))
-      remote = m_json_parse(body.data);
-    free(body.data);
-    if (!json_object_is_type(cache, json_type_object)) {
-      if (cache) json_object_put(cache);
-      cache = json_object_new_object();
-    }
-    const char *message = "";
-    if (catalog_valid(remote)) {
-      m_add(cache, "catalog", remote);
-      catalog = remote;
-      remote = NULL;
-      if (meta) {
-        m_add(cache, "http", meta);
-        meta = NULL;
-      }
-    } else if (failed)
-      message = "Ошибка загрузки каталога";
-    else if (status != 304 || !catalog)
-      message = "GitHub вернул некорректный каталог";
-    if (remote) json_object_put(remote);
-    if (meta) json_object_put(meta);
-    if (!*message) json_timestamp(cache, "updated", now);
-    m_text(cache, "error", message);
-    m_num(cache, "checked", now);
-    char path[4096];
-    m_path(m, path, AI_CATALOG);
-    m_json_save(path, cache);
-  }
-  if (lock >= 0) close(lock);
-  if (catalog) json_object_get(catalog);
-  if (cache) json_object_put(cache);
-  return catalog ? catalog : builtin_catalog();
-}
-
-J *m_ai_catalog_status(struct manager *m, bool refresh) {
-  J *catalog = catalog_load(m, refresh, refresh);
-  J *cache = read_small(m, AI_CATALOG), *result = json_object_new_object();
-  m_add(result, "catalog", catalog);
-  m_flag(result, "builtin", !catalog_valid(m_get(cache, "catalog")));
-  m_text(result, "updated", m_str(cache, "updated"));
-  m_text(result, "error", m_str(cache, "error"));
-  if (cache) json_object_put(cache);
-  return result;
-}
-
-
-enum evidence { AI_FAILED, AI_UNKNOWN, AI_CF_CHALLENGE, AI_CONFIRMED, AI_BLOCKED, AI_CLAUDE_BROWSER };
-enum check_kind { AI_TRACE, AI_CLAUDE_TRACE, AI_GOOGLE_API, AI_GROK_APP, AI_CHATGPT_WEB, AI_CLAUDE_WEB, AI_GEMINI_WEB, AI_GROK_WEB };
-static const struct {
-  const char *id, *web_host, *probe_host, *probe_path, *web_path;
-  enum check_kind check, web_check;
-  unsigned probe_ms;
-} ai_services[DNS_AI_SERVICE_COUNT] = {
-    {"chatgpt", "chatgpt.com", "chatgpt.com", "/cdn-cgi/trace", "/", AI_TRACE, AI_CHATGPT_WEB, AI_PROBE_MS},
-    {"claude", "claude.ai", "claude.ai", "/cdn-cgi/trace", "/login", AI_CLAUDE_TRACE, AI_CLAUDE_WEB, AI_CLAUDE_GEMINI_PROBE_MS},
-    {"gemini", "gemini.google.com", "generativelanguage.googleapis.com", "/v1beta/models?key=smartdns-probe",
-     "/app?hl=en", AI_GOOGLE_API, AI_GEMINI_WEB, AI_CLAUDE_GEMINI_PROBE_MS},
-    {"grok", "grok.com", "grok.com", "/rest/app-chat/conversations", "/", AI_GROK_APP, AI_GROK_WEB, AI_GROK_PROBE_MS},
-};
-
-static bool region_error(enum check_kind kind, const char *body) {
-  body += strspn(body, " \t\r\n");
-  if (*body != '{') return false;
-  J *reply = m_json_parse(body);
-  J *error = m_get(reply, "error");
-  bool blocked = kind == AI_CHATGPT_WEB ?
-      !strcmp(m_str(error, "code"), "unsupported_country_region_territory") :
-      !strcmp(m_str(m_get(error, "details"), "error_code"), "region_unavailable");
-  if (reply) json_object_put(reply);
-  return blocked;
-}
-
-static enum evidence app_page(enum check_kind kind, int status, const char *body, bool challenge) {
-  if (challenge) return AI_UNKNOWN;
-  if (status >= 300 && status < 400) {
-    /* The probe returns the Location value without following redirects. */
-    static const char denied[] = "https://claude.com/app-unavailable-in-region";
-    size_t path_len = strcspn(body, "?#");
-    return kind == AI_CLAUDE_WEB && path_len == sizeof(denied) - 1 &&
-           !strncmp(body, denied, path_len) ? AI_BLOCKED : AI_UNKNOWN;
-  }
-  if (status >= 500) return AI_FAILED;
-  if (kind == AI_CHATGPT_WEB) {
-    if (region_error(kind, body) ||
-        strstr(body, ">OpenAI's services are not available in your country"))
-      return AI_BLOCKED;
-    if (status == 200 && strstr(body, "<title>ChatGPT</title>") &&
-        strstr(body, "\"sessionRefreshOrigin\":\"https://chatgpt.com\"") &&
-        strstr(body, "\"provider\":\"openai\"")) return AI_CONFIRMED;
-  } else if (kind == AI_CLAUDE_WEB) {
-    if (region_error(kind, body) ||
-        strstr(body, ">Claude isn't available in your region"))
-      return AI_BLOCKED;
-    if (status == 200 && strstr(body, "<form") && strstr(body, "type=\"email\"") &&
-        (strstr(body, "<title>Claude") || strstr(body, "| Claude</title>")))
-      return AI_CONFIRMED;
-  } else {
-    if (strstr(body, ">This service is not available in your region.<")) return AI_BLOCKED;
-    if (status == 200 && strstr(body, "<title>Grok</title>") &&
-        strstr(body, "rel=\"canonical\" href=\"https://grok.com\"")) return AI_CONFIRMED;
-  }
-  return AI_UNKNOWN;
-}
-
-static enum evidence http_evidence(enum check_kind kind, int status,
-                                   const char *body, bool challenge) {
-  if (challenge && kind == AI_CLAUDE_WEB &&
-      app_page(kind, status, body, false) == AI_BLOCKED) return AI_BLOCKED;
-  if (challenge && (kind == AI_CLAUDE_TRACE || kind == AI_CLAUDE_WEB))
-    return status == 403 ? AI_CF_CHALLENGE : AI_UNKNOWN;
-  if (kind == AI_GEMINI_WEB) {
-    /* Public web bootstrap flag. Unknown layouts cannot confirm access. */
-    if (challenge || status != 200) return AI_UNKNOWN;
-    if (strstr(body, "\\\"45631641\\\":false,") ||
-        strstr(body, "Gemini isn't supported in your country") ||
-        strstr(body, "Gemini пока не поддерживается в вашей стране"))
-      return AI_BLOCKED;
-    return strstr(body, "BardChatUi") && strstr(body, "\\\"45631641\\\":true,")
-        ? AI_CONFIRMED : AI_UNKNOWN;
-  }
-  if (kind == AI_CHATGPT_WEB || kind == AI_CLAUDE_WEB || kind == AI_GROK_WEB)
-    return app_page(kind, status, body, challenge);
-  if (kind == AI_GOOGLE_API) {
-    if (strstr(body, "location is not supported")) return AI_BLOCKED;
-    if (status == 400 && strstr(body, "API_KEY_INVALID")) return AI_CONFIRMED;
-    return status == 403 && challenge ? AI_UNKNOWN : AI_FAILED;
-  }
-  if (kind == AI_GROK_APP) {
-    if (((status == 403 || status == 451) && strstr(body, "not available in your region")) ||
-        (status == 200 && strstr(body, ">This service is not available in your region.<")))
-      return AI_BLOCKED;
-    if (challenge) return AI_UNKNOWN;
-    if (status != 401) return AI_FAILED;
-    J *reply = m_json_parse(body);
-    bool expected = m_int(reply, "code") == 16 &&
-                    strstr(m_str(reply, "message"), "unauthenticated:no-credentials");
-    if (reply) json_object_put(reply);
-    return expected ? AI_CONFIRMED : AI_FAILED;
-  }
-  if (status != 200)
-    return status == 403 && challenge ? AI_UNKNOWN : AI_FAILED;
-  for (const char *line = body; *line;) {
-    size_t n = strcspn(line, "\r\n");
-    if (n == 6 && !strncmp(line, "loc=", 4) &&
-        line[4] >= 'A' && line[4] <= 'Z' &&
-        (line[5] == '1' || (line[5] >= 'A' && line[5] <= 'Z'))) {
-      static const char restricted[][3] = {
-        "RU", "BY", "CN", "HK", "MO", "IR", "KP", "CU", "SY", "T1", "XX"
-      };
-      for (size_t i = 0; i < sizeof(restricted) / sizeof(*restricted); i++)
-        if (!strncmp(line + 4, restricted[i], 2))
-          return AI_BLOCKED;
-      return AI_CONFIRMED;
-    }
-    line += n;
-    line += strspn(line, "\r\n");
-  }
-  return AI_UNKNOWN;
-}
-
-struct ai_candidate { const char *id, *name, *url; };
-enum aaaa_quality { AAAA_UNKNOWN, AAAA_POOR, AAAA_GOOD };
-struct ai_probe {
-  char tls_error[512];
-  uint64_t latency, first_exchange_ms, connect_ms;
-  unsigned reused;
-  bool inconclusive;
-  unsigned dns_ok, errors, timeouts, tls_ok, transport_errors;
-  enum evidence services[DNS_AI_SERVICE_COUNT];
-  enum aaaa_quality gemini_api, gemini_web;
-};
-
-/* upstream_exchange already matched the question and validated record lengths
- * (including SOA RDATA). Follow CNAMEs even when answers are out of order. */
-static enum aaaa_quality gemini_aaaa(const uint8_t *wire, size_t length,
-                                     const struct dns_question *q) {
-  if (dns_u16(wire + 2) & 0x020f) return AAAA_POOR;
-  unsigned answers = dns_u16(wire + 6), authority = dns_u16(wire + 8);
-  unsigned total = answers + authority + dns_u16(wire + 10);
-  char target[DNS_MAX_NAME];
-  strcpy(target, q->name);
-  for (unsigned hop = 0; hop <= answers && hop <= 16; hop++) {
-    char alias[DNS_MAX_NAME] = "";
-    bool address = false, soa = false;
-    size_t pos = q->end;
-    for (unsigned i = 0; i < total; i++) {
-      char owner[DNS_MAX_NAME];
-      if (dns_name(wire, length, &pos, owner) || pos + 10 > length) return AAAA_POOR;
-      unsigned type = dns_u16(wire + pos), cls = dns_u16(wire + pos + 2);
-      unsigned size = dns_u16(wire + pos + 8);
-      if (type == 41 && wire[pos + 4]) return AAAA_POOR; /* extended RCODE */
-      pos += 10;
-      if (pos + size > length) return AAAA_POOR;
-      if (i < answers && cls == 1 && !strcmp(owner, target)) {
-        if (type == 28) {
-          char ip[INET6_ADDRSTRLEN];
-          if (size != 16 || (wire[pos] & 0xe0) != 0x20 ||
-              !inet_ntop(AF_INET6, wire + pos, ip, sizeof(ip)) || !m_public(ip)) return AAAA_POOR;
-          address = true;
-        } else if (type == 5) {
-          size_t end = pos;
-          if (*alias || dns_name(wire, length, &end, alias) || end != pos + size || !*alias)
-            return AAAA_POOR;
-        }
-      } else if (i >= answers && i < answers + authority && type == 6 && cls == 1) {
-        size_t n = strlen(target), zone = strlen(owner);
-        if (!zone || (zone <= n && (zone == n || target[n-zone-1] == '.') &&
-                      !strcmp(target+n-zone, owner))) soa = true;
-      }
-      pos += size;
-    }
-    if (!*alias) return address || soa ? AAAA_GOOD : AAAA_POOR;
-    if (address) return AAAA_POOR;
-    strcpy(target, alias);
-  }
-  return AAAA_POOR;
-}
-
-static enum aaaa_quality gemini_quality(const struct ai_probe *probe) {
-  if (!probe->gemini_web || !probe->gemini_api) return AAAA_UNKNOWN;
-  return probe->gemini_web == AAAA_GOOD && probe->gemini_api == AAAA_GOOD ? AAAA_GOOD : AAAA_POOR;
-}
-
-/* A scan must have time to check both the current route and a replacement,
- * including their optional sample queries, before the worker deadline. */
-static unsigned phase_budget(unsigned services, unsigned i) {
-  unsigned count = 0;
-  for (unsigned bit = 0; bit < DNS_AI_SERVICE_COUNT; bit++)
-    if (services & (1U << bit)) count++;
-  unsigned fair_share = (AI_SCAN_SECONDS * 1000U - 2U * AI_PROBE_MS - 10000U) / (4U * count);
-  return ai_services[i].probe_ms < fair_share ? ai_services[i].probe_ms : fair_share;
-}
-
-static unsigned candidate_budget(unsigned profile) {
-  unsigned budget = 0;
-  unsigned services = dns_ai_services(profile);
-  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
-    if (services & (1U << i)) budget += 2U * phase_budget(services, i);
-  return budget;
-}
-
-static enum evidence probe_service(struct manager *m, const char *domain, const char *path,
-                      enum check_kind kind, struct upstream *server,
-                      const struct bootstrap_servers *boot, uint8_t *wire,
-                      uint64_t end, struct ai_probe *probe, enum aaaa_quality *aaaa) {
-  char url[384];
-  snprintf(url, sizeof(url), "https://%s%s", domain, path);
-  size_t prefix_limit = 0;
-  if (kind == AI_CHATGPT_WEB || kind == AI_GROK_WEB) prefix_limit = 32U << 10;
-  if (kind == AI_CLAUDE_WEB || kind == AI_GEMINI_WEB) prefix_limit = 96U << 10;
-  enum evidence outcomes[2] = {AI_FAILED, AI_FAILED};
-  for (unsigned family = 0; family < 2; family++) {
-    uint16_t type = family ? 28 : 1;
-    size_t width = family ? 16 : 4;
-    uint8_t question[512];
-    size_t length = 0, size = dns_make_question(question, domain, type, 0);
-    uint64_t current = dns_now_ms();
-    if (current >= end)
-      break;
-    uint64_t deadline = family ? end : current + (end - current) / 2;
-    struct dns_question q;
-    int exchange = upstream_exchange(server, boot, NULL, question, size, wire, &length, deadline);
-    if (exchange<0 && server->health.tls_error.stage)
-      tls_failure_text(&server->health.tls_error,probe->tls_error,sizeof(probe->tls_error));
-    if (aaaa && family && exchange == UPSTREAM_DNS_ERROR) *aaaa = AAAA_POOR;
-    if (!probe->dns_ok && !probe->errors) probe->first_exchange_ms = dns_now_ms() - current;
-    if (exchange || dns_question(wire, length, &q)) {
-      probe->errors++;
-      if (exchange < 0) probe->transport_errors++;
-      if (server->health.timed_out || dns_now_ms() >= deadline) probe->timeouts++;
-      continue;
-    }
-    probe->dns_ok++;
-    probe->reused += server->health.reused;
-    probe->connect_ms += server->health.connect_ms;
-    probe->latency += server->health.latency_ms;
-    if (aaaa && family) *aaaa = gemini_aaaa(wire, length, &q);
-    unsigned rcode = dns_u16(wire + 2) & 15;
-    if (rcode) {
-      if (rcode == 2 || rcode == 5) probe->errors++;
-      continue;
-    }
-    size_t pos = q.end;
-    unsigned attempts = 0;
-    for (unsigned i = 0; i < dns_u16(wire + 6) && attempts < 2; i++) {
-      char owner[DNS_MAX_NAME], ip[INET6_ADDRSTRLEN];
-      if (dns_name(wire, length, &pos, owner) || pos + 10 > length)
-        break;
-      unsigned rr = dns_u16(wire + pos), class_id = dns_u16(wire + pos + 2);
-      unsigned bytes = dns_u16(wire + pos + 8);
-      pos += 10;
-      if (pos + bytes > length)
-        break;
-      if (rr == type && class_id == 1 && bytes == width &&
-          inet_ntop(family ? AF_INET6 : AF_INET, wire + pos, ip, sizeof(ip)) &&
-          m_public(ip) && dns_now_ms() < deadline) {
-        attempts++;
-        struct buffer body = {0};
-        int status = 0;
-        bool challenge = false;
-        enum evidence result = AI_FAILED;
-        m->error[0]=0;
-        if (!m_https_probe(m, url, ip, deadline, &body, &status, &challenge, prefix_limit)) {
-          probe->tls_ok++;
-          result = http_evidence(kind, status, body.data ? body.data : "", challenge);
-        } else if (!strncmp(m->error,"OpenSSL ",8)) {
-          snprintf(probe->tls_error,sizeof(probe->tls_error),"HTTPS %.80s: %.410s",domain,m->error);
-        }
-        free(body.data);
-        if (result == AI_FAILED) {
-          probe->errors++;
-          if (dns_now_ms() >= deadline) probe->timeouts++;
-        }
-        if (result == AI_BLOCKED) return AI_BLOCKED;
-        if (result > outcomes[family]) outcomes[family] = result;
-        /* A second address can land in a different region. */
-      }
-      pos += bytes;
-    }
-  }
-  return outcomes[0] > outcomes[1] ? outcomes[0] : outcomes[1];
-}
-
-static bool candidate_score(struct manager *m, const char *url, unsigned profile,
-                            const struct bootstrap_servers *boot, uint8_t *wire,
-                            struct ai_probe *probe, const struct dns_question *sample,
-                            bool current) {
-  struct upstream server;
-  memset(probe, 0, sizeof(*probe));
-  if (!m_ai_route(url, profile) || upstream_init(&server, url))
-    return false;
-  server.public_only = true;
-  server.short_idle = true;
-  bool valid = true;
-  unsigned services = dns_ai_services(profile);
-  uint64_t end = dns_now_ms() + candidate_budget(profile);
-  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT && dns_now_ms() < end; i++) {
-    if (!(services & (1U << i))) continue;
-    uint64_t deadline = dns_now_ms() + phase_budget(services, i);
-    if (deadline > end) deadline = end;
-    bool gemini = ai_services[i].check == AI_GOOGLE_API;
-    enum evidence proof = probe_service(m, ai_services[i].probe_host, ai_services[i].probe_path,
-                                       ai_services[i].check, &server, boot, wire, deadline, probe,
-                                       gemini ? &probe->gemini_api : NULL);
-    if (proof == AI_CONFIRMED) {
-      deadline = dns_now_ms() + phase_budget(services, i);
-      if (deadline > end) deadline = end;
-      proof = probe_service(m, ai_services[i].web_host, ai_services[i].web_path,
-                            ai_services[i].web_check, &server, boot, wire, deadline, probe,
-                            gemini ? &probe->gemini_web : NULL);
-      if (ai_services[i].check == AI_CLAUDE_TRACE && proof == AI_CF_CHALLENGE)
-        proof = AI_CLAUDE_BROWSER;
-    }
-    if (proof == AI_UNKNOWN || proof == AI_CF_CHALLENGE) probe->inconclusive = true;
-    probe->services[i] = proof;
-  }
-  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
-    if ((services & (1U << i)) && probe->services[i] != AI_CONFIRMED &&
-        probe->services[i] != AI_CLAUDE_BROWSER) valid = false;
-  if (valid && sample) {
-    /* Candidates must pass a cold start. On the active route the engine
-     * reuses the established session, including after a health probe. */
-    if (!current) upstream_disconnect(&server);
-    uint8_t q[512];
-    size_t n = dns_make_question(q, sample->name, sample->type, 0), length = 0;
-    uint64_t deadline = dns_now_ms() + AI_RECOVERY_CLIENT_MS;
-    int exchange = n ? upstream_exchange(&server, boot, NULL, q, n, wire, &length, deadline) : -1;
-    if (exchange<0 && server.health.tls_error.stage)
-      tls_failure_text(&server.health.tls_error,probe->tls_error,sizeof(probe->tls_error));
-    if (exchange < 0 && (server.health.timed_out || dns_now_ms() >= deadline)) probe->timeouts++;
-    valid = !exchange && length >= 12;
-    if (valid) {
-      unsigned rcode = dns_u16(wire + 2) & 15;
-      valid = rcode == 0 || (current && rcode == 3);
-    }
-    if (!valid) probe->errors++;
-  }
-  upstream_free(&server);
-  return valid;
-}
-
-static size_t catalog_candidates(J *catalog, struct ai_candidate list[AI_MAX_CANDIDATES]) {
-  J *providers = m_get(catalog, "providers");
-  bool legacy = m_int(catalog, "schema") == 1;
-  size_t count = 0;
-  for (size_t i = 0; providers && i < json_object_array_length(providers); i++) {
-    J *provider = json_object_array_get_idx(providers, i);
-    if (m_get(provider, "enabled") && !m_bool(provider, "enabled")) continue;
-    J *endpoints = m_get(provider, "endpoints");
-    size_t n = legacy ? 1 : json_object_array_length(endpoints);
-    for (size_t j = 0; j < n && count < AI_MAX_CANDIDATES; j++) {
-      J *endpoint = legacy ? provider : json_object_array_get_idx(endpoints, j);
-      if (!strcmp(m_str(endpoint, "status"), "retired")) continue;
-      list[count++] = (struct ai_candidate){m_str(provider, "id"), m_str(provider, "name"),
-                                            m_str(endpoint, "url")};
-    }
-  }
-  return count;
-}
-
-static void subscription_filename(const char *id, char name[80]) {
-  snprintf(name, 80, "dns-subscription-%.48s.json", id);
-}
-
-static J *subscription_cache(struct manager *m, J *source) {
-  char name[80];
-  subscription_filename(m_str(source, "id"), name);
-  J *cache = read_small(m, name);
-  if (cache && strcmp(m_str(cache, "url"), m_str(source, "url"))) {
-    json_object_put(cache);
-    return NULL;
-  }
-  return cache;
-}
-
-static J *find_subscription(struct manager *m, const char *id) {
-  J *sources = m_get(m->config, "dns_subscriptions");
-  if (!m_id(id) || !json_object_is_type(sources, json_type_array)) return NULL;
-  for (size_t i = 0; i < json_object_array_length(sources); i++) {
-    J *source = json_object_array_get_idx(sources, i);
-    if (!strcmp(m_str(source, "id"), id)) return source;
-  }
-  return NULL;
-}
-
-static bool append_subscription_url(J *urls, J *seen, const char *url, J *counts) {
-  m_num(counts, "received", m_int(counts, "received") + 1);
-  char key[352];
-  if (!endpoint_key(url, key)) return true;
-  if (m_get(seen, key)) {
-    m_num(counts, "duplicates", m_int(counts, "duplicates") + 1);
-    return true;
-  }
-  if (json_object_array_length(urls) >= AI_MAX_CANDIDATES) return false;
-  m_flag(seen, key, true);
-  json_object_array_add(urls, json_object_new_string(url));
-  return true;
-}
-
-static J *parse_subscription(char *data, J *counts) {
-  if (!strncmp(data, "\xef\xbb\xbf", 3)) data += 3;
-  data += strspn(data, " \t\r\n");
-  J *urls = json_object_new_array(), *seen = json_object_new_object();
-  bool valid = true;
-  if (*data == '{') {
-    J *catalog = m_json_parse(data);
-    valid = validate_catalog(catalog, false);
-    if (valid) {
-      struct ai_candidate candidates[AI_MAX_CANDIDATES];
-      size_t count = catalog_candidates(catalog, candidates);
-      for (size_t i = 0; i < count && valid; i++)
-        valid = append_subscription_url(urls, seen, candidates[i].url, counts);
-    }
-    if (catalog) json_object_put(catalog);
-  } else {
-    char *saved = NULL;
-    for (char *line = strtok_r(data, "\n", &saved); line && valid; line = strtok_r(NULL, "\n", &saved)) {
-      line += strspn(line, " \t\r");
-      size_t n = strlen(line);
-      while (n && strchr(" \t\r", line[n - 1])) line[--n] = 0;
-      if (*line && *line != '#') valid = append_subscription_url(urls, seen, line, counts);
-    }
-  }
-  json_object_put(seen);
-  if (valid && json_object_array_length(urls)) return urls;
-  json_object_put(urls);
-  return NULL;
-}
-
-static J *refresh_subscription(struct manager *m, J *source) {
-  const char *url = m_str(source, "url");
-  char name[80], path[4096];
-  subscription_filename(m_str(source, "id"), name);
-  int lock = catalog_lock(m, name);
-  if (lock < 0) {
-    m_error(m, "Подписка уже обновляется");
-    return NULL;
-  }
-  J *cache = subscription_cache(m, source);
-  if (!cache) cache = json_object_new_object();
-  struct buffer body = {0};
-  int code = 0;
-  J *meta = NULL, *entries = NULL, *counts = json_object_new_object();
-  int failed = m_fetch_dns_list(m, url, m_get(cache, "http"), false, &body, &meta, &code);
-  if (!failed && code == 200 && body.data && body.size <= AI_CATALOG_LIMIT && !memchr(body.data, 0, body.size))
-    entries = parse_subscription(body.data, counts);
-  free(body.data);
-  const char *message = "";
-  if (entries) {
-    m_num(cache, "received", m_int(counts, "received"));
-    m_num(cache, "duplicates", m_int(counts, "duplicates"));
-    m_num(cache, "valid", (int64_t)json_object_array_length(entries));
-    m_add(cache, "endpoints", entries);
-    m_add(cache, "http", meta);
-    meta = NULL;
-  } else if (failed)
-    message = m->error;
-  else if (code != 304 || !m_get(cache, "endpoints"))
-    message = "В подписке нет корректных DNS-адресов или превышен лимит";
-  json_object_put(counts);
-  if (meta) json_object_put(meta);
-  if (!*message) json_timestamp(cache, "updated", time(NULL));
-  json_timestamp(cache, "checked", time(NULL));
-  m_text(cache, "error", message);
-  m_text(cache, "url", url);
-  m_path(m, path, name);
-  if (m_json_save(path, cache)) m_text(cache, "error", "Не удалось записать кэш подписки");
-  close(lock);
-  return cache;
-}
-
-J *m_dns_subscription_status(struct manager *m, const char *id, bool refresh) {
-  if (*id || refresh) {
-    J *source = find_subscription(m, id);
-    if (!source) {
-      m_error(m, "DNS-подписка не найдена");
-      return NULL;
-    }
-    J *result = refresh ? refresh_subscription(m, source) : subscription_cache(m, source);
-    if (!result && !refresh) result = json_object_new_object();
-    return result;
-  }
-  J *sources = m_get(m->config, "dns_subscriptions"), *result = json_object_new_object();
-  for (size_t i = 0; sources && i < json_object_array_length(sources); i++) {
-    J *source = json_object_array_get_idx(sources, i), *cache = subscription_cache(m, source);
-    if (!cache) continue;
-    json_object_object_del(cache, "endpoints");
-    json_object_object_del(cache, "http");
-    m_add(result, m_str(source, "id"), cache);
-  }
-  return result;
-}
-
-void m_dns_catalog_tick(struct manager *m) {
-  char id[49] = "";
-  pthread_mutex_lock(&m->lock);
-  J *sources = m_get(m->config, "dns_subscriptions");
-  time_t now = time(NULL), oldest = now;
-  char config_path[4096];
-  struct stat config_stat = {0};
-  m_path(m, config_path, "config.json");
-  (void)stat(config_path, &config_stat);
-  for (size_t i = 0; sources && i < json_object_array_length(sources); i++) {
-    J *source = json_object_array_get_idx(sources, i);
-    if (!m_bool(source, "enabled")) continue;
-    char name[80], path[4096];
-    struct stat st;
-    subscription_filename(m_str(source, "id"), name);
-    m_path(m, path, name);
-    time_t updated = !stat(path, &st) && st.st_mtime <= now ? st.st_mtime : 0;
-    if (updated && updated <= config_stat.st_mtime) {
-      J *cache = subscription_cache(m, source);
-      if (!cache) updated = 0;
-      if (cache) json_object_put(cache);
-    }
-    if (updated < oldest && now - updated >= m_int(source, "interval_minutes") * 60) {
-      oldest = updated;
-      snprintf(id, sizeof(id), "%s", m_str(source, "id"));
-    }
-  }
-  if (!*id) {
-    char path[4096];
-    struct stat st;
-    m_path(m, path, AI_CATALOG);
-    if (stat(path, &st) || st.st_mtime > now || now - st.st_mtime >= 6 * 3600)
-      strcpy(id, "@catalog");
-  }
-  pthread_mutex_unlock(&m->lock);
-  if (*id && !m->stop) {
-    char *args[] = {"/proc/self/exe", "dns-catalog-refresh", m->dir, id, NULL};
-    struct buffer output = {0};
-    (void)m_exec(args[0], args, &output, 12);
-    free(output.data);
-  }
-}
-
-int m_dns_catalog_probe_main(int argc, char **argv) {
-  struct upstream server;
-  if (argc != 3 || !m_ai_url(argv[2]) || upstream_init(&server, argv[2])) return 2;
-  server.public_only = true;
-  const char *resolvers[] = {"1.1.1.1", "8.8.8.8", "[2606:4700:4700::1111]:53"};
-  struct bootstrap_servers bootstrap = {resolvers, 3};
-  uint8_t question[512], *answer = malloc(DNS_MAX_PACKET);
-  size_t query_length = dns_make_question(question, "example.com", 1, 0), answer_length = 0;
-  int result = !answer || transport_init(NULL) ||
-      upstream_exchange(&server, &bootstrap, NULL, question, query_length, answer, &answer_length,
-                        dns_now_ms() + 4500);
-  if (!result && !m_recovery_answer(answer, answer_length)) result = 1;
-  upstream_free(&server);
-  transport_cleanup();
-  free(answer);
-  return result ? 1 : 0;
-}
-
-int m_dns_catalog_main(int argc, char **argv) {
-  if (argc != 4) return 2;
-  struct manager *m = calloc(1, sizeof(*m));
-  if (!m) return 1;
-  snprintf(m->dir, sizeof(m->dir), "%s", argv[2]);
-  J *result = NULL;
-  if (!strcmp(argv[3], "@catalog"))
-    result = catalog_load(m, true, false);
-  else {
-    char path[4096];
-    m_path(m, path, "config.json");
-    m->config = m_json_file(path);
-    J *source = find_subscription(m, argv[3]);
-    if (source && m_bool(source, "enabled")) result = refresh_subscription(m, source);
-    if (m->config) json_object_put(m->config);
-  }
-  int status = result ? 0 : 1;
-  if (result) json_object_put(result);
-  free(m);
-  transport_cleanup();
-  return status;
-}
-
-
-static char probe_failure(const struct ai_probe *probe) {
-  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
-    if (probe->services[i] == AI_BLOCKED) return 'r';
-  if (probe->inconclusive) return 'u';
-  return probe->timeouts ? 't' : 'f';
-}
-
-static int64_t proof_until(J *, unsigned, time_t);
-
-static uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
-                           unsigned profile, bool ok, time_t now) {
-  static const char *const evidence[] = {"failed", "unknown", "cloudflare_challenge", "confirmed", "blocked", "browser_check"};
-  J *previous = m_get(history, url), *row = json_object_new_object();
-  unsigned consecutive = ok ? 0 : (unsigned)m_int(previous, "consecutive") + 1U;
-  if (consecutive > 6) consecutive = 6;
-  int64_t successes = m_int(previous, "successes"), failures = m_int(previous, "failures");
-  if (successes + failures >= 32) { successes /= 2; failures /= 2; }
-  successes += ok;
-  failures += !ok;
-  uint64_t latency = probe->dns_ok ? probe->latency / probe->dns_ok : 0;
-  m_num(row, "successes", successes);
-  m_num(row, "failures", failures);
-  m_num(row, "consecutive", consecutive);
-  unsigned backoff = consecutive >= 4 ? 1800U : consecutive >= 2 ? 300U : 60U;
-  if (!ok && probe_failure(probe) == 'r') backoff = 1920U;
-  m_num(row, "until", ok ? 0 : now + backoff);
-  m_num(row, "at", now);
-  m_num(row, "latency_ms", (int64_t)latency);
-  m_num(row, "first_exchange_ms", (int64_t)probe->first_exchange_ms);
-  m_num(row, "connect_ms", (int64_t)probe->connect_ms);
-  m_num(row, "reused", probe->reused);
-  m_num(row, "dns_replies", probe->dns_ok);
-  m_num(row, "errors", probe->errors);
-  m_num(row, "timeouts", probe->timeouts);
-  if (!ok && *probe->tls_error) {
-    m_text(row,"tls_error",probe->tls_error);
-    if (strcmp(m_str(previous,"tls_error"),probe->tls_error)) {
-      struct upstream server;
-      if (!upstream_init(&server,url)) {
-        fprintf(stderr,"SmartDNS DNS-AI probe profile=%u host=%s port=%s: %s\n",
-                profile,server.host,server.port,probe->tls_error);
-        upstream_free(&server);
-      }
-    }
-  }
-  if (dns_ai_services(profile) & DNS_AI_GEMINI) {
-    static const char *const quality[] = {"unknown", "poor", "good"};
-    m_text(row, "gemini_aaaa", quality[gemini_quality(probe)]);
-  }
-  m_flag(row, "encrypted_dns_ok", probe->dns_ok != 0);
-  m_flag(row, "service_tls_ok", probe->tls_ok != 0);
-  J *proof = json_object_new_object();
-  for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
-    if (dns_ai_services(profile) & (1U << i)) m_text(proof, ai_services[i].id, evidence[probe->services[i]]);
-  m_add(row, "services", proof);
-  /* Keep the last independent proof through a single transport-only
-   * timeout. Never extend its timestamp or keep chains of old snapshots. */
-  if (!ok && consecutive==1 && probe->timeouts && !probe->dns_ok &&
-      probe->errors==probe->timeouts && probe->transport_errors==probe->errors &&
-      !probe->inconclusive && probe_failure(probe)=='t' &&
-      proof_until(previous,profile,now)>now)
-    m_add(row,"prior_proof",json_object_get(previous));
-  if (!previous && json_object_object_length(history) >= 8) {
-    const char *oldest = NULL;
-    int64_t timestamp = INT64_MAX;
-    /* Failed catalog probes must not push recent standbys out of the
-     * bounded history. Within each class remove the oldest record first. */
-    bool keep=false;
-    json_object_object_foreach(history, key, value) {
-      bool confirmed=proof_until(value,profile,now)>now;
-      int64_t at=m_int(value,"at");
-      if (!oldest || (keep && !confirmed) || (keep==confirmed && at<timestamp)) {
-        timestamp=at;
-        oldest=key;
-        keep=confirmed;
-      }
-    }
-    if (oldest) json_object_object_del(history, oldest);
-  }
-  m_add(history, url, row);
-  return latency + probe->connect_ms / 4U + probe->errors * 100U +
-         (probe->dns_ok - probe->reused) * 2U +
-         (uint64_t)(500 * failures / (successes + failures));
-}
-
-static bool recent_success(J *probe, time_t now) {
-  int64_t at = m_int(probe, "at");
-  return m_int(probe, "successes") > 0 && !m_int(probe, "consecutive") &&
-         strcmp(m_str(m_get(probe, "services"), "claude"), "browser_check") &&
-         at > 0 && at <= now && now - at <= AI_RECENT_SUCCESS_SECONDS;
-}
-
-/* Full telemetry is capped at eight endpoints. Keep just a verdict and a
- * retry time per eligible catalog entry so eviction cannot erase a sweep. */
-struct ai_sweep {
-  char key[65], verdict[AI_MAX_CANDIDATES + 1];
-  int64_t until[AI_MAX_CANDIDATES];
-  size_t count;
-};
-
-static void sweep_load(struct ai_sweep *s, J *previous, J *catalog, size_t count) {
-  const char *providers = json_object_to_json_string_ext(m_get(catalog, "providers"), JSON_C_TO_STRING_PLAIN);
-  m_hash(providers ? providers : "", providers ? strlen(providers) : 0, s->key);
-  s->count = count;
-  memset(s->verdict, '-', count);
-  J *old = m_get(previous, "sweep");
-  const char *marks = m_str(old, "verdict");
-  J *until = m_get(old, "until");
-  if (strcmp(s->key, m_str(old, "key")) || strlen(marks) != count ||
-      strspn(marks, "-rtuf") != count || !json_object_is_type(until, json_type_array) ||
-      json_object_array_length(until) != count) return;
-  memcpy(s->verdict, marks, count);
-  for (size_t i = 0; i < count; i++)
-    s->until[i] = json_object_get_int64(json_object_array_get_idx(until, i));
-}
-
-static void sweep_record(struct ai_sweep *s, size_t index, const struct ai_probe *probe, J *row) {
-  if (index >= s->count) return;
-  s->verdict[index] = probe_failure(probe);
-  s->until[index] = m_int(row, "until");
-}
-
-static void sweep_save(const struct ai_sweep *s, J *result) {
-  J *saved = json_object_new_object(), *until = json_object_new_array();
-  for (size_t i = 0; i < s->count; i++)
-    json_object_array_add(until, json_object_new_int64(s->until[i]));
-  m_text(saved, "key", s->key);
-  m_text(saved, "verdict", s->verdict);
-  m_add(saved, "until", until);
-  m_add(result, "sweep", saved);
-  J *summary = json_object_new_object();
-  const char *keys[] = {"region", "timeout", "unknown", "failed"};
-  const char marks[] = "rtuf";
-  for (size_t i = 0; i < sizeof(marks) - 1; i++) {
-    unsigned n = 0;
-    for (size_t j = 0; j < s->count; j++) n += s->verdict[j] == marks[i];
-    m_num(summary, keys[i], n);
-  }
-  m_num(summary, "total", s->count);
-  m_flag(summary, "complete", !strchr(s->verdict, '-'));
-  m_add(result, "search", summary);
-}
-
-static J *last_proof(J *probe) {
-  J *prior=m_get(probe,"prior_proof");
-  return prior && m_int(probe,"consecutive")==1 ? prior : probe;
-}
-
-static int64_t proof_until(J *proof, unsigned profile, time_t now) {
-  proof=last_proof(proof);
-  if (!recent_success(proof, now) || !m_bool(proof, "encrypted_dns_ok") ||
-      !m_bool(proof, "service_tls_ok") || m_int(proof, "until") > now) return 0;
-  for (unsigned i=0; i<DNS_AI_SERVICE_COUNT; i++)
-    if ((dns_ai_services(profile) & (1U<<i)) &&
-        strcmp(m_str(m_get(proof,"services"),ai_services[i].id),"confirmed")) return 0;
-  return m_int(proof,"at") + AI_RECENT_SUCCESS_SECONDS;
-}
-
-int64_t m_ai_spare_until(J *row, const char *url, unsigned profile, time_t now) {
-  if (!*url || !strcmp(url, m_str(row,"url")) || !m_ai_route(url, profile)) return 0;
-  return proof_until(m_get(m_get(row,"history"),url),profile,now);
-}
-
-int64_t m_ai_standby_until(J *row, unsigned profile, time_t now) {
-  return m_ai_spare_until(row,m_str(row,"standby_url"),profile,now);
-}
-
-/* One recent, fully verified endpoint per independent catalog provider.
- * Transport variants of the primary do not fill the standby slots. */
-static size_t standbys(const struct ai_candidate *list, size_t count,
-                       struct ai_candidate selected, J *history, unsigned profile,
-                       time_t now, const struct ai_candidate *out[AI_STANDBYS]) {
-  size_t used=0;
-  while (used<AI_STANDBYS) {
-    int64_t best=now;
-    bool pick_retry=false;
-    const struct ai_candidate *pick=NULL;
-    for (size_t i=0;i<count;i++) {
-      if (!strcmp(list[i].url,selected.url) || !strcmp(list[i].id,selected.id)) continue;
-      size_t j=0;
-      while (j<used && strcmp(out[j]->id,list[i].id)) j++;
-      if (j<used) continue;
-      J *record=m_get(history,list[i].url);
-      bool retry=m_get(record,"prior_proof")!=NULL;
-      int64_t until=proof_until(record,profile,now);
-      if (until>now && (!pick || (pick_retry && !retry) || (retry==pick_retry && until>best))) {
-        best=until;pick=&list[i];pick_retry=retry;
-      }
-    }
-    if (!pick) break;
-    out[used++]=pick;
-  }
-  return used;
-}
-
 static bool read_question(J *row, const char *name_key, const char *type_key, struct dns_question *q) {
   const char *name = m_str(row, name_key);
   int64_t type = m_int(row, type_key);
@@ -1087,9 +104,80 @@ static bool read_question(J *row, const char *name_key, const char *type_key, st
   return true;
 }
 
-static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
+enum scan_mode { ROUTINE, REFILL, DEGRADED, SLOW_TRANSPORT };
+
+/* Two bytes per catalog address, separate from the eight detailed probes.
+ * A past win affects order only. It never authorizes an unverified route. */
+struct reserve_round {
+  const char *lost;
+  int64_t retry_at;
+  char marks[AI_MAX_CANDIDATES+1], wins[AI_MAX_CANDIDATES+1];
+};
+
+static void reserve_load(struct reserve_round *round, J *previous, const char *key,
+                         const struct ai_candidate *list, size_t count) {
+  J *failure=m_get(previous,"reserve_failure");
+  round->lost=m_str(failure,"url");
+  round->retry_at=m_int(failure,"retry_at");
+  J *old=m_get(previous,"reserve_scan");
+  const char *marks=m_str(old,"marks"), *wins=m_str(old,"wins");
+  bool match=!strcmp(m_str(old,"key"),key) && strlen(marks)==count && strlen(wins)==count;
+  for (size_t i=0;i<count;i++) {
+    J *record=m_get(m_get(previous,"history"),list[i].url);
+    round->marks[i]=match ? marks[i] : '-';
+    round->wins[i]=match ? wins[i] : m_int(record,"successes")>0 ? '1' : '0';
+  }
+}
+
+/* Probe order can favor quick coverage. Within a tier prefer earlier successes,
+ * then follow the rotating cursor. Never probe an address twice in a round. */
+static size_t reserve_pick(struct reserve_round *round,const struct ai_candidate *list,
+    size_t count,size_t cursor,struct ai_candidate primary,J *history,time_t now,
+    const struct ai_candidate **pool,size_t available,bool prefer_shared) {
+  size_t best=count;
+  unsigned best_rank=12;
+  for (size_t n=0;n<count;n++) {
+    size_t i=(cursor+n)%count;
+    if (round->marks[i]!='-') continue;
+    enum reserve_kind kind=reserve_kind(list[i],primary,pool,available);
+    if (kind==DUPLICATE_URL || (kind==SHARED_PROVIDER && available==AI_STANDBYS)) continue;
+    int64_t until=m_int(m_get(history,list[i].url),"until");
+    bool lost=round->lost && !strcmp(round->lost,list[i].url);
+    if (lost && !m_get(history,list[i].url)) until=round->retry_at;
+    if (until>now && until<=now+1920) continue;
+    if (!prefer_shared && kind==INDEPENDENT_PROVIDER && !available && lost && round->wins[i]=='2') return i;
+    unsigned rank=round->wins[i]=='2' ? 0 : round->wins[i]=='1' ? 1 : 2;
+    for (size_t j=0;j<count;j++)
+      if (round->marks[j]!='-' && !strcmp(list[i].id,list[j].id)) { rank+=3; break; }
+    if ((kind==SHARED_PROVIDER)!=prefer_shared) rank+=6; /* Each tier scores 0..5. */
+    if (rank<best_rank) { best_rank=rank; best=i; }
+  }
+  return best;
+}
+
+static void reserve_save(J *result,struct reserve_round *round,const char *key,
+                         const struct ai_candidate *list,size_t count,const char *primary) {
+  J *info=json_object_new_object();
+  unsigned total=0,checked=0,counts[256]={0};
+  for (size_t i=0;i<count;i++) {
+    if (!strcmp(list[i].url,primary)) continue;
+    total++;
+    if (round->marks[i]!='-') { checked++; counts[(unsigned char)round->marks[i]]++; }
+  }
+  m_text(info,"key",key);
+  m_text(info,"marks",round->marks);
+  m_text(info,"wins",round->wins);
+  m_num(info,"total",total);
+  m_num(info,"checked",checked);
+  m_num(info,"region",counts['r']);
+  m_num(info,"timeout",counts['t']);
+  m_num(info,"unknown",counts['u']);
+  m_num(info,"failed",counts['f']);
+  m_add(result,"reserve_scan",info);
+}
+static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalog,
                const struct bootstrap_servers *boot, uint8_t *wire,
-               const struct dns_question *sample) {
+               const struct dns_question *sample, enum scan_mode mode) {
   struct ai_candidate current = { m_str(previous, "provider"), m_str(previous, "name"),
                                  m_str(previous, "url") };
   struct ai_candidate list[AI_MAX_CANDIDATES];
@@ -1111,8 +199,11 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
     }
   }
   struct ai_probe probe;
+  struct ai_scan scan={0};
   struct ai_sweep sweep = {0};
   sweep_load(&sweep, previous, catalog, count);
+  struct reserve_round round={0};
+  reserve_load(&round,previous,sweep.key,list,count);
   struct dns_question incident = {0}, queued = {0};
   const struct dns_question *pending = NULL;
   if (read_question(previous, "incident_name", "incident_type", &incident)) {
@@ -1122,6 +213,12 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   }
   const char *claude_challenge_url = NULL;
   time_t now = time(NULL);
+  /* A successful visit is not a permanent skip after eviction or expiry. */
+  for (size_t i=0;i<count;i++)
+    if (round.marks[i]=='s' && m_ai_spare_until(previous,list[i].url,profile,now)<=now)
+      round.marks[i]='-';
+  J *last_failure=m_get(previous,"reserve_failure");
+  const char *lost_url=NULL;
   const char *phase = "unavailable", *reason = "no_confirmed_endpoint";
   int64_t failures = m_int(previous, "failures");
   bool current_ok = false, seek_better_aaaa = false;
@@ -1132,7 +229,11 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   uint64_t last_start = dns_now_ms() + AI_SCAN_SECONDS * 1000U -
                         candidate_budget(profile) - AI_PROBE_MS - 5000U;
   if (*current.url) {
-    current_ok = candidate_score(m, current.url, profile, boot, wire, &probe, sample, true);
+    current_ok = candidate_score(m, current.url, profile, boot, wire, &probe, sample, true, &scan);
+    /* A single slow background probe is not a reason to switch routes. */
+    if (current_ok && probe.first_exchange_ms>AI_EXCHANGE_MS &&
+        m_int(m_get(prior_history,current.url),"first_exchange_ms")>AI_EXCHANGE_MS)
+      mode=SLOW_TRANSPORT;
     selected_browser = current_browser = current_ok && probe.services[1] == AI_CLAUDE_BROWSER;
     /* A healthy IPv4 route stays usable. Only use the scheduled alternative
      * probe to improve it after two observed incompatible AAAA checks. */
@@ -1140,55 +241,98 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
         !strcmp(m_str(m_get(prior_history, current.url), "gemini_aaaa"), "poor");
     if (probe.services[1] == AI_CF_CHALLENGE) claude_challenge_url = current.url;
     save_probe(history, current.url, &probe, profile, current_ok, now);
-    /* A displaced primary must pass a fresh check before becoming a spare. */
-    if (!current_ok) json_object_object_del(m_get(history,current.url),"prior_proof");
     if (!current_ok) {
       region = probe_failure(&probe) == 'r';
       transport_failed = !probe.dns_ok && probe.transport_errors && probe.transport_errors == probe.errors;
       sweep_record(&sweep, current_index, &probe, m_get(history, current.url));
     }
     if (current_ok) { phase = "ready"; reason = "reconfirmed"; }
-    else if (!failures && !region && (!sample || probe.timeouts || probe.inconclusive)) {
+    else if (mode!=DEGRADED && mode!=SLOW_TRANSPORT && !failures && !region && (!sample || probe.timeouts || probe.inconclusive)) {
       phase = "retry"; reason = "checking_failure";
     }
   }
   int64_t next_alternative = m_int(previous, "next_alternative");
   if (next_alternative > now + AI_ALTERNATIVE_SECONDS) next_alternative = 0;
-  /* Do not wait out the 30-minute timer if the last independent proof
-   * expired. Use one candidate on the existing healthy-route check. */
+  bool filling_only=mode==REFILL && next_alternative>now;
+  /* Do not wait out the 30-minute timer after the last proof expires. */
   const struct ai_candidate *prior_pool[AI_STANDBYS];
   size_t prior_available=standbys(list,count,current,prior_history,profile,now,prior_pool);
-  if (current_ok && !prior_available && !sample && m_int(previous,"next")<=now) next_alternative=0;
+  bool shared_pool=false;
+  for (size_t j=0;j<prior_available;j++)
+    if (reserve_kind(*prior_pool[j],current,prior_pool,j)==SHARED_PROVIDER) shared_pool=true;
+  if (current_ok && (mode!=ROUTINE || ((!prior_available || shared_pool) && !sample && m_int(previous,"next")<=now)))
+    next_alternative=0;
   if (strcmp(phase, "retry") && count && (!current_ok || next_alternative <= now)) {
-    unsigned budget = current_ok ? 1 : *current.url ? 4 : 8;
+    /* A provisional route ranks last even if it is newer. Refresh by
+     * expiry, not by position in the pool. */
+    const char *oldest="";
+    int64_t oldest_at=INT64_MAX;
+    bool conditional=false;
+    for (size_t j=0;j<prior_available;j++) {
+      J *proof=last_proof(m_get(prior_history,prior_pool[j]->url));
+      if (!strcmp(m_str(m_get(proof,"services"),"claude"),"browser_check")) conditional=true;
+      if (m_int(proof,"at")<oldest_at) {
+        oldest_at=m_int(proof,"at");
+        oldest=prior_pool[j]->url;
+      }
+    }
+    bool expiring=prior_available && now-oldest_at>=AI_RECENT_SUCCESS_SECONDS-AI_ALTERNATIVE_SECONDS;
+    bool filling=current_ok && !expiring && (mode==REFILL || (mode==ROUTINE && (!prior_available || conditional || shared_pool))) &&
+                 (prior_available<AI_STANDBYS || conditional || shared_pool);
+    unsigned budget = current_ok ? (filling && !prior_available ? 4 : 1) : *current.url ? 4 : 8;
+    /* A partial pool gets one extra same-provider attempt per vacancy.
+     * Keep the regular probe for independent discovery if vacancies remain. */
+    size_t quick=filling && prior_available ? AI_STANDBYS-prior_available : 0;
     /* Only untested addresses compete until all eligible entries have a verdict. */
     bool incomplete = strchr(sweep.verdict, '-') != NULL;
     bool prioritize = !current_ok && *current.url && incomplete;
     const struct ai_candidate **pool=prior_pool;
     size_t available=prior_available;
     const char *standby=available ? pool[0]->url : "";
-    unsigned passes = current_ok ? 3 : prioritize ? 10 : 1;
-    bool tried_transport = false;
-    if (current_ok) next_alternative = now + AI_ALTERNATIVE_SECONDS;
+    unsigned passes = filling ? 1 : current_ok ? 3 : prioritize ? 10 : 1;
+    bool tried_transport = false, missed_spare = false;
+    if (current_ok && !filling_only) next_alternative = now + AI_ALTERNATIVE_SECONDS;
     for (unsigned pass = 0; pass < passes && budget; pass++) {
       uint64_t best = UINT64_MAX;
       bool best_aaaa = false;
       for (size_t i = 0; i < count && budget && dns_now_ms() < last_start; i++) {
         size_t index = (cursor + i) % count;
+        bool quick_probe=false;
+        if (filling) {
+          bool prefer_shared=quick || (!prior_available && missed_spare);
+          index=reserve_pick(&round,list,count,next_cursor,current,history,now,pool,available,prefer_shared);
+          if (index==count && !i) {
+            memset(round.marks,'-',count);
+            index=reserve_pick(&round,list,count,next_cursor,current,history,now,pool,available,prefer_shared);
+          }
+          if (index==count) break;
+          quick_probe=quick && reserve_kind(list[index],current,pool,available)==SHARED_PROVIDER;
+        }
         struct ai_candidate candidate = list[index];
         bool same_provider = *current.id && !strcmp(current.id, candidate.id);
-        bool peer_transport = transport_failed && same_provider &&
+        bool prefer_dot = mode==SLOW_TRANSPORT && !region && same_provider &&
+            !strncmp(current.url,"https://",8) && !strncmp(candidate.url,"tls://",6);
+        bool peer_transport = (transport_failed || prefer_dot) && same_provider &&
             endpoint_transport(candidate.url) != endpoint_transport(current.url);
         int64_t until = m_int(m_get(history, candidate.url), "until");
-        if (current_ok) {
-          /* Spend the existing single alternative probe on a missing provider,
-           * then rotate the oldest proof before it expires. */
+        if (current_ok && !filling) {
+          /* Preserve transport recovery and scheduled proof renewal. */
           size_t slot=0;
           while (slot<available && strcmp(pool[slot]->id,candidate.id)) slot++;
-          bool refresh=available && (available==AI_STANDBYS ||
-              now-m_int(last_proof(m_get(prior_history,pool[available-1]->url)),"at")>=AI_RECENT_SUCCESS_SECONDS-AI_ALTERNATIVE_SECONDS);
-          unsigned priority=same_provider && !current_browser ? 2 :
-              (refresh ? strcmp(candidate.url,pool[available-1]->url)!=0 : slot<available);
+          bool refresh=available==AI_STANDBYS || expiring;
+          bool renew=expiring && !strcmp(candidate.url,oldest);
+          unsigned priority=renew ? 0 : same_provider && !current_browser ? 2 :
+              (refresh ? strcmp(candidate.url,oldest)!=0 : slot<available);
+          if (mode!=ROUTINE) {
+            if (same_provider && !prefer_dot && !(mode==REFILL && renew)) continue;
+            if (filling_only && slot<available && !refresh) continue;
+            /* A degraded route needs a freshly tested replacement. When
+             * refilling a depleted pool, prefer a different provider. */
+            if (mode==SLOW_TRANSPORT)
+              priority=prefer_dot ? 0U : 1U+(available && strcmp(candidate.url,standby)!=0);
+            else if (mode==DEGRADED) priority=available && strcmp(candidate.url,standby)!=0;
+            else priority=refresh ? strcmp(candidate.url,oldest)!=0 : slot<available;
+          }
           if (pass != priority) continue;
         } else if (prioritize) {
           J *prior = m_get(prior_history, candidate.url);
@@ -1197,20 +341,42 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
               1U + (known ? 0U : 2U) + (same_provider ? 0U : 1U);
           if (priority && gemini && (!known || strcmp(m_str(prior, "gemini_aaaa"), "good"))) priority += 2U;
           if (region && same_provider) priority = 8;
-          if (transport_failed) priority = peer_transport && !tried_transport ? 0 : priority + 1;
+          if (mode==SLOW_TRANSPORT && !region) priority=prefer_dot ? 0 : priority+1;
+          else if (transport_failed) priority = peer_transport && !tried_transport ? 0 : priority + 1;
           if (pass != priority) continue;
         }
         if (sweep.until[index] > until) until = sweep.until[index];
         if (!strcmp(candidate.url, current.url) || (until > now && until <= now + 1920) ||
             (!current_ok && incomplete && sweep.verdict[index] != '-'))
           continue;
-        budget--;
+        if (quick_probe) quick--;
+        else budget--;
         if (peer_transport) tried_transport = true;
         next_cursor = (index + 1) % count;
-        bool ok = candidate_score(m, candidate.url, profile, boot, wire, &probe, sample, false);
+        bool ok = candidate_score(m, candidate.url, profile, boot, wire, &probe, sample, false, &scan);
         if (!claude_challenge_url && probe.services[1] == AI_CF_CHALLENGE)
           claude_challenge_url = candidate.url;
+        bool had_proof=m_ai_spare_until(previous,candidate.url,profile,now)>now;
         uint64_t score = save_probe(history, candidate.url, &probe, profile, ok, now);
+        J *tested=m_get(history,candidate.url);
+        if (!ok && had_proof) lost_url=candidate.url;
+        if (ok) round.wins[index]=probe.services[1]==AI_CLAUDE_BROWSER ? '1' : '2';
+        else if (!had_proof && round.wins[index]>'0') round.wins[index]--;
+        if (!filling) {
+          if (ok || m_get(tested,"prior_proof")) round.marks[index]='s';
+          else if (had_proof) {
+            round.marks[index]='-';
+            round.wins[index]='2';
+          }
+        }
+        if (filling) {
+          round.marks[index]=ok ? 's' : probe_failure(&probe);
+          if (!ok) missed_spare=true;
+          if (ok) {
+            available=standbys(list,count,current,history,profile,now,prior_pool);
+            if (available==AI_STANDBYS) budget=0;
+          }
+        }
         if (!ok) sweep_record(&sweep, index, &probe, m_get(history, candidate.url));
         bool compatible = gemini_quality(&probe) == AAAA_GOOD;
         bool browser = probe.services[1] == AI_CLAUDE_BROWSER;
@@ -1225,7 +391,7 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
           }
           continue;
         }
-        if (ok && (!current_ok || current_browser || (seek_better_aaaa && compatible)) &&
+        if (ok && (!current_ok || mode==DEGRADED || mode==SLOW_TRANSPORT || current_browser || (seek_better_aaaa && compatible)) &&
             (best == UINT64_MAX || (compatible && !best_aaaa) ||
              (compatible == best_aaaa && score < best))) {
           phase = "ready";
@@ -1241,7 +407,31 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
     }
   }
   bool ready = !strcmp(phase, "ready"), switched = strcmp(current.url, selected.url) != 0;
+  if ((mode==DEGRADED || mode==SLOW_TRANSPORT) && current_ok && switched) {
+    /* A successful service probe alone cannot put a failing client route
+     * straight back in the reserve list. Require a later fresh proof. */
+    if (mode==SLOW_TRANSPORT) {
+      reason="slow_transport";
+      m_num(m_get(history,current.url),"until",now+AI_HEALTH_SECONDS);
+      m_flag(m_get(history,current.url),"displaced",true);
+    } else {
+      reason="client_failures";
+      json_object_object_del(history,current.url);
+    }
+  }
   J *result = json_object_new_object();
+  if (lost_url) {
+    J *issue=json_object_new_object(), *failed=m_get(history,lost_url);
+    m_text(issue,"url",lost_url);
+    json_timestamp(issue,"at",now);
+    m_num(issue,"retry_at",m_int(failed,"until"));
+    m_text(issue,"reason",m_str(failed,"failure_reason"));
+    m_text(issue,"detail",*m_str(failed,"https_detail") ? m_str(failed,"https_detail") : m_str(failed,"tls_error"));
+    m_flag(issue,"retained",m_get(failed,"prior_proof")!=NULL);
+    m_add(result,"reserve_failure",issue);
+  } else if (last_failure) m_add(result,"reserve_failure",json_object_get(last_failure));
+  if (switched) memset(round.marks,'-',count);
+  reserve_save(result,&round,sweep.key,list,count,selected.url);
   if (!ready) sweep_save(&sweep, result);
   if (ready && pending) {
     /* A newer error arrived for a different question while recovering.
@@ -1266,7 +456,14 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
   size_t available=standbys(list,count,selected,history,profile,now,pool);
   if (*selected.url && available) {
     J *urls=json_object_new_array();
-    for (size_t i=0;i<available;i++) json_object_array_add(urls,json_object_new_string(pool[i]->url));
+    J *shared=json_object_new_array();
+    for (size_t i=0;i<available;i++) {
+      J *url=json_object_new_string(pool[i]->url);
+      json_object_array_add(urls,url);
+      if (reserve_kind(*pool[i],selected,pool,i)==SHARED_PROVIDER)
+        json_object_array_add(shared,json_object_get(url));
+    }
+    m_add(result,"shared_standbys",shared);
     m_add(result,"standby_urls",urls);
     const char *standby=pool[0]->url;
     m_text(result, "standby_url", standby);
@@ -1301,6 +498,9 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
     else if (next_alternative>now+AI_HEALTH_SECONDS) next_alternative=now+AI_HEALTH_SECONDS;
   }
   else if (ready && available && !prior_available) next_alternative=now+AI_ALTERNATIVE_SECONDS;
+  /* Renew a retained proof on the next health round, even with three spares. */
+  for (size_t j=0;j<available;j++)
+    if (m_get(m_get(history,pool[j]->url),"prior_proof")) next_alternative=0;
   m_num(result, "next_alternative", next_alternative);
   m_num(result, "failures", ready ? 0 : failures < 2 ? failures + 1 : 2);
   json_timestamp(result, "checked", now);
@@ -1310,7 +510,19 @@ static J *scan(struct manager *m, unsigned profile, J *previous, J *catalog,
 }
 
 
+/* A closed peer must surface as a TLS error even outside the panel process. */
+static void scan_signals(void) { signal(SIGPIPE,SIG_IGN); }
+
 int m_ai_scan_main(int argc, char **argv) {
+  scan_signals();
+  enum scan_mode mode=ROUTINE;
+  if (argc==6 || argc==8) {
+    const char *flag=argv[--argc];
+    if (!strcmp(flag,"--degraded")) mode=DEGRADED;
+    else if (!strcmp(flag,"--transport")) mode=SLOW_TRANSPORT;
+    else if (!strcmp(flag,"--refill")) mode=REFILL;
+    else return 2;
+  }
   unsigned profile = (argc == 5 || argc == 7) ? dns_ai_profile(argv[4]) : 0;
   if (!profile || profile >= DNS_AI_PROFILE_COUNT)
     return 2;
@@ -1351,8 +563,8 @@ int m_ai_scan_main(int argc, char **argv) {
   int result = 1;
   if (!transport_init(*cafile ? cafile : NULL)) {
     J *state = read_small(m, AI_STATE), *catalog = catalog_load(m, false, false);
-    J *row = scan(m, profile, m_get(state, argv[4]), catalog, &boot, wire,
-                  argc == 7 ? &sample : NULL);
+    J *row = scan_route(m, profile, m_get(state, argv[4]), catalog, &boot, wire,
+                        argc == 7 ? &sample : NULL, mode);
     puts(json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN));
     json_object_put(row);
     if (catalog) json_object_put(catalog);
@@ -1401,7 +613,7 @@ J *m_ai_status(struct manager *m) {
     J *saved = m_get(state, key), *row = json_object_new_object();
     static const char *fields[] = {"url","name","phase","checked","switched","switch_reason","transport","probe",
                                   "claude_challenge_url","incident_name","standby_url","standby_checked","search",
-                                  "scan_error","scan_error_at"};
+                                  "scan_error","scan_error_at","reserve_scan","reserve_failure","shared_standbys"};
     for (size_t j = 0; j < sizeof(fields) / sizeof(*fields); j++) {
       J *value = m_get(saved, fields[j]);
       if (value) m_add(row, fields[j], json_object_get(value));
@@ -1412,8 +624,32 @@ J *m_ai_status(struct manager *m) {
     if (*active_url) {
       m_text(row, "active_url", active_url);
       m_text(row, "active_transport", ai_transports[endpoint_transport(active_url)]);
+      /* A successful probe cannot erase a real timeout. Do not combine
+       * different routes while a switch is being applied. */
+      J *probe=m_get(row,"probe");
+      int64_t total=m_int(statistics,"client_exchanges"), lost=m_int(statistics,"client_timeouts");
+      bool same=!strcmp(active_url,m_str(row,"url"));
+      int64_t background=same && m_get(probe,"stability") ? m_int(probe,"stability") : -1;
+      int64_t score=background;
+      if (total>0 && total<=UINT32_MAX && lost>=0 && lost<=total) {
+        int64_t client=100*(total-lost)/total;
+        if (score<0 || client<score) score=client;
+      }
+      if (score>=0 && score<=100) m_num(row,"stability",score);
     }
     J *history = m_get(saved, "history"), *alternatives = json_object_new_array();
+    J *conditional=json_object_new_array();
+    J *urls=m_get(saved,"standby_urls");
+    if (json_object_is_type(urls,json_type_array)) {
+      for (size_t i=0;i<json_object_array_length(urls);i++) {
+        J *url=json_object_array_get_idx(urls,i);
+        if (!json_object_is_type(url,json_type_string)) continue;
+        J *proof=last_proof(m_get(history,json_object_get_string(url)));
+        if (!strcmp(m_str(m_get(proof,"services"),"claude"),"browser_check"))
+          json_object_array_add(conditional,json_object_get(url));
+      }
+    }
+    m_add(row,"conditional_standbys",conditional);
     if (json_object_is_type(history, json_type_object)) {
       time_t now = time(NULL);
       json_object_object_foreach(history, url, probe) {
@@ -1430,6 +666,9 @@ J *m_ai_status(struct manager *m) {
       m_text(row, "phase", "paused");
     else if (!profile)
       m_text(row, "phase", "unsupported");
+    else if (*active_url && !strcmp(active_url,m_str(row,"url")) &&
+             !strcmp(m_str(row,"phase"),"ready") && m_bool(statistics,"unstable"))
+      m_text(row, "phase", "degraded");
     else if ((!*m_str(row, "phase")) || (m->ai_checking == profile &&
              !strcmp(m_str(row, "phase"), "ready")))
       m_text(row, "phase", m->ai_checking == profile ? "checking" : "pending");
@@ -1477,6 +716,7 @@ void m_ai_tick(struct manager *m) {
     state = NULL;
   }
   unsigned due = 0;
+  char *mode_flag=NULL;
   char sample_name[DNS_MAX_NAME] = "", sample_type[8] = "";
   uint64_t clock_ms = dns_now_ms();
   int64_t earliest = INT64_MAX, now = time(NULL);
@@ -1507,12 +747,16 @@ void m_ai_tick(struct manager *m) {
     /* Prioritize an exhausted profile among already due tasks only.
      * Bounded priority keeps older work ahead during a long outage. */
     J *available=m_get(stats,"available");
-    bool no_spare=route_matches && json_object_is_type(available,json_type_array) &&
-             !json_object_array_length(available);
+    bool refill=route_matches && json_object_is_type(available,json_type_array) &&
+             json_object_array_length(available)<AI_STANDBYS;
+    bool no_spare=refill && !json_object_array_length(available);
     int64_t priority=next>0 ? next : 0;
     if (no_spare) priority-=exhausted || sample ? AI_RETRY_SECONDS : 5;
     if (next <= now && priority < earliest) {
       due = i;
+      mode_flag=route_matches && m_bool(stats,"slow_transport") ? "--transport" :
+                route_matches && m_bool(stats,"unstable") ? "--degraded" :
+                refill ? "--refill" : NULL;
       earliest = priority;
       snprintf(sample_name, sizeof(sample_name), "%s", m_str(sample, "name"));
       snprintf(sample_type, sizeof(sample_type), "%u", (unsigned)(uint16_t)m_int(sample, "type"));
@@ -1533,7 +777,8 @@ void m_ai_tick(struct manager *m) {
   char key[12];
   snprintf(key, sizeof(key), "%u", due);
   char *args[] = {"/proc/self/exe", "ai-dns-scan", m->dir, m->conf, key,
-                  *sample_name ? sample_name : NULL, sample_type, NULL};
+                  *sample_name ? sample_name : mode_flag, *sample_name ? sample_type : NULL,
+                  *sample_name ? mode_flag : NULL, NULL};
   struct buffer output = {0};
   int failed = m_exec_stdout(args[0], args, &output, AI_SCAN_SECONDS);
   J *row = !failed && output.data && !memchr(output.data,0,output.size) ? m_json_parse(output.data) : NULL;

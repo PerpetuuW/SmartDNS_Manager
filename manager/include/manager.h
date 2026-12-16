@@ -94,6 +94,7 @@ void m_query_parameter(const char *, const char *, char *, size_t);
 J *m_resources(void);
 J *m_router_resources(void);
 J *m_default(void);
+J *m_named_profile(J *config, const char *id);
 int m_validate(struct manager *, J *);
 int m_interval_minutes(J *settings);
 J *m_ai_group_profiles(J *);
@@ -146,6 +147,7 @@ int m_fetch(struct manager *, const char *, J *, bool, struct buffer *, J **);
 int m_source_url(const char *, struct upstream *);
 int m_https(struct manager *, const char *, const char *, bool, struct buffer *,
             int *);
+enum probe_failure_kind { PROBE_TCP=-2, PROBE_TLS_RETRY=-3, PROBE_CERT=-4, PROBE_HTTP=-5 };
 int m_https_probe(struct manager *, const char *, const char *, uint64_t,
                   struct buffer *, int *, bool *, size_t);
 J *m_check_ip(struct manager *, const char *, const char *);
