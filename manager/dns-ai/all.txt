@@ -30,10 +30,12 @@ h3://eu.geohide.ru/dns-query
 h3://dns.geohide.ru/dns-query
 h3://dns.meoww.cfd/dns-query
 quic://dns.dns-ai.ru:853
+quic://dagami.best:853
 quic://dns2.xrock.cc
 tls://dns.dns-ai.ru
 tls://dns.magicdns.ru
 tls://dns.dagami.ru
 tls://luma.dagami.ru
 tls://doh.dagami.ru
+tls://dagami.best:853
 tls://dns2.xrock.cc

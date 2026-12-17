@@ -1,2 +1,3 @@
 quic://dns.dns-ai.ru:853
+quic://dagami.best:853
 quic://dns2.xrock.cc

@@ -230,6 +230,26 @@
       ]
     },
     {
+      "id": "dagami-reserve",
+      "name": "Dagami · резерв dagami.best",
+      "website": "https://dagami.ru/",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "dot",
+          "url": "tls://dagami.best:853",
+          "status": "experimental",
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "doq",
+          "url": "quic://dagami.best:853",
+          "status": "experimental",
+          "local_transport_ok": true
+        }
+      ]
+    },
+    {
       "id": "lunemi",
       "name": "Lunemi",
       "website": "https://lunemi.ru/",
