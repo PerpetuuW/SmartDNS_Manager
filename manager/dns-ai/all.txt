@@ -1,4 +1,5 @@
 https://router.comss.one/dns-query
+https://dns.dns-ai.ru/dns-query
 https://cf.dns-ai.ru/dns-query
 https://eu.geohide.ru/dns-query
 https://free.pereval.top/dns-query
