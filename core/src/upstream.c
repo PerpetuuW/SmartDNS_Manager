@@ -188,6 +188,10 @@ static int profile_attempt(struct profile_request *pending,struct configuration 
     if (unverified) {
         return UPSTREAM_DNS_ERROR;
     }
+    /* RD=0 asks for a non-recursive answer. Keep an explicit refusal or
+     * failure from the responding resolver, including its DNSSEC/EDE data. */
+    if (plain && result==UPSTREAM_DNS_ERROR && !(query[2]&1) &&
+        ((answer[3]&15)==5 || (answer[3]&15)==2)) return 0;
     if (result==UPSTREAM_DNS_ERROR && (dns_u16(answer+2)&15)==2 && !(flags&0x10)) {
         enum dns_failure_kind kind=dns_classify_servfail(answer,*length);
         if (kind==DNS_FAILURE_STOP) return 0;
@@ -621,8 +625,10 @@ int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query
         json_string(attempt,"error",server->health.tls_error.stage ?
                     tls_failure_text(&server->health.tls_error,text,sizeof(text)) : exchange_error(result,answer));
         json_number(attempt, "milliseconds", server->health.latency_ms);
+        json_number(attempt,"connect_ms",server->health.connect_ms);
+        json_number(attempt,"exchange_ms",server->health.exchange_ms);
+        json_object_object_add(attempt,"reused",json_object_new_boolean(server->health.reused));
         if (public_only && result) {
-            json_number(attempt,"connect_ms",server->health.connect_ms);
             if (c->attempt_short) json_object_object_add(attempt,"budget_limited",json_object_new_boolean(1));
             json_string(attempt,"failure",server->health.certificate_error ? "certificate" :
                         result==UPSTREAM_DNS_ERROR ? "dns" :
@@ -633,6 +639,7 @@ int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query
     if (public_only) {
         c->ai_attempted=true;
         c->attempt_timeout=server->health.timed_out;
+        if (!result && server->tls && server->ai_tls_uses<2) server->ai_tls_uses++;
         if (!server->health.reused) server->short_idle=ai_short_idle(server);
         return_route(server);
     }

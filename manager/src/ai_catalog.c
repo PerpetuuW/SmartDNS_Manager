@@ -124,7 +124,7 @@ static bool validate_catalog(J *catalog, bool unique) {
         }
       }
       char key[352];
-      valid = valid && ++total <= AI_MAX_CANDIDATES && endpoint_key(url, key) &&
+      valid = valid && ++total <= AI_PUBLIC_CANDIDATES && endpoint_key(url, key) &&
               (!unique || !m_get(seen, key));
       if (valid && unique) m_flag(seen, key, true);
     }
@@ -236,6 +236,33 @@ size_t catalog_candidates(J *catalog, struct ai_candidate list[AI_MAX_CANDIDATES
     }
   }
   return count;
+}
+
+/* Keep the downloaded catalog intact. Merge local endpoints only in the scanner. */
+void catalog_add_manual(J *catalog, J *urls) {
+  J *providers=m_get(catalog,"providers");
+  if (!json_object_is_type(providers,json_type_array) || !json_object_is_type(urls,json_type_array)) return;
+  J *seen=json_object_new_object();
+  struct ai_candidate existing[AI_MAX_CANDIDATES];
+  size_t count=catalog_candidates(catalog,existing);
+  char key[352];
+  for(size_t i=0;i<count;i++)
+    if(endpoint_key(existing[i].url,key)) m_flag(seen,key,true);
+  for(size_t i=0;i<json_object_array_length(urls);i++) {
+    const char *url=json_object_get_string(json_object_array_get_idx(urls,i));
+    if(!url || !endpoint_key(url,key) || m_get(seen,key)) continue;
+    struct upstream s;
+    if(upstream_init(&s,url)) continue;
+    J *p=json_object_new_object(), *ep=json_object_new_object(), *list=json_object_new_array();
+    char id[300];
+    snprintf(id,sizeof(id),"manual:%s",s.host);
+    m_text(p,"id",id); m_text(p,"name",s.host); m_text(p,"url",url);
+    m_text(ep,"url",url); json_object_array_add(list,ep); m_add(p,"endpoints",list);
+    json_object_array_add(providers,p);
+    m_flag(seen,key,true);
+    upstream_free(&s);
+  }
+  json_object_put(seen);
 }
 
 static void subscription_filename(const char *id, char name[80]) {

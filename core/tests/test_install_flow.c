@@ -21,6 +21,11 @@
 #undef freeifaddrs
 #include <assert.h>
 
+/* A failed cleanup must not start a service or reach verification. */
+int m_service(struct manager *m,const char *op) { (void)m;(void)op;abort(); }
+int m_verify(struct manager *m,const char *op) { (void)m;(void)op;abort(); }
+static bool block_cleanup;
+static unsigned cleanup_calls;
 static bool alive=true,registered=false,https_on=true,tls_on=true;
 static bool require_stopped=false,empty_answer=false;
 static bool example_unavailable=false;
@@ -35,6 +40,12 @@ int fake_access(const char *path,int mode) { (void)path;(void)mode;return 0; }
 int fake_exec(const char *path,char *const args[],struct buffer *out,unsigned seconds) {
   (void)seconds;
   if(!strcmp(path,"test-dns")) {
+    if(!strcmp(args[1],"isolation-off") || !strcmp(args[1],"isolation")) {
+      if(!strcmp(args[1],"isolation-off")) assert(!args[2]);
+      else assert(args[2] && !strcmp(args[2],"off") && !args[3]);
+      cleanup_calls++;
+      return block_cleanup ? -1 : 0;
+    }
     if(!strcmp(args[1],"stop")){alive=false;stops++;}
     if(!strcmp(args[1],"start")){alive=true;starts++;}
     return 0;
@@ -153,7 +164,20 @@ static void test_wrt_watch(void) {
 }
 
 int main(void) {
-    test_wrt_watch();
+  test_wrt_watch();
+  for (int k=0;k<2;k++) {
+    struct installation fixture={0};
+    fixture.keenetic=k!=0;
+    strcpy(fixture.m.init,"test-dns");
+    block_cleanup=true;
+    assert(finish_uninstall(&fixture)!=0);
+    assert(stops==0);
+    assert(activate_services(&fixture,NULL,false,false,false)!=0);
+    assert(strstr(fixture.m.error,"очистку правил изоляции"));
+    block_cleanup=false;
+    assert(!clear_isolation(&fixture));
+  }
+  assert(cleanup_calls==6);
   const char *files[] = {"/opt/sbin/smartdns-manager", "/opt/etc/init.d/smartdns-dns"};
   const char *package_files[] = {"bin/smartdns-manager", "services/smartdns-dns"};
   J *installed = json_object_new_object(), *manifest = json_object_new_object();

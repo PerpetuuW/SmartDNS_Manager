@@ -162,19 +162,40 @@ body[data-dashboard=ready] .overview-metrics .sub {font-size:var(--type-sub)}
 
 
 /* User-defined DNS profiles share the panel's form controls and palette. */
-.profile-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
-.profile-grid .named-profile {display:flex;flex-direction:column;min-width:0;margin:0;gap:16px;overflow-wrap:anywhere}
-.named-profile .panel-head,.profile-toolbar .panel-head {flex-wrap:wrap;margin:0}
-.named-profile .group-heading {min-width:0}
-.named-profile dl {display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 16px;margin:0}
-.named-profile dt {color:var(--muted)}
-.named-profile dd {min-width:0;margin:0}
-.named-profile .mono {white-space:normal;overflow-wrap:anywhere}
-.profile-users {display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.named-profile .actions {margin:auto 0 0;padding-top:12px;border-top:1px solid var(--line)}
-@media(max-width:1000px){.profile-grid {grid-template-columns:minmax(0,1fr)}}
-@media(max-width:640px){
- .profile-toolbar .actions {display:grid;grid-template-columns:minmax(0,1fr);width:100%}
- .named-profile dl {grid-template-columns:minmax(0,1fr);gap:4px}
- .named-profile dd+dt {margin-top:8px}
+.profile-bar,.profile-tabs,.profile-users,.profile-server,.profile-counts {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.profile-bar,.profile-server {justify-content:space-between}
+.profile-bar,.profile-grid {margin-bottom:16px}
+.profile-tabs {padding:4px;gap:3px;border:1px solid var(--line);border-radius:14px;background:var(--glass-base)}
+.profile-tabs a {padding:8px 14px;color:var(--muted);font-size:14px;font-weight:600;text-align:center;border-radius:10px}
+.profile-tabs a:hover,.profile-counts a:hover strong {color:var(--blue)}
+.profile-tabs a[aria-current] {background:var(--action-fill);color:white;box-shadow:0 3px 12px var(--halo)}
+.profile-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,335px),1fr));gap:16px}
+.profile-grid .named-profile {display:flex;flex-direction:column;min-width:0;margin:0;gap:16px;overflow-wrap:anywhere;padding:18px}
+.profile-grid .main-profile {border-color:var(--blue)}
+.named-profile .panel-head,.profile-assignments .panel-head {flex-wrap:wrap;margin:0;gap:8px}
+.named-profile h2.group-heading {min-width:0;font-size:18px;margin:0}
+.named-profile .svg-icon {color:var(--blue)}
+.main-profile .chip {background:var(--accent-soft);color:var(--text)}
+.profile-counts a {flex:1;color:var(--muted);font-size:14px}
+.profile-counts strong {font-size:27px;color:var(--text);margin-right:4px}
+.profile-server {padding:10px 0;border-block:1px solid var(--line);font-size:14px}
+.profile-server b {font-weight:550;min-width:0}
+.profile-users {gap:6px;color:var(--muted);font-size:14px}
+.profile-users .chip {min-height:28px;white-space:normal;overflow-wrap:anywhere}
+.named-profile .actions {margin:auto 0 0;gap:6px;flex-wrap:wrap}
+.named-profile .actions button {padding:7px 10px;font-size:14px}
+.named-profile .danger {margin-left:auto}
+.profile-assignment {display:grid;grid-template-columns:minmax(0,1.3fr) repeat(2,minmax(0,1fr));align-items:center;gap:14px;padding:11px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.profile-assignment .group-heading {justify-self:start;text-align:left;background:none;border:0;box-shadow:none;padding:0;white-space:normal;min-width:0}
+.profile-assignment .group-heading:hover {color:var(--blue)}
+.profile-assignment select,select[name=status_profile] {min-width:0;margin:0;min-height:38px;font-size:15px;padding:7px 11px;max-width:100%}
+.profile-assignment .muted {font-size:14px}
+#catalog-target {display:grid;gap:14px}
+@media(min-width:1450px){.profile-grid {grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:900px){
+ .profile-tabs,.profile-bar>.primary,.profile-assignments .panel-head button {width:100%}
+ .profile-tabs a {flex:1;padding:7px 2px;font-size:13px;line-height:1.3}
+ .profile-assignment {grid-template-columns:minmax(0,1fr);gap:8px}
+ .named-profile .actions {display:flex}
+ .named-profile .actions button {width:auto;flex:auto;padding:7px;font-size:13px}
 }

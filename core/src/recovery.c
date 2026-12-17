@@ -23,6 +23,13 @@ uint64_t attempt_budget(const struct upstream *s,unsigned latency,uint64_t left,
         if (target>fair+fair/2) target=fair+fair/2;
     }
     if (target<floor) target=floor;
+    /* Reserve a usable share for later endpoints even when early handshakes
+     * consume their full allowances. Under tight deadlines divide equally. */
+    if (!probing && count>1) {
+        uint64_t remaining_share=fair<250 ? fair : 250;
+        uint64_t cap=left-remaining_share*(count-1);
+        if (target>cap) target=cap;
+    }
     return target<left ? target : left;
 }
 

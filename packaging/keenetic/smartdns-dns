@@ -59,8 +59,6 @@ LOG=/opt/var/log/smartdns-dns.log
 # Only these tagged, exact rules belong to SmartDNS. Never flush a chain.
 wanted=/opt/etc/smartdns-manager/dns-isolation.enabled
 active=/opt/var/run/smartdns-dns-isolated
-bit=0x1000000
-mask=$bit/$bit
 # Probe without changing packages or firewall rules. A stopped service still
 # has an init script/binary. Some installations only expose the live chains.
 iso_detect() {
@@ -160,6 +158,7 @@ iso_rules() {
 }
 iso_family() {
  family=$1 flag=$active.$1 waits=2 detail='' reason=rules
+ iso_mask "$flag"
  if [ "$family" = 4 ]; then fw=iptables; else fw=ip6tables; fi
  timed_wait=no timed_calls=2
  if "$fw" --help 2>&1 | grep -Eq '(-w|--wait).*(\[seconds\]|\[secs\])'; then
@@ -185,30 +184,164 @@ iso_event() {
    printf '%s\n' "$1" > "$flag.state"
  fi
 }
-iso_clean() {
- failed=0
- rm -f "$active" "$active.failed"
- for number in 4 6; do
-   iso_family "$number"
-   if command -v "$fw" >/dev/null && ! iso_rules del; then
-     iso_log "cleanup failed: $reason $detail"
-     failed=1
-     continue
-   fi
-   rm -f "$flag" "$flag.failed" "$flag.state"
- done
- return "$failed"
+# Re-read live rules even when the previous installation left no flag.
+# Never replay arguments from -S: delete only the exact SmartDNS templates.
+iso_cleanup_tool() {
+ if [ -n "$timer" ]; then timeout 1 "$tool" "$@"; else "$tool" "$@"; fi
 }
-iso_conflict_free() {
- # Compare bit 24 of existing mark values, including policy routing.
- printf '%s\n' "$policy" "$rules" | awk '
-   /--comment "?sdm-dns-/ {next}
-   {for(i=1;i<NF;i++) if($i ~ /^(fwmark|--mark|--set-mark|--set-xmark|--or-mark|--xor-mark)$/) {
-     x=tolower($(i+1)); sub(/\/.*/,"",x)
-     if(sub(/^0x/,"",x)) {
-       if(length(x)>=7 && substr(x,length(x)-6,1) ~ /[13579bdf]/) exit 1
-     } else if(int(x/16777216)%2) exit 1
-   }}'
+iso_clean_xt() (
+ tool=$1 timer= fw=iso_cleanup_tool
+ case "$(command -v "$tool")" in
+   /*) if command -v timeout >/dev/null; then timer=yes; fi;;
+ esac
+ timed_wait=no waits=0 reason=rules
+ # Each pass also handles another stale mark or a duplicate set of rules.
+ for pass in 1 2 3 4 5; do
+   rules=$(iso_cleanup_tool -t mangle -S 2>&1) || {
+     case "$rules" in *"Table does not exist"*) exit 0;; esac
+     exit 1
+   }
+   tagged=$(printf '%s\n' "$rules" | awk '
+     $1=="-A" && ($2=="D2K_IN" || $2=="D2K_OUT") && /--comment "?sdm-dns-(in|out|save)"? /') || exit 1
+   [ -n "$tagged" ] || exit 0
+   [ "$pass" != 5 ] || exit 1
+   rules=$tagged bit=
+   iso_xt_current
+   [ -n "$bit" ] || exit 1
+   iso_rules del || exit 1
+ done
+)
+iso_clean() {
+ for attempt in 1 2 3; do
+   if iso_clean_once; then
+     rm -f "$active" "$active.failed" "$active.4" "$active.6" \
+       "$active.4.failed" "$active.6.failed" "$active.4.state" "$active.6.state"
+     return $?
+   fi
+   [ "$attempt" = 3 ] || sleep 1
+ done
+ echo "cleanup_failed" >&2
+ return 1
+}
+iso_clean_once() {
+ for number in 4 6; do
+   if [ "$number" = 4 ]; then tool=iptables; else tool=ip6tables; fi
+   if command -v "$tool" >/dev/null; then
+     iso_clean_xt "$tool" || return 1
+   elif [ -f "$active.$number" ]; then
+     return 1
+   fi
+ done
+}
+# Both init scripts are self-contained. Keep this selector identical.
+iso_candidates() {
+ printf '%s\n' "$policy" "$rules" | awk -v af="$1" '
+   function number(s,    n,j) {
+     if (s ~ /^[0-9]+$/) return s+0
+     s=tolower(s)
+     if (s !~ /^0x[0-9a-f]+$/) return -1
+     for (j=3;j<=length(s);j++) n=n*16+index("0123456789abcdef",substr(s,j,1))-1
+     return n
+   }
+   function has(v,b) { return v%(2*b)>=b }
+   # A selector occupies a bit only if setting it changes this match.
+   function selectmark(spec,    a,v,m,b,j,matchbit) {
+     split(spec,a,"/")
+     v=number(a[1]); m=(2 in a)?number(a[2]):4294967295
+     if (m<0 || v<0 || m>4294967295 || v>4294967295) {unknown=1;return}
+     if (!v) return
+     for(j=0;j<32;j++) {
+       b=bits[j]
+       if(has(m,b) && has(v,b)) {
+         if(matchbit)return
+         matchbit=j+1
+       }
+     }
+     if(matchbit)used[matchbit-1]=1
+   }
+   function writebits(v,    j) {
+     if(v<0 || v>4294967295)unknown=1
+     for(j=0;j<32;j++)if(has(v,bits[j]))used[j]=1
+   }
+   BEGIN {for(j=0;j<32;j++)bits[j]=2^j}
+   /--comment "?sdm-dns-(in|out|save)"? |comment "sdm-dns-(in|out)"/ {next}
+   /^table / {table=$2;next}
+   (af==4 && (table=="ip6" || /meta nfproto ipv6 /)) ||
+   (af==6 && (table=="ip" || /meta nfproto ipv4 /)) {next}
+   /mark|MARK/ {
+     for(i=1;i<NF;i++) {
+       if ($i=="fwmark" || $i=="--mark") selectmark($(i+1))
+       else if ($i ~ /^--(set-mark|set-xmark|or-mark|xor-mark)$/) {
+         split($(i+1),a,"/");writebits(number(a[1]))
+         if ((2 in a) && number(a[2])!=4294967295)writebits(number(a[2]))
+       } else if ($i=="--and-mark") writebits(4294967295-number($(i+1)))
+       else if ($i=="mark" && i>1 && ($(i-1)=="meta" || $(i-1)=="ct")) {
+         op=$(i+1)
+         if(op=="set") {
+           if($(i+2)!="ct" && $(i+2)!="meta")writebits(number($(i+2)))
+         } else if(i>2 && $(i-2)=="set") {
+           if(op=="|" || op=="^")writebits(number($(i+2)))
+           else if(op=="&")writebits(4294967295-number($(i+2)))
+         } else if(op=="&") {
+           j=i+3
+           if($j=="==" || $j=="!=")j++
+           if ($(i+3)=="!=" && number($j)==0)writebits(number($(i+2)))
+           else selectmark($j "/" $(i+2))
+         } else selectmark((op=="==" || op=="!=")?$(i+2):op)
+       }
+     }
+   }
+   END {
+     if(!unknown)for(j=0;j<32;j++){
+       k=(j+24)%32
+       if(!used[k])printf "0x%08x ",bits[k]
+     }
+   }'
+}
+iso_pick() {
+ saved4= saved6=
+ if [ -f "$wanted" ]; then read -r saved4 saved6 < "$wanted" || :; fi
+ case "$saved4" in 0x????????) ;; *) saved4=;; esac
+ case "$saved6" in 0x????????) ;; *) saved6=;; esac
+ mark4= mark6=
+ # Accept saved values only when present in the newly checked candidate list.
+ for candidate in "$saved4" "$saved6" $free4 $free6; do
+   [ -n "$candidate" ] || continue
+   case " $free4" in *" $candidate "*) ok4=yes;; *) ok4=no;; esac
+   case " $free6" in *" $candidate "*) ok6=yes;; *) ok6=no;; esac
+   if [ "$ok4:$ok6" = yes:yes ]; then mark4=$candidate; mark6=$candidate; break; fi
+   if [ "$ok4" = yes ] && { [ -z "$mark4" ] || [ "$candidate" = "$saved4" ]; }; then mark4=$candidate; fi
+   if [ "$ok6" = yes ] && { [ -z "$mark6" ] || [ "$candidate" = "$saved6" ]; }; then mark6=$candidate; fi
+ done
+}
+iso_store() {
+ if [ -f "$1" ] && read -r old < "$1" && [ "$old" = "$2" ]; then return 0; fi
+ printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
+}
+iso_remember() {
+ if [ "$v4" = active ]; then saved4=$mark4; fi
+ if [ "$v6" = active ]; then saved6=$mark6; fi
+ iso_store "$wanted" "${saved4:--} ${saved6:--}"
+}
+iso_mask() {
+ bit=0x01000000
+ if [ -s "$1" ]; then read -r bit < "$1" || bit=0x01000000; fi
+ mask=$bit/$bit
+}
+iso_xt_current() {
+ # The active file can be absent after a restart or interrupted repair.
+ case "$rules" in
+   *sdm-dns-*)
+     oldmark=$(printf '%s\n' "$rules" | awk '
+       /--comment "?sdm-dns-(in|out|save)"? / {
+         for(i=1;i<NF;i++) if($i=="--mark") {
+           split($(i+1),a,"/")
+           if(a[1]==a[2] && a[1]~/^0x[0-9a-f]+$/)print "0x" substr("00000000" substr(a[1],3),length(a[1])-1)
+           exit
+         }
+       }')
+     if [ -n "$oldmark" ]; then bit=$oldmark; mask=$bit/$bit; fi;;
+ esac
 }
 # Ignore only loopback RETURNs in the relevant direction. An unknown rule
 # ahead of the isolation block must never be assumed harmless.
@@ -250,7 +383,9 @@ iso_complete() {
  esac
  return 1
 }
-iso_probe_family() {
+iso_scan() {
+ iso_family "$1"
+ free= rules=
  reason=mangle incomplete=no
  if [ "$family" = 6 ] && ! grep -q . /proc/net/if_inet6 2>/dev/null &&
     ! grep -qx mangle /proc/net/ip6_tables_names 2>/dev/null; then
@@ -261,7 +396,23 @@ iso_probe_family() {
  case "$rules" in *"-N D2K_OUT"*) ;; *) reason=stopped; detail="D2K_OUT missing"; return 1;; esac
  case "$rules" in *"-N D2K_IN"*) ;; *) reason=chains; detail="D2K_IN missing"; return 1;; esac
  policy=$(ip "-$family" rule show 2>&1) || { detail="ip -$family rule show rc=$? $policy"; reason=policy; return 1; }
- iso_conflict_free || { reason=conflict; detail="mark $bit already used"; return 1; }
+ free=$(iso_candidates "$family") || { reason=policy; return 1; }
+ reason=ok
+}
+iso_probe_family() {
+ incomplete=no
+ [ "$reason" = ok ] || return 1
+ iso_xt_current
+ if [ -z "$target" ]; then reason=conflict; detail="no free mark"; return 1; fi
+ if [ "$bit" != "$target" ]; then
+   if [ "$1" = check ]; then reason=ready; return 1; fi
+   reason=rules
+   rm -f "$flag" "$flag.failed"
+   iso_rules del || return 1
+   bit=$target mask=$target/$target
+   iso_cmd -S || return 1
+   rules=$reply
+ fi
  if ! iso_complete; then
    reason=ready
    if [ "$1" = check ]; then
@@ -286,12 +437,17 @@ iso_probe_family() {
  return 0
 }
 iso_one() {
- iso_family "$1"
+ family=$1 flag=$active.$1
+ iso_mask "$flag"
+ if [ "$1" = 4 ]; then
+   fw=iptables rules=$rules4 reason=$reason4 detail=$detail4 target=$mark4
+   timed_wait=$timed4 timed_calls=$calls4 waits=$waits4
+ else
+   fw=ip6tables rules=$rules6 reason=$reason6 detail=$detail6 target=$mark6
+ fi
  if iso_probe_family "$2"; then
    if [ "$2" != check ]; then
-     if [ ! -f "$flag" ]; then
-       : > "$flag" || { state=rules; return; }
-     fi
+     iso_store "$flag" "$target" || { state=rules; return; }
      if [ -f "$flag.state" ]; then iso_event active; fi
    fi
    if [ -f "$flag.failed" ]; then state=socket
@@ -319,7 +475,15 @@ iso_one() {
 }
 iso_apply() {
  report=${2:-}
+ iso_scan 4 || :
+ rules4=$rules reason4=$reason detail4=$detail free4=$free
+ timed4=$timed_wait calls4=$timed_calls waits4=$waits
+ iso_scan 6 || :
+ rules6=$rules reason6=$reason detail6=$detail free6=$free
+ timed6=$timed_wait calls6=$timed_calls waits6=$waits
+ iso_pick
  iso_one 4 "$1"; v4=$state
+ timed_wait=$timed6 timed_calls=$calls6 waits=$waits6
  iso_one 6 "$1"; v6=$state
  case "$v4:$v6" in
    active:active|active:unused) overall=active ;;
@@ -334,6 +498,7 @@ iso_apply() {
    if [ "$2" = isolation-details ]; then echo "$v4 $v6"; fi
    return 0
  fi
+ iso_remember || return 1
  case "$overall" in active|partial) return 0;; *) echo "$overall"; return 1;; esac
 }
 iso_status() {
@@ -366,7 +531,7 @@ isolation() (
  case "$1" in
    isolation-off) iso_clean && rm -f "$wanted"; exit $? ;;
    teardown) iso_clean; exit $? ;;
-   isolation-on) : > "$wanted" || exit 1 ;;
+   isolation-on) [ -f "$wanted" ] || : > "$wanted" || exit 1 ;;
    isolation-sync) [ -f "$wanted" ] && alive || exit 0 ;;
    setup) [ -f "$wanted" ] || exit 0 ;;
  esac

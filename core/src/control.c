@@ -95,7 +95,7 @@ struct json_object *process_resources(void) {
     json_object_object_add(result,"cpu_percent",sampled ? json_object_new_double(percent) : NULL);
     return result;
 }
-static void append_server_health(struct json_object *servers,const char *url,const char *pool,
+static struct json_object *append_server_health(struct json_object *servers,const char *url,const char *pool,
                                  const struct upstream_health *health) {
     struct json_object *server=json_object_new_object();
     json_string(server,"server",url);
@@ -106,6 +106,8 @@ static void append_server_health(struct json_object *servers,const char *url,con
     json_number(server,"successes",health->checks-health->failures);
     json_number(server,"timeouts",health->timeouts);
     json_number(server,"connect_ms",health->connect_ms);
+    if (health->probe_http_version)
+        json_string(server,"probe_http_version",health->probe_http_version==2 ? "HTTP/2" : "HTTP/1.1");
     json_object_object_add(server,"connected",json_object_new_boolean(health->connected &&
         time(NULL)-health->checked<90));
     json_object_object_add(server,"reused",json_object_new_boolean(health->reused));
@@ -127,29 +129,59 @@ static void append_server_health(struct json_object *servers,const char *url,con
                 health->certificate_error ? "Ошибка сертификата TLS" :
                 health->timed_out ? "Тайм-аут DNS" : health->failed ? "Ошибка обмена DNS" : "");
     json_object_array_add(servers,server);
+    return server;
 }
 static void add_upstreams(struct json_object *result,struct configuration *c) {
     struct json_object *servers=json_object_new_array();
     json_object_object_add(result,"upstreams",servers);
+    struct server_sample {
+        struct upstream_health health;
+        const char *url,*pool,*preferred;
+        char *group_url;
+        bool gateway;
+    };
     pthread_mutex_lock(&health_lock);
-    for (unsigned pool=0;pool<3;pool++) {
+    size_t capacity=c->upstream_count+c->fallback_count+c->gateway_count+c->group_server_count;
+    struct server_sample *samples=calloc(capacity,sizeof(*samples));
+    size_t used=0;
+    bool ok=samples || !capacity;
+    for (unsigned pool=0;ok && pool<3;pool++) {
         if (pool<2 && c->gateway_mode && !c->gateway_fallback) continue;
         struct upstream *list=pool==2 ? c->gateways : pool ? c->fallbacks : c->upstreams;
         size_t count=pool==2 ? (c->gateway_mode ? c->gateway_count : 0) : pool ? c->fallback_count : c->upstream_count;
         for (size_t i=0;i<count;i++) {
-            append_server_health(servers,list[i].url,pool==1 ? "reserve" : "primary",&list[i].health);
-            struct json_object *row=json_object_array_get_idx(servers,json_object_array_length(servers)-1);
-            if (pool==2) json_object_object_add(row,"gateway",json_object_new_boolean(true));
-            if (pool_prefers_fast(c,pool) && i==c->choices[pool].index && !list[i].health.failed) {
-                json_string(row,"preferred_reason",c->choices[pool].reason ? c->choices[pool].reason : "order");
-            }
+            struct server_sample *sample=&samples[used++];
+            sample->url=list[i].url;
+            sample->health=list[i].health;
+            sample->pool=pool==1 ? "reserve" : "primary";
+            sample->gateway=pool==2;
+            if (pool_prefers_fast(c,pool) && i==c->choices[pool].index && !list[i].health.failed)
+                sample->preferred=c->choices[pool].reason ? c->choices[pool].reason : "order";
         }
     }
-    for (size_t i=0;i<c->group_server_count;i++)
-        append_server_health(servers,c->group_servers[i].url,"group",&c->group_servers[i].status);
+    /* A group reload can replace its URL strings after we release the lock. */
+    for (size_t i=0;ok && i<c->group_server_count;i++) {
+        struct server_sample *sample=&samples[used++];
+        sample->group_url=strdup(c->group_servers[i].url);
+        sample->url=sample->group_url;
+        sample->health=c->group_servers[i].status;
+        sample->pool="group";
+        ok=sample->url!=NULL;
+    }
     pthread_mutex_unlock(&health_lock);
+    if (!ok) json_string(result,"error","Insufficient memory for server status");
+    for (size_t i=0;i<used;i++) {
+        struct server_sample *sample=&samples[i];
+        if (ok) {
+            struct json_object *row=append_server_health(servers,sample->url,sample->pool,&sample->health);
+            if (sample->gateway) json_object_object_add(row,"gateway",json_object_new_boolean(true));
+            if (sample->preferred) json_string(row,"preferred_reason",sample->preferred);
+        }
+        free(sample->group_url);
+    }
+    free(samples);
 }
-static void handle_control(int listener,struct configuration *c,struct configuration *inspector,struct host_table *hosts) {
+static void handle_control(struct worker_pool *pool,int listener,struct configuration *c,struct configuration *inspector,struct host_table *hosts) {
     int fd=accept(listener,NULL,NULL);
     if (fd<0) return;
     struct timeval timeout={1,0};
@@ -185,6 +217,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
     if (sscanf(request,"%7s %2047s",method,target)!=2) { close(fd); return; }
     struct json_object *result=NULL;
     int status=200;
+    char *journal_body=NULL;
     bool journal_export=!strcmp(method,"GET") && !strcmp(target,"/journal");
     if (!strcmp(method,"GET") && !strcmp(target,"/watchdog")) {
         result=json_object_new_object();
@@ -195,7 +228,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
         json_object_object_add(result,"stock_allowed",json_object_new_boolean(!c->gateway_mode || c->gateway_fallback));
     } else if (journal_export) {
         pthread_mutex_lock(&telemetry_lock);
-        result=telemetry_journal_rows(c->telemetry);
+        journal_body=telemetry_journal_export(c->telemetry);
         pthread_mutex_unlock(&telemetry_lock);
     } else if (!strcmp(method,"GET") && (!strncmp(target,"/runtime?",9) || !strcmp(target,"/runtime") ||
                                  !strncmp(target,"/snapshot?",10) || !strcmp(target,"/snapshot"))) {
@@ -222,6 +255,7 @@ static void handle_control(int listener,struct configuration *c,struct configura
         pthread_mutex_lock(&cache_lock);
         json_number(result,"cache_entries",c->cache.used);
         pthread_mutex_unlock(&cache_lock);
+        pool_snapshot(pool,result);
         network_snapshot(result);
         add_upstreams(result,c);
     } else if (!strcmp(method,"GET") && !strcmp(target,"/upstreams")) {
@@ -233,6 +267,8 @@ static void handle_control(int listener,struct configuration *c,struct configura
         struct dns_ai_profiles profiles = hosts->ai_profiles;
         json_number(result,"profiles",profiles.legacy);
         json_number(result,"profiles_grok",profiles.grok);
+        json_number(result,"profiles_openrouter",profiles.openrouter);
+        json_number(result,"profiles_mixed",profiles.mixed);
         struct json_object *errors = json_object_new_object();
         struct json_object *failed = json_object_new_object();
         J *statistics=json_object_new_object();
@@ -385,17 +421,16 @@ static void handle_control(int listener,struct configuration *c,struct configura
         result=json_object_new_object();
         json_object_object_add(result,"ok",json_object_new_boolean(status==200));
     } else { status=404; result=json_object_new_object(); json_string(result,"error","unsupported endpoint"); }
-    if (!result) { close(fd); return; }
-    const char *text=json_object_to_json_string_ext(result,JSON_C_TO_STRING_PLAIN);
+    if (!result && !journal_body) { close(fd); return; }
+    const char *text=journal_body ? journal_body : json_object_to_json_string_ext(result,JSON_C_TO_STRING_PLAIN);
     char header[256];
     int n=snprintf(header,sizeof(header),"HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
         "Cache-Control: no-store\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n",
         status,status==200 ? "OK" : "Error",strlen(text));
     if (n>0 && n<(int)sizeof(header) && !socket_io(fd,(uint8_t *)header,(size_t)n,true))
         socket_io(fd,(uint8_t *)text,strlen(text),true);
-    if (journal_export) pthread_mutex_lock(&telemetry_lock);
+    free(journal_body);
     json_object_put(result);
-    if (journal_export) pthread_mutex_unlock(&telemetry_lock);
     close(fd);
 }
 
@@ -405,7 +440,7 @@ void *control_run(void *opaque) {
         maintain_connections(context->inspector, true);
         struct pollfd ready={context->listener,POLLIN,0};
         if (poll(&ready,1,100)>0 && (ready.revents&POLLIN))
-            handle_control(context->listener,context->config,context->inspector,context->hosts);
+            handle_control(context->pool,context->listener,context->config,context->inspector,context->hosts);
     }
     return NULL;
 }

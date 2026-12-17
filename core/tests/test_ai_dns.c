@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "manager.h"
+#include <sys/socket.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,6 +174,7 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
         *status = 403;
         const char *page = "location is not supported";
         if (strstr(url, "/cdn-cgi/trace")) { *status = 200; page = "loc=RU\n"; }
+        if (strstr(url, "openrouter.ai")) *status=451;
         if (strstr(url, "grok.com")) page = "<p>This service is not available in your region.</p>";
         assert(!m_buffer(body, page, strlen(page)));
         return 0;
@@ -199,6 +204,9 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
     } else if (strstr(url, "generativelanguage.googleapis.com")) {
         *status = 400;
         assert(!m_buffer(body, "API_KEY_INVALID", 15));
+    } else if (strstr(url,"openrouter.ai/api/")) {
+        const char *models="{\"data\":{\"count\":12}}";
+        *status=200; assert(!m_buffer(body,models,strlen(models)));
     } else if (strstr(url, "grok.com/rest/app-chat/conversations")) {
         const char *reply = "{\"code\":16,\"message\":\"No credentials presented. [WKE=unauthenticated:no-credentials]\"}";
         *status = 401;
@@ -225,8 +233,11 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
             assert(prefix_limit == (96U << 10));
             page = "<title>Claude</title><form><input type=\"email\"></form>";
         } else {
+            if (!strcmp(url,"https://openrouter.ai/")) page="<title>OpenRouter</title>";
+            else {
             assert(!strcmp(url, "https://grok.com/") && prefix_limit == (32U << 10));
             page = "<title>Grok</title><link rel=\"canonical\" href=\"https://grok.com\"/>";
+            }
         }
         if (denied_web && strstr(url, denied_web)) {
             if (strstr(url, "claude.ai")) {
@@ -511,7 +522,7 @@ static void check_catalog_progress(struct manager *m, struct bootstrap_servers *
 
 static void check_partial_recovery(struct manager *m, struct bootstrap_servers *boot, uint8_t *wire) {
     J *catalog = m_json_parse(catalog_fixture);
-    const char *hosts[] = {"ws.chatgpt.com", "api.anthropic.com", "aistudio.google.com", "api.x.ai"};
+    const char *hosts[] = {"ws.chatgpt.com", "api.anthropic.com", "aistudio.google.com", "api.x.ai", "models.openrouter.ai"};
     for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++) {
         unsigned profile = dns_ai_profile_id(1U << i, 0);
         struct dns_question sample = {.type=1, .class_id=1};
@@ -581,6 +592,22 @@ static int isolation_test(void) {
     scan_signals();
     assert(!access("/opt/var/run/sdm-test-cert.pem",R_OK));
     assert(!transport_init("/opt/var/run/sdm-test-cert.pem"));
+    /* Verify actual socket marks for both DNS transports, including split
+     * IPv4/IPv6 allocations and the disabled state. */
+#ifdef SO_MARK
+    for (int v6=0;v6<=1;v6++) {
+        unsigned expected=dns_isolation_mark(v6!=0);
+        for (int udp=0;udp<=1;udp++) {
+            int fd=socket(v6 ? AF_INET6 : AF_INET,udp ? SOCK_DGRAM : SOCK_STREAM,0);
+            assert(fd>=0);
+            unsigned applied=0;
+            socklen_t len=sizeof(applied);
+            assert(dns_mark_upstream(fd,v6 ? "2606:4700:4700::1001" : "1.0.0.1")==expected);
+            assert(!getsockopt(fd,SOL_SOCKET,SO_MARK,&applied,&len) && applied==expected);
+            close(fd);
+        }
+    }
+#endif
     isolation_fixture=true;
     struct manager m={0};
     struct upstream server;
@@ -656,8 +683,15 @@ int main(int argc,char **argv) {
         "{\"id\":\"fast\",\"name\":\"Fast\",\"url\":\"https://fast.example.net/dns-query\"},"
         "{\"id\":\"full\",\"name\":\"Full\",\"url\":\"https://full.example.net/dns-query\"},"
         "{\"id\":\"reserve\",\"name\":\"Reserve\",\"url\":\"https://reserve.example.net/dns-query\"}]}");
+    J *custom_catalog=m_copy(catalog);
+    J *manual=m_json_parse("[\"tls://manual.example.net\",\"https://fast.example.net/dns-query\",\"tls://127.0.0.1\"]");
+    catalog_add_manual(custom_catalog,manual);
+    struct ai_candidate merged[AI_MAX_CANDIDATES];
+    assert(catalog_candidates(custom_catalog,merged)==4 && !strcmp(merged[3].url,"tls://manual.example.net"));
+    json_object_put(custom_catalog); json_object_put(manual);
     assert(catalog_valid(catalog) && !m_ai_url("https://127.0.0.1/dns-query") &&
            m_ai_url("https://example.net:8443/dns-query") && !m_ai_url("https://example.net/dns-query?x=1"));
+    assert(domain_profile("*.openrouter.ai")==DNS_AI_OPENROUTER && !domain_profile("notopenrouter.ai"));
     assert(domain_profile("*.openai.com") == 1 && domain_profile("notopenai.com") == 0 &&
            domain_profile("api.anthropic.com") == 2 && domain_profile("generativelanguage.googleapis.com") == 4);
     assert(domain_profile("*.oaistatsig.com") == 1 && domain_profile("cdn.openaimerge.com") == 1 &&
@@ -806,7 +840,7 @@ int main(int argc,char **argv) {
     /* A timer inherited from an older build cannot postpone the first
      * independent standby until the next half-hour. */
     m_num(seed,"next_alternative",time(NULL)+AI_ALTERNATIVE_SECONDS);
-    for (unsigned service=1;service<=DNS_AI_GROK;service<<=1) {
+    for (unsigned service=1;service<=DNS_AI_OPENROUTER;service<<=1) {
         unsigned id=dns_ai_profile_id(service,0);
         reserve_down=true;
         J *none=scan(&m,id,seed,catalog,&boot,wire,NULL);
@@ -871,6 +905,7 @@ int main(int argc,char **argv) {
         assert(!m_ai_standby_until(grace,id,checked+AI_RECENT_SUCCESS_SECONDS+1));
         assert(strstr(m_str(m_get(grace,"reserve_failure"),"detail"),"IPv6"));
         m_num(m_get(m_get(grace,"history"),reserve),"until",0);
+        standby_https_error=PROBE_CERT; /* A hard TLS error revokes even the last standby. */
         J *lost=scan_route(&m,id,grace,catalog,&boot,wire,NULL,REFILL);
         assert(!m_get(lost,"standby_urls") && !m_bool(m_get(lost,"reserve_failure"),"retained"));
         assert(m_str(m_get(lost,"reserve_scan"),"marks")[2]=='-');
@@ -1076,6 +1111,12 @@ int main(int argc,char **argv) {
         save_probe(proofs,reserve,&timeout,1,false,at+2);
         assert(!proof_until(m_get(proofs,reserve),1,at+3));
         m_add(proofs,reserve,json_object_get(verified));
+        struct ai_probe transient={.https_retry=true};
+        for (unsigned repeat=0;repeat<3;repeat++) {
+            save_probe(proofs,reserve,&transient,1,false,at+repeat+1);
+            assert(proof_until(m_get(proofs,reserve),1,at+repeat+2)==expiry);
+            assert(!proof_until(m_get(proofs,reserve),1,expiry+1));
+        }
         timeout.services[0]=AI_BLOCKED;
         save_probe(proofs,reserve,&timeout,1,false,at+3);
         assert(!proof_until(m_get(proofs,reserve),1,at+4));
@@ -1130,8 +1171,16 @@ int main(int argc,char **argv) {
     json_object_put(catalog);
     assert(dns_ai_profile("0") == 0 && dns_ai_profile("39") == 39);
     assert(dns_ai_profile("40") == 40 && dns_ai_profile("64") == 64 && dns_ai_profile("79") == 79 &&
-           dns_ai_profile("80") == DNS_AI_PROFILE_COUNT && dns_ai_profile("32") == DNS_AI_PROFILE_COUNT &&
+           dns_ai_profile("80") == 80 && dns_ai_profile("159") == 159 && dns_ai_profile("160") == DNS_AI_PROFILE_COUNT && dns_ai_profile("32") == DNS_AI_PROFILE_COUNT &&
            dns_ai_profile("07") == DNS_AI_PROFILE_COUNT);
+    for(unsigned mask=1;mask<=DNS_AI_SERVICE_MASK;mask++) {
+        for(unsigned transport=0;transport<=4;transport++) {
+            unsigned id=dns_ai_profile_id(mask,transport);
+            struct dns_ai_profiles selected={0};
+            dns_ai_profiles_add(&selected,id);
+            assert(dns_ai_profiles_have(selected,id) && dns_ai_services(id)==mask && dns_ai_transport(id)==transport);
+        }
+    }
     assert(dns_ai_profile_id(7, 4) == 39 && dns_ai_profile_id(8, 3) == 64 && dns_ai_services(79) == 15);
     assert(m_ai_route("quic://resolver.example.net", 64) &&
            !m_ai_route("https://resolver.example.net/dns-query", 64));

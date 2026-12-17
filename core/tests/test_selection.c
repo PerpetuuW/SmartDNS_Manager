@@ -6,7 +6,7 @@
 pthread_mutex_t health_lock=PTHREAD_MUTEX_INITIALIZER;
 
 static void test_incidents(void) {
-    struct sockaddr_in addr[2]={0};
+    struct sockaddr_in addr[3]={0};
     int sockets[2];
     for (int i=0;i<2;i++) {
         addr[i].sin_family=AF_INET;
@@ -30,9 +30,31 @@ static void test_incidents(void) {
     struct json_object *snap=json_object_new_object();
     network_snapshot(snap);
     assert(!json_object_array_length(json_object_object_get(snap,"network_history")));
+    uint64_t start=dns_now_ms();
+    network_set_probe_start(0,start-200);
+    network_set_probe_start(2,start-50);
     strcpy(s.host,"private.test");
     observe_network(&s,false,true);
+    network_set_probe_start(0,0);
+    network_set_probe_start(2,0);
     network_wait_result(true,"missing",32,800);
+    int udp=socket(AF_INET,SOCK_DGRAM,0);
+    addr[2].sin_family=AF_INET;
+    addr[2].sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    socklen_t slen=sizeof(addr[2]);
+    assert(udp>=0 && !bind(udp,(struct sockaddr *)&addr[2],slen));
+    assert(!getsockname(udp,(struct sockaddr *)&addr[2],&slen));
+    network_tick(addr);
+    struct sockaddr_in client;
+    uint8_t packet[512];
+    ssize_t received=recvfrom(udp,packet,sizeof(packet)-16,MSG_DONTWAIT,(struct sockaddr *)&client,&slen);
+    assert(received>12);
+    packet[2]|=0x80;
+    dns_put16(packet+6,1);
+    const uint8_t rr[]={0xc0,12,0,1,0,1,0,0,0,30,0,4,192,0,2,1};
+    memcpy(packet+received,rr,sizeof(rr));
+    assert(sendto(udp,packet,received+sizeof(rr),0,(struct sockaddr *)&client,slen)>0);
+    close(udp);
     for (int i=0;i<20;i++) {
         network_tick(addr);
         poll(NULL,0,1);
@@ -48,10 +70,25 @@ static void test_incidents(void) {
     assert(!json_object_get_boolean(json_object_object_get(event,"active")));
     assert(!strcmp(json_object_get_string(json_object_object_get(event,"tcp_cloudflare")),"ok"));
     assert(!strcmp(json_object_get_string(json_object_object_get(event,"tcp_google")),"failed"));
+    assert(!strcmp(json_object_get_string(json_object_object_get(event,"dns_cloudflare")),"ok"));
+    assert(json_object_get_int(json_object_object_get(json_object_object_get(event,"stale_reasons"),"missing"))==1);
     assert(json_object_get_int(json_object_object_get(event,"stale_misses"))==1);
     assert(json_object_get_int(json_object_object_get(event,"max_queue_ms"))==32);
     assert(json_object_object_get(json_object_object_get(event,"transports"),"DoT"));
     assert(!strstr(json_object_to_json_string(snap),"private.test"));
+    assert(json_object_get_int(json_object_object_get(event,"active_probes"))==2);
+    assert(json_object_get_int64(json_object_object_get(event,"oldest_probe_ms"))>=200);
+    s.health.failed=s.health.timed_out=true;
+    observe_network(&s,false,false);
+    network_pause(&(struct configuration){0});
+    network_snapshot(snap);
+    event=json_object_array_get_idx(json_object_object_get(snap,"network_history"),0);
+    assert(json_object_object_get(event,"active_probes") &&
+           !json_object_get_int(json_object_object_get(event,"active_probes")));
+    assert(json_object_object_get(event,"oldest_probe_ms") &&
+           !json_object_get_int64(json_object_object_get(event,"oldest_probe_ms")));
+    s.health=(struct upstream_health){0};
+    observe_network(&s,true,false);
     for (int i=0;i<10;i++) {
         network_pause(&(struct configuration){0});
         observe_network(&s,true,false);

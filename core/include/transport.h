@@ -21,6 +21,7 @@ struct upstream_health {
     struct tls_failure tls_error, probe_error;
     time_t probe_error_at;
     bool probe_error_active;
+    uint8_t http_version, probe_http_version;
     uint64_t watchdog_until_ms;
     bool watchdog_ok;
     uint64_t checks, failures, latency_ms, timeouts;
@@ -40,13 +41,22 @@ struct upstream {
     size_t address_count;
     uint64_t address_expires, last_used;
     struct upstream_health health;
-    bool short_idle, public_only, isolated;
+    bool short_idle, public_only;
+    uint8_t ai_tls_uses;
+    unsigned isolation_mark;
 };
+/* Only a client exchange on an already open DNS-AI TLS socket earns the
+ * longer burst window. One-off sessions keep their short idle timeout. */
+static inline unsigned upstream_idle_ms(const struct upstream *s, bool extra_slot) {
+    if (!extra_slot && !s->short_idle) return 90000U;
+    return s->ai_tls_uses>=2 ? 45000U : 12000U;
+}
 #define SDM_ISOLATION_BIT 0x01000000U
 #define SDM_ISOLATION_ACTIVE "/opt/var/run/smartdns-dns-isolated"
 #define SDM_ISOLATION_V4 SDM_ISOLATION_ACTIVE ".4"
 #define SDM_ISOLATION_V6 SDM_ISOLATION_ACTIVE ".6"
-bool dns_mark_upstream(int fd, const char *ip);
+unsigned dns_isolation_mark(bool v6);
+unsigned dns_mark_upstream(int fd, const char *ip);
 struct pool_choice {
     size_t index;
     uint64_t switched_ms;
@@ -75,7 +85,7 @@ void dns_set_cancel_fd(int fd);
 bool dns_cancelled(void);
 /* A validated SERVFAIL/REFUSED reply is available in answer. Other nonzero
  * returns denote a failed transport or invalid packet, with no usable reply. */
-enum { UPSTREAM_DNS_ERROR = 1 };
+enum { UPSTREAM_DNS_ERROR = 1, UPSTREAM_PEER_CLOSED = -3 };
 bool upstream_recovery_probe(struct upstream *,const struct bootstrap_servers *,
                              uint8_t answer[DNS_MAX_PACKET],uint64_t deadline);
 bool dns_unsigned_reply(struct upstream *server, const struct bootstrap_servers *bootstrap,

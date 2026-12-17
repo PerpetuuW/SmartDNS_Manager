@@ -8,12 +8,13 @@
 #define DNS_MAX_PACKET 65535
 #define DNS_REQUEST_TIMEOUT_MS 8000
 #define DNS_MAX_NAME 254
-#define DNS_AI_SERVICE_COUNT 4U
+#define DNS_AI_SERVICE_COUNT 5U
+#define DNS_AI_OPENROUTER (1U << 4)
 #define DNS_AI_GEMINI (1U << 2)
 #define DNS_AI_GROK (1U << 3)
 #define DNS_AI_SERVICE_MASK ((1U << DNS_AI_SERVICE_COUNT) - 1U)
 #define DNS_AI_LEGACY_PROFILE_COUNT 40U
-#define DNS_AI_PROFILE_COUNT (2U * DNS_AI_LEGACY_PROFILE_COUNT)
+#define DNS_AI_PROFILE_COUNT (4U * DNS_AI_LEGACY_PROFILE_COUNT)
 #define DNS_AI_STATE_LIMIT (512U << 10)
 #ifndef AI_RECOVERY_CLIENT_MS
 #define AI_RECOVERY_CLIENT_MS 1500U
@@ -29,24 +30,28 @@ unsigned dns_ai_profile(const char *text);
 /* Preserve the legacy IDs written to snapshots and to the resolver state. */
 static inline unsigned dns_ai_profile_id(unsigned services, unsigned transport) {
     return (services & (DNS_AI_GROK - 1U)) + DNS_AI_GROK * transport +
-           (services & DNS_AI_GROK ? DNS_AI_LEGACY_PROFILE_COUNT : 0U);
+           (services / DNS_AI_GROK) * DNS_AI_LEGACY_PROFILE_COUNT;
 }
 static inline unsigned dns_ai_services(unsigned profile) {
-    return (profile % DNS_AI_GROK) | (profile >= DNS_AI_LEGACY_PROFILE_COUNT ? DNS_AI_GROK : 0U);
+    return (profile % DNS_AI_GROK) | ((profile / DNS_AI_LEGACY_PROFILE_COUNT) * DNS_AI_GROK);
 }
 static inline unsigned dns_ai_transport(unsigned profile) {
     return profile % DNS_AI_LEGACY_PROFILE_COUNT / DNS_AI_GROK;
 }
 
-struct dns_ai_profiles { uint64_t legacy, grok; };
-static inline bool dns_ai_profiles_have(struct dns_ai_profiles profiles, unsigned id) {
-    return id < DNS_AI_PROFILE_COUNT &&
-           ((id < DNS_AI_LEGACY_PROFILE_COUNT ? profiles.legacy : profiles.grok) &
-            (UINT64_C(1) << (id % DNS_AI_LEGACY_PROFILE_COUNT)));
+struct dns_ai_profiles { uint64_t legacy, grok, openrouter, mixed; };
+static inline bool dns_ai_profiles_any(struct dns_ai_profiles p) {
+    return p.legacy || p.grok || p.openrouter || p.mixed;
 }
-static inline void dns_ai_profiles_add(struct dns_ai_profiles *profiles, unsigned id) {
-    if (id < DNS_AI_LEGACY_PROFILE_COUNT) profiles->legacy |= UINT64_C(1) << id;
-    else if (id < DNS_AI_PROFILE_COUNT) profiles->grok |= UINT64_C(1) << (id - DNS_AI_LEGACY_PROFILE_COUNT);
+static inline bool dns_ai_profiles_have(struct dns_ai_profiles p, unsigned id) {
+    const uint64_t banks[]={p.legacy,p.grok,p.openrouter,p.mixed};
+    return id<DNS_AI_PROFILE_COUNT &&
+        (banks[id/DNS_AI_LEGACY_PROFILE_COUNT] & (UINT64_C(1) << (id % DNS_AI_LEGACY_PROFILE_COUNT)));
+}
+static inline void dns_ai_profiles_add(struct dns_ai_profiles *p, unsigned id) {
+    uint64_t *banks[]={&p->legacy,&p->grok,&p->openrouter,&p->mixed};
+    if(id<DNS_AI_PROFILE_COUNT)
+        *banks[id/DNS_AI_LEGACY_PROFILE_COUNT] |= UINT64_C(1) << (id % DNS_AI_LEGACY_PROFILE_COUNT);
 }
 
 struct dns_question {

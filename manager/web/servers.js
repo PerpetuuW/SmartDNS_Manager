@@ -22,6 +22,7 @@ function probeFailure(s){
 function upstreamExchangeDetails(s){
  if(s.timeouts===undefined)return '';
  return `<div>Успехов ${num(s.successes)} · тайм-аутов ${num(s.timeouts)}</div>
+  ${s.probe_http_version?'<div>Фоновая проверка · '+esc(s.probe_http_version)+'</div>':''}
   <div>TLS ${s.tls_verified?'подтверждён':'без подтверждения'}</div>
   <div>${s.connected?'Соединение было открыто после обмена':'Открытое соединение не зафиксировано'}${s.reused?' · повторное использование':''}</div>
   ${s.connect_ms?`<div>Установка соединения ${ms(s.connect_ms)}</div>`:''}${probeFailure(s)}`;
@@ -66,8 +67,18 @@ function upstreamTable(data){
  return `<div class="adaptive-list upstream-list"><div class="adaptive-table upstream-table">${table(headings,rows)}</div>
   <ul class="adaptive-cards upstream-cards" role="list" aria-label="DNS-серверы">${cards}</ul></div>`;
 }
+function statusFilter(){
+ return new URLSearchParams(location.hash.split('?')[1]).get('profile')||'';
+}
 function upstreamStatus(data){
- return data.error?`<p class="error-text">${esc(data.error)}</p>`:upstreamTable(data);
+ if(data.error)return `<p class="error-text">${esc(data.error)}</p>`;
+ const key=statusFilter();
+ if(!key)return upstreamTable(data);
+ const main=key==='main',p=main?dnsDraft:namedProfile(key.slice(8));
+ if(!p)return '<p class="empty">Профиль не найден</p>';
+ const addresses=new Set([...p.upstreams,...p.fallbacks]);
+ const upstreams=(data.upstreams||[]).filter(s=>main?s.pool!=='group':s.pool==='group'&&addresses.has(s.server));
+ return upstreams.length?upstreamTable({upstreams}):'<p class="empty">Нет активных серверов. Проверьте назначение групп и применение изменений.</p>';
 }
 async function refreshUpstreamStatus(){
  const container=$('#dns-server-status');
@@ -85,6 +96,7 @@ function dnsCatalogPanel(){return `<section class="panel" id="dns-catalog">
  <div class="panel-head"><h2>Каталог Smart DNS</h2><div class="actions">${ob('Обновить каталог','dns-catalog-refresh')}${ob('Добавить DNS-подписку','dns-subscription-edit','','primary')}</div></div>
  <p class="muted" id="dns-catalog-meta">Загружаем каталог…</p>
  <div class="field-grid" id="dns-catalog-filters"></div><div id="dns-catalog-results"></div>
+ <form id="manual-catalog-form" hidden><label>Адреса для ротации DNS-AI<textarea name="urls" rows="5" placeholder="По одному адресу https://, tls://, quic:// или h3:// на строку">${esc((cfg.manual_smart_dns||[]).join('\n'))}</textarea></label><button class="primary">Сохранить ручные записи</button></form>
  <h3>Внешние DNS-подписки</h3>
  <p class="muted">Укажите HTTPS-ссылку на TXT или JSON. Чтобы задействовать адрес, выберите его и сохраните профиль DNS.</p>
  <div id="dns-subscriptions"></div></section>`}
@@ -102,13 +114,13 @@ function renderCatalogFilters(){
  if(!el||!meta)return;
  const sources=cfg.dns_subscriptions||[],providers=dnsCatalog?.catalog?.providers||[];
  const old=Object.fromEntries([...el.querySelectorAll('select')].map(field=>[field.name,field.value]));
- const origin=sources.some(s=>s.id===old.origin)?old.origin:'@catalog';
+ const origin=old.origin==='@manual'?'@manual':sources.some(s=>s.id===old.origin)?old.origin:'@catalog';
  meta.textContent=[dnsCatalog?.builtin?'Встроенный каталог':'Каталог GitHub',dnsCatalog?.updated&&'Проверен '+date(dnsCatalog.updated),dnsCatalog?.error].filter(Boolean).join(' · ');
- el.innerHTML=select('origin','Источник',[['@catalog','Каталог Smart DNS'],...sources.map(s=>[s.id,s.name])],origin)+
+ el.innerHTML=select('origin','Источник',[['@catalog','Каталог Smart DNS'],['@manual','Ручные записи'],...sources.map(s=>[s.id,s.name])],origin)+
   select('provider','Поставщик',[['','Все'],...providers.map(p=>[p.id,p.name])],old.provider||'')+
   select('protocol','Протокол',[['','Все'],...Object.entries(dnsTransportNames)],old.protocol||'')+
   select('health','Доступность',[['','Любая'],...Object.entries(catalogHealth)],old.health||'')+
-  select('service','Геообход',[['','Любой'],['chatgpt','ChatGPT'],['claude','Claude'],['gemini','Gemini'],['grok','Grok']],old.service||'');
+  select('service','Геообход',[['','Любой'],['chatgpt','ChatGPT'],['claude','Claude'],['gemini','Gemini'],['grok','Grok'],['openrouter','OpenRouter']],old.service||'');
 }
 function catalogProtocol(url){
  return {'h3':'doh3','https':'doh','quic':'doq','tls':'dot'}[url.split(':')[0]];
@@ -117,6 +129,9 @@ async function renderCatalogAddresses(){
  const container=$('#dns-catalog-results'),el=$('#dns-catalog-filters');
  if(!container||!el||!el.querySelector('select'))return;
  const [origin,provider,protocol,health,service]=[...el.querySelectorAll('select')].map(f=>f.value);
+ const manual=origin==='@manual';
+ $('#manual-catalog-form').hidden=!manual;
+ for(const name of ['health','service'])el.querySelector('[name='+name+']').disabled=manual;
  el.querySelector('[name=provider]').disabled=origin!=='@catalog';
  let rows=[];
  if(origin==='@catalog'){
@@ -124,6 +139,8 @@ async function renderCatalogAddresses(){
    if(provider&&p.id!==provider)continue;
    for(const e of p.endpoints||[{url:p.url,protocol:catalogProtocol(p.url)}])rows.push({...e,name:p.name,enabled:p.enabled!==false});
   }
+ }else if(origin==='@manual'){
+  rows=(cfg.manual_smart_dns||[]).map(url=>({url,protocol:catalogProtocol(url),name:'Ручная запись',enabled:true}));
  }else{
   if(dnsCatalogSubscription?.id!==origin){
    const data=await api('dns-subscriptions?id='+encodeURIComponent(origin));
@@ -133,7 +150,7 @@ async function renderCatalogAddresses(){
   const name=(cfg.dns_subscriptions||[]).find(s=>s.id===origin)?.name||origin;
   rows=(dnsCatalogSubscription.data.endpoints||[]).map(url=>({url,protocol:catalogProtocol(url),name,enabled:true}));
  }
- rows=rows.filter(r=>(!protocol||r.protocol===protocol)&&(!health||(r.reachability||'untested')===health)&&(!service||r.services?.includes(service)));
+ rows=rows.filter(r=>(!protocol||r.protocol===protocol)&&(manual||!health||(r.reachability||'untested')===health)&&(manual||!service||r.services?.includes(service)));
  container.innerHTML=rows.length?table(['Поставщик / адрес','Протокол','Проверка',''],rows.map(r=>`<tr>
   <td>${esc(r.name)}<div class="mono server-name">${esc(r.url)}</div></td><td>${esc(dnsTransportNames[r.protocol]||r.protocol)}</td>
   <td>${esc(r.enabled?dnsCatalogStates[r.status]||'Без проверки геообхода':'Отключён')}<div class="muted">${esc(catalogHealth[r.reachability]||catalogHealth.untested)}</div></td>
@@ -161,14 +178,35 @@ async function saveDnsSubscriptions(next){
  catch(error){cfg.dns_subscriptions=previous;throw error}
  dnsCatalogSubscription=null;await refreshCatalogPanel();
 }
+async function catalogPage(){
+ const p=await api('dns-profile');
+ if(page!=='dns-catalog')return;
+ dnsDraft=p;
+ $('#content').innerHTML=profileTabs()+dnsCatalogPanel();
+ await refreshCatalogPanel();
+}
+function profileOptions(){
+ return namedProfiles().map(p=>['profile:'+p.id,p.name]);
+}
 function stageCatalogAddress(url){
- editProfile();
- const form=$('#dns-profile-form');
- const reserve=form.elements.fallbacks;
- const values=reserve.value.trim().split(/\s+/).filter(Boolean);
- if(!values.includes(url))reserve.value=[...values,url].join('\n');
- if(!reserve.closest('[hidden]'))reserve.focus();
- notice('Адрес добавлен в поле резервных серверов. Проверьте и сохраните профиль.');
+ const options=[...profileOptions(),['new','＋ Новый профиль']];
+ if(dnsDraft.mode!=='gateway')options.unshift(['main','Основной DNS']);
+ modal('Добавить сервер',`<p class="mono">${esc(url)}</p>
+  <div id="catalog-target">${select('target','Профиль',options,options[0][0])}
+  ${select('pool','Список',[['upstreams','Основные'],['fallbacks','Резервные']],options[0][0]==='main'?'fallbacks':'upstreams')}
+  <button type="button" class="primary">Открыть профиль</button></div>`);
+ const box=$('#catalog-target');
+ box.querySelector('button').onclick=()=>{
+  const target=box.querySelector('[name=target]').value,pool=box.querySelector('[name=pool]').value;
+  $('#modal').close();
+  if(target==='main')editProfile();
+  else profileForm(target==='new'?'':target.slice(8));
+  const fields=$('#modal-body form').elements;
+  const existing=['upstreams','fallbacks'].find(key=>fields[key].value.split(/\s+/).includes(url));
+  if(!existing)fields[pool].value=[fields[pool].value.trim(),url].filter(Boolean).join('\n');
+  fields[existing||pool].focus();
+  if(existing)observeError('Адрес уже есть в этом профиле.');
+ };
 }
 let dnsDraft=null;
 function poolEditor(name,title,urls){
@@ -182,7 +220,7 @@ function showProfileFields(form){
 }
 function editProfile(){
  const p=dnsDraft;
- modal('Изменить профиль DNS',`<form id="dns-profile-form">
+ modal('Основной DNS',`<form id="dns-profile-form">
   ${select('mode','Профиль',[['normal','Обычный DNS'],['gateway','Cloudflare Gateway']],p.mode)}
   <div data-gateway-fields>${select('gateway_selection','Выбор сервера Gateway',selectionModes,p.gateway_selection||'ordered')}
    ${poolEditor('gateway_endpoints','Персональные адреса Gateway (DoH или DoT)',p.gateway_endpoints||(p.endpoint?[p.endpoint]:[]))}
@@ -198,15 +236,17 @@ function editProfile(){
  showProfileFields($('#dns-profile-form'));
 }
 async function dnsPage(){
- const p=await api('dns-profile');let live;
- try{live=await api('upstreams')}catch(e){live={error:e.message}}
- if(page!=='dns')return;
+ const hash=location.hash;
+ const [p,live]=await Promise.all([api('dns-profile'),api('upstreams').catch(e=>({error:e.message}))]);
+ if(page!=='dns'||location.hash!==hash)return;
  dnsDraft=p;
- $('#content').innerHTML=`<section class="panel"><div class="panel-head"><div><h2>${p.mode==='gateway'?'Cloudflare Gateway':'Обычный DNS'}</h2>
-  <span class="muted">${(p.mode==='gateway'?p.gateway_selection:p.server_selection)==='fastest'?'Авто по задержке':'Серверы используются сверху вниз'}</span></div>
-  <div class="actions">${ob('Каталог Smart DNS','dns-catalog-open')}${btn('Изменить профиль','edit-profile','primary')}</div></div>
-  <div id="dns-server-status">${upstreamStatus(live)}</div></section><div id="catalog-host"></div>
+ $('#content').innerHTML=profileTabs()+`<section class="panel"><div class="panel-head"><h2>Состояние серверов</h2>
+  ${select('status_profile','Показать',[['','Все серверы'],['main','Основной DNS'],...profileOptions()],statusFilter())}</div>
+  <div id="dns-server-status">${upstreamStatus(live)}</div></section>
   <details class="panel"><summary>Проверка DNS-службы</summary><div class="actions">${btn('Состояние DNS-службы','engine-status')}${btn('Проверить HOSTS','engine-hosts-check')}${link('Скачать активный HOSTS','hosts')}</div>
   <form id="upstream-form">${field('url','Проверить другой сервер','','text','required placeholder="tls://dns.example.com"')}<button>Проверить</button></form>
   <output id="engine-output" aria-live="polite"></output></details>`;
+ $('#content select[name=status_profile]').onchange=e=>{
+  location.hash=e.target.value?'dns?profile='+encodeURIComponent(e.target.value):'dns';
+ };
 }

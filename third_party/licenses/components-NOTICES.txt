@@ -1,6 +1,25 @@
 Additional copyright notices for bundled library sources.
 The full library licenses accompany this file.
 
+nghttp2 1.71.0 including sfparse (MIT, see nghttp2-MIT.txt)
+Copyright (c) 2008-2009 Bjoern Hoehrmann <bjoern@hoehrmann.de>
+Copyright (c) 2008-2010 Bjoern Hoehrmann <bjoern@hoehrmann.de>
+Copyright (c) 2012 Tatsuhiro Tsujikawa
+Copyright (c) 2012 nghttp2 contributors
+Copyright (c) 2012, 2013 Tatsuhiro Tsujikawa
+Copyright (c) 2013 Tatsuhiro Tsujikawa
+Copyright (c) 2013, 2014 Tatsuhiro Tsujikawa
+Copyright (c) 2014 Tatsuhiro Tsujikawa
+Copyright (c) 2015 Tatsuhiro Tsujikawa
+Copyright (c) 2015 nghttp2 contributors
+Copyright (c) 2016 Tatsuhiro Tsujikawa
+Copyright (c) 2017 ngtcp2 contributors
+Copyright (c) 2019 nghttp3 contributors
+Copyright (c) 2022 nghttp2 contributors
+Copyright (c) 2022 nghttp3 contributors
+Copyright (c) 2023 nghttp2 contributors
+Copyright (c) 2023 sfparse contributors
+
 nghttp3 1.19.0 including sfparse (MIT, see nghttp3-MIT.txt)
 Copyright (c) 2012 nghttp2 contributors
 Copyright (c) 2013 nghttp2 contributors

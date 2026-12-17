@@ -84,7 +84,16 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   assert request(base,'/api/config')['dns_subscriptions'] == [subscription]
   assert request(base,'/api/dns-subscriptions') == {}
   assert request(base,'/api/dns-subscriptions?id=fixture-dns') == {}
+  schedule='/api/update-schedule'
+  for invalid in (-1,1440,1.5,'00:00',None):
+   request(base,schedule,'PUT',{'enabled':True,'minute':invalid},expected=400)
+  request(base,schedule,'PUT',{'enabled':'yes','minute':240},expected=400)
+  for enabled,minute in [(True,0),(True,1439),(False,240)]:
+   choice={'enabled':enabled,'minute':minute}
+   assert request(base,schedule,'PUT',choice)==choice
+   assert json.loads((data/'config.json').read_text())['manager_update']==choice
   update=request(base,'/api/manager-update/status')
+  datetime.strptime(update['router_time'], '%H:%M')
   assert update['current']==VERSION and update['stage']=='idle' and update['supported'] is False
   request(base,'/api/manager-update/upload','POST',b'\x1f\x8b\x00',expected=403)
   request(base,'/api/manager-update/check','POST',expected=403,headers={'X-SmartDNS-Update':'1','Sec-Fetch-Site':'cross-site'})

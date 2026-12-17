@@ -97,6 +97,7 @@ J *m_default(void);
 J *m_named_profile(J *config, const char *id);
 int m_validate(struct manager *, J *);
 int m_interval_minutes(J *settings);
+J *m_ai_domains(void);
 J *m_ai_group_profiles(J *);
 bool m_ai_url(const char *);
 bool m_ai_route(const char *, unsigned);
@@ -163,6 +164,10 @@ bool m_manager_stopping(void);
 int m_openwrt_guard(bool release);
 int m_install_main(int, char **);
 int m_update_main(int, char **);
+int m_manager_lock(struct manager *);
+int m_schedule_cli(struct manager *, int, char **);
+void m_update_tick(struct manager *, time_t);
+bool m_valid_schedule(J *);
 void m_update_http(struct manager *, const char *, const char *, bool, int,
                    const char *, size_t, size_t, struct response *);
 #endif

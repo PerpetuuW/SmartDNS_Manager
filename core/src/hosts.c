@@ -95,7 +95,7 @@ static bool valid_pattern(char *s, struct host_table *t) {
 unsigned dns_ai_profile(const char *text) {
     if (*text < '0' || *text > '9') return DNS_AI_PROFILE_COUNT;
     unsigned profile = (unsigned)(*text++ - '0');
-    if (*text >= '0' && *text <= '9' && profile)
+    while (*text >= '0' && *text <= '9' && profile && profile<DNS_AI_PROFILE_COUNT)
         profile = profile * 10U + (unsigned)(*text++ - '0');
     if (*text || profile >= DNS_AI_PROFILE_COUNT || (profile && !dns_ai_services(profile)))
         return DNS_AI_PROFILE_COUNT;

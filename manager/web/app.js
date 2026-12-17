@@ -89,7 +89,6 @@ const sectionIcons = {
   home: 'grid',
   sources: 'download',
   records: 'list',
-  dns: 'globe',
   diagnostics: 'activity',
   settings: 'settings',
 };
@@ -97,7 +96,6 @@ const subtitles = {
   home: 'Всё важное — на одном экране.',
   sources: 'Подписки и поставщики DNS-записей.',
   records: 'Ваши правила разрешения доменов.',
-  dns: 'Зашифрованные запросы и состояние службы.',
   diagnostics: 'Проверка доменов и статистика DNS-запросов.',
   settings: 'Параметры и резервные копии.',
 };
@@ -105,7 +103,6 @@ const titles = {
   home: 'Обзор',
   sources: 'Источники',
   records: 'DNS-записи',
-  dns: 'DNS и DoQ',
   diagnostics: 'Диагностика и статистика',
   settings: 'Настройки',
 };
@@ -113,30 +110,30 @@ Object.assign(titles, {
   profiles: 'DNS-профили',
   groups: 'Группы правил',
   logs: 'Журнал DNS-запросов',
-  dns: 'DNS-серверы',
 });
 Object.assign(subtitles, {
-  profiles: 'Основные и резервные серверы для групп доменов.',
+  profiles: 'Основные и резервные серверы для сети и отдельных групп.',
   groups: 'Правила по назначению, общие переключатели и явное применение.',
   logs: 'Реальные ответы и способы обработки, без записи на флешку.',
 });
 Object.assign(sectionIcons, { profiles: 'globe', groups: 'layers', logs: 'list' });
 async function load() {
-  page = location.hash.slice(1) || 'home';
+  page = location.hash.slice(1).split('?')[0] || 'home';
   if (page === 'updates') page = 'settings';
   if (page === 'statistics') page = 'diagnostics';
-  if (!titles[page]) page = 'home';
-  $('#title').textContent = titles[page];
-  $('#subtitle').textContent = subtitles[page];
+  let navPage = page === 'dns' || page === 'dns-catalog' ? 'profiles' : page;
+  if (!Object.hasOwn(titles, navPage)) navPage = page = 'home';
+  $('#title').textContent = titles[navPage];
+  $('#subtitle').textContent = subtitles[navPage];
   $('#home-uptime').hidden = true;
-  $('#section-icon use').setAttribute('href', '#i-' + sectionIcons[page]);
+  $('#section-icon use').setAttribute('href', '#i-' + sectionIcons[navPage]);
   setNav(false);
   document
     .querySelectorAll('nav a')
     .forEach(
       (a) => (
-        a.classList.toggle('active', a.hash === '#' + page),
-        a.setAttribute('aria-current', a.hash === '#' + page ? 'page' : 'false')
+        a.classList.toggle('active', a.hash === '#' + navPage),
+        a.setAttribute('aria-current', a.hash === '#' + navPage ? 'page' : 'false')
       ),
     );
   const requested = page;
@@ -185,6 +182,7 @@ async function render() {
     sources,
     records,
     dns: dnsPage,
+    'dns-catalog': catalogPage,
     profiles: profilesPage,
     diagnostics,
     settings,
@@ -192,6 +190,7 @@ async function render() {
     logs: journalPage,
   }[page];
   try {
+    if((page==='groups'||page==='profiles')&&!aiDomains)aiDomains=await api('ai-domains');
     await fn();
   } catch (e) {
     notice(e.message, true);
@@ -238,7 +237,7 @@ function addIsolationSetting(section, mode) {
   const messages = {
     ready: enabled ? 'Ожидание применения правил. Повторная проверка каждые 30 секунд.'
       : 'Для внешних DNS-серверов и HTTPS-проверок DNS-AI. Трафик устройств не меняется.',
-    active: 'Изоляция DNS и HTTPS-проверок DNS-AI работает.',
+    active: 'Изоляция DNS и HTTPS-проверок DNS-AI работает. Метки выбраны автоматически.',
     partial: 'Изоляция работает частично.',
     order_both: 'Нарушен порядок входящих и исходящих правил. Менеджер повторит проверку автоматически.',
     order_in: 'Нарушен порядок входящих правил. Менеджер повторит проверку автоматически.',
@@ -259,7 +258,7 @@ function addIsolationSetting(section, mode) {
     mangle: 'Недоступна таблица mangle. Проверьте поддержку iptables в прошивке.',
     chains: 'Не найдены нужные цепочки D2K. Проверьте версию и состояние D2K.',
     policy: 'Не удалось прочитать правила маршрутизации роутера.',
-    conflict: 'Метка 0x01000000 уже используется. Изоляция не применяется.',
+    conflict: enabled ? 'Нет свободной метки. Подбор повторится автоматически.' : 'Нет свободной метки для изоляции.',
   };
   section.insertAdjacentHTML('beforeend', toggle('dns_isolation', 'Изолировать DNS и проверки DNS-AI от D2K', enabled));
   const input = section.querySelector('input[name=dns_isolation]');
@@ -275,7 +274,7 @@ function addIsolationSetting(section, mode) {
       held_busy: 'xtables занят, правила сохранены', busy: 'xtables занят',
       held_mangle: 'ошибка чтения mangle, правила сохранены', mangle: 'недоступна таблица mangle',
       held_policy: 'ошибка чтения маршрутов, правила сохранены', policy: 'недоступны маршруты',
-      stopped: 'D2K остановлен', chains: 'неполные правила D2K', conflict: 'метка занята',
+      stopped: 'D2K остановлен', chains: 'неполные правила D2K', conflict: 'нет свободной метки',
       socket: 'ошибка SO_MARK', rules: 'ошибка применения правил',
       order_both: 'нарушен порядок в обеих цепочках',
       order_in: 'нарушен порядок входящих правил', order_out: 'нарушен порядок исходящих правил',
@@ -284,7 +283,7 @@ function addIsolationSetting(section, mode) {
     const details = document.createElement('p');
     details.className = 'muted';
     details.textContent = (mode.isolation_backend ? mode.isolation_backend + ' · ' : '') + ['ipv4', 'ipv6'].map((key) =>
-      `IP${key.slice(2)} — ${labels[mode['isolation_' + key]] || 'нет данных'}`).join(' · ');
+      `IP${key.slice(2)} — ${labels[mode['isolation_' + key]] || 'нет данных'}${mode['isolation_mark_' + key] ? ' · ' + mode['isolation_mark_' + key] : ''}`).join(' · ');
     section.append(details);
   }
   if (enabled && code === 'missing') {
@@ -317,8 +316,8 @@ async function settings() {
     <section class="panel"><h2>Интерфейс</h2>
   <label class="toggle"><input id="simple-view" type="checkbox" ${document.documentElement.hasAttribute('data-simple') ? 'checked' : ''}>Упрощённое оформление</label>
   <p class="muted">Отключает анимацию, размытие и свечение в этом браузере. Удобно для удалённого рабочего стола.</p>
- </section><section class="panel"><h2>Доступ к панели</h2>${toggle('reverse_proxy', 'Разрешить доступ через обратный прокси', cfg.reverse_proxy === true)}<p class="muted">Для доступа по внешнему адресу настройте HTTPS и авторизацию на прокси. У панели собственного пароля нет.</p></section>
-    ${managerUpdatePanel()}
+ <h3 class="panel-access-title">Доступ к панели</h3>${toggle('reverse_proxy', 'Разрешить доступ через обратный прокси', cfg.reverse_proxy === true)}<p class="muted">Для доступа по внешнему адресу настройте HTTPS и авторизацию на прокси. У панели собственного пароля нет.</p></section>
+    ${managerUpdatePanel(cfg.manager_update)}
   </div>
   <section class="panel"><h2>Резервные копии</h2><div class="actions">${btn('Создать копию', 'backup', 'primary')}${link('Экспорт архива', 'archive')}${link('Экспорт настроек', 'config')}${link('Экспорт HOSTS', 'hosts')}</div>${table(['Копия', 'Размер', 'Действия'], backups.map((b) => `<tr><td>${date(b.time)}</td><td>${Math.round(b.size / 1024)} КБ</td><td><div class="actions">${btn('Восстановить', 'restore:' + b.id, 'small')}${link('JSON', 'backup', b.id)}</div></td></tr>`).join(''))}<form id="restore-form"><label>Восстановить snapshot.json или экспорт настроек<input type="file" name="file" accept=".json" required></label><button>Проверить файл и восстановить</button></form><p class="muted">Архив содержит snapshot.json. Для восстановления сначала извлеките его.</p></section><details class="panel"><summary>Дополнительно</summary><section class="panel"><h2>Обслуживание</h2><div class="actions">${btn('Использовать встроенный DNS-список', 'builtin')}${btn('Сбросить настройки менеджера', 'reset', 'danger')}</div><p class="muted">Встроенный снимок становится отдельным локальным источником. Ручные правила и исключения сохраняются. Сброс не меняет настройки DNS роутера.</p><p class="muted">Адрес панели: ${esc(cfg.listen)}. Чтобы сменить порт, измените listen в экспортированном config.json, импортируйте его и перезапустите менеджер.</p></section>${managerRemovalPanel()}</details>`;
   refreshManagerUpdater();
@@ -596,6 +595,15 @@ document.addEventListener('submit', async (e) => {
   e.preventDefault();
   const v = Object.fromEntries(new FormData(f));
   try {
+    if (f.id === 'manager-schedule') {
+      const [hour, minute] = f.elements.time.value.split(':').map(Number);
+      const schedule = { enabled: !!v.enabled, minute: hour * 60 + minute };
+      cfg.manager_update = await busy(() =>
+        api('update-schedule', { method: 'PUT', body: JSON.stringify(schedule) }),
+      );
+      notice(schedule.enabled ? 'Расписание автообновления сохранено.' : 'Автообновление менеджера выключено.');
+      return;
+    }
     if (f.getAttribute('id') === 'source-form') {
       const old = f.dataset.id;
       if (!old && cfg.sources.some((source) => source.id === v.id))

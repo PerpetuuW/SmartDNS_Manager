@@ -78,11 +78,21 @@ for fw in iptables ip6tables; do
  "$fw" -t mangle -A POSTROUTING -j D2K_OUT
  "$fw" -t mangle -A INPUT -j D2K_IN
 done
+# Keenetic IPv4 only: an exact policy lookup is not a MARK writer.
+ip -4 rule add priority 10 fwmark 0xffffa00 lookup main
+ip -4 rule show | grep -q 'fwmark 0xffffa00 lookup main'
+test "$(run status)" = ready
+# Keenetic policy values contain bit 24 but do not select our socket mark.
+for family in 4 6; do
+ ip "-$family" rule add fwmark 0xffffaaa table 205
+ ip "-$family" rule add fwmark 0x3000000/0x3000000 table 205
+done
 test "$(run status)" = ready
 run sync
 test -e "$active.4"
 test -e "$active.6"
 test "$(run status)" = active
+test "$(run details | tail -1)" = "active active"
 run on
 test "$(wc -l < "$root/requests")" = 2
 run sync
@@ -120,13 +130,13 @@ rm "$root/noinsert"
 run sync
 test -f "$active.6"
 grep -q 'IPv6 restored after deferred:rules' "$root/events"
-# Bind a test-only /opt and present all four service names on local TLS endpoints.
+# Bind a test-only /opt and present all service names on local TLS endpoints.
 # No interfaces except loopback exist in this network namespace.
 ip addr add 1.0.0.1/32 dev lo
 ip -6 addr add 2606:4700:4700::1001/128 dev lo nodad
 mount --bind "$root" /opt
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
- -subj '/CN=sdm-test' -addext 'subjectAltName=DNS:chatgpt.com,DNS:claude.ai,DNS:gemini.google.com,DNS:generativelanguage.googleapis.com,DNS:grok.com' \
+ -subj '/CN=sdm-test' -addext 'subjectAltName=DNS:chatgpt.com,DNS:claude.ai,DNS:gemini.google.com,DNS:generativelanguage.googleapis.com,DNS:grok.com,DNS:openrouter.ai' \
  -keyout "$root/key.pem" -out "$root/var/run/sdm-test-cert.pem" 2>/dev/null
 for fw in iptables ip6tables; do
  "$fw" -A OUTPUT -p tcp --syn --dport 443 -m mark --mark 0x1000000/0x1000000 -j ACCEPT
@@ -153,11 +163,11 @@ servers=[http.server.HTTPServer(('1.0.0.1',443),Handler),V6(('2606:4700:4700::10
 for srv in servers:
     srv.socket=ctx.wrap_socket(srv.socket,server_side=True)
     threading.Thread(target=srv.serve_forever,daemon=True).start()
-subprocess.run(['work/build/amd64/test_ai_dns','--isolation'],timeout=20,check=True)
-assert requests=={'chatgpt.com':5,'claude.ai':4,'gemini.google.com':2,'generativelanguage.googleapis.com':2,'grok.com':4},requests
+subprocess.run([os.getenv('SDM_AI_TEST','work/build/amd64/test_ai_dns'),'--isolation'],timeout=20,check=True)
+assert requests=={'chatgpt.com':5,'claude.ai':4,'gemini.google.com':2,'generativelanguage.googleapis.com':2,'grok.com':4,'openrouter.ai':4},requests
 PY
  for fw in iptables ip6tables; do
-   if [ "$fw" = iptables ]; then expected=$1; total=9; else expected=$2; total=8; fi
+   if [ "$fw" = iptables ]; then expected=$1; total=11; else expected=$2; total=10; fi
    counts=$("$fw" -nvxL OUTPUT | awk '$3=="ACCEPT"{print $1}' | xargs)
    echo "$fw HTTPS marked/unmarked: $counts"
    test "$counts" = "$expected $((total-expected))"
@@ -165,7 +175,7 @@ PY
 }
 touch "$active.6.failed"
 test "$(run details | tail -1)" = 'active socket'
-check_probes 8 8
+check_probes 10 10
 test ! -e "$active.6.failed"
 test "$(run details | tail -1)" = 'active active'
 
@@ -222,23 +232,53 @@ test "$before6" = "$(ip6tables -t mangle -nvxL | grep sdm-dns-)"
 run sync
 grep -q 'IPv4 restored after deferred:busy' "$root/events"
 
-# Only one family has a mark conflict. The other must keep working.
-ip -6 rule add fwmark 0x3000000/0x3000000 table 205
+# A conflict on one family triggers a common alternative. Details are read-only.
+for fw in iptables ip6tables; do
+ "$fw" -t mangle -N mark_test
+done
+ip -6 rule add fwmark 0x1000000/0x3000000 table 205
+run details >/dev/null
+test "$(cat "$active.6")" = 0x01000000
+run sync
+test "$(run details | tail -1)" = 'active active'
+for family in 4 6; do test "$(cat "$active.$family")" = 0x02000000; done
+for fw in iptables ip6tables; do
+ "$fw" -R OUTPUT 1 -p tcp --syn --dport 443 -m mark --mark 0x2000000 -j ACCEPT
+ test "$("$fw" -t mangle -S | grep -c sdm-dns-)" = 3
+done
+check_probes 10 10
+ip -6 rule del fwmark 0x1000000/0x3000000 table 205
+# Simulate a restart with only persistent settings left.
+for fw in iptables ip6tables; do
+ "$fw" -t mangle -F D2K_OUT
+ "$fw" -t mangle -F D2K_IN
+done
+rm "$active.4" "$active.6"
+run sync
+check_probes 10 10
+# Only bit 24 free for IPv4, only bit 25 free for IPv6.
+iptables -t mangle -A mark_test -j MARK --or-mark 0xfeffffff
+ip6tables -t mangle -A mark_test -j MARK --or-mark 0xfdffffff
+run sync
+test "$(cat "$active.4")" = 0x01000000
+test "$(cat "$active.6")" = 0x02000000
+iptables -R OUTPUT 1 -p tcp --syn --dport 443 -m mark --mark 0x1000000 -j ACCEPT
+check_probes 10 10
+ip -6 rule add fwmark 0x2000000 lookup 205
 run sync
 test "$(run details | tail -1)" = 'active conflict'
-test -e "$active.4"
 test ! -e "$active.6"
-test "$before4" = "$(iptables -t mangle -nvxL | grep sdm-dns-)"
-check_probes 8 0
-ip -6 rule del fwmark 0x3000000/0x3000000 table 205
+check_probes 10 0
+ip -6 rule del fwmark 0x2000000 lookup 205
 run sync
 grep -q 'IPv6 restored after lost:conflict' "$root/events"
-ip -4 rule add fwmark 0x1000000/0x1000000 table 205
+iptables -t mangle -A mark_test -j MARK --set-mark 0xffffaaa
 run sync
 test "$(run details | tail -1)" = 'conflict active'
-check_probes 0 8
-ip -4 rule del fwmark 0x1000000/0x1000000 table 205
+check_probes 0 10
+iptables -t mangle -D mark_test -j MARK --set-mark 0xffffaaa
 run sync
+check_probes 10 10
 # Exercise restart without launching a daemon. A busy firewall must not block DNS.
 sed '/^start() {$/a\
  echo started; return 0' "$root/init" > "$root/restart"

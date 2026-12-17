@@ -47,7 +47,7 @@ uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
   m_num(row,"https_tls_ok",probe->https_tls_ok);
   m_num(row,"http_ok",probe->http_ok);
   J *targets=json_object_new_object();
-  for (unsigned k=0;k<=AI_GROK_WEB;k++) {
+  for (unsigned k=0;k<=AI_OPENROUTER_WEB;k++) {
     for (unsigned j=0;j<4;j++) {
       const char *ip=probe->targets[k][j];
       if (!*ip) continue;
@@ -71,13 +71,13 @@ uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
   m_num(row, "dns_replies", probe->dns_ok);
   m_num(row, "errors", probe->errors);
   m_num(row, "timeouts", probe->timeouts);
-  /* A second failure consumes the grace. Never change the original expiry. */
+  /* Keep the original proof through transient service checks, up to its original expiry. */
   bool timeout=probe->timeouts && !probe->dns_ok && probe->errors==probe->timeouts &&
                probe->transport_errors==probe->errors;
-  bool keep=!probe->primary && !ok && consecutive==1 && !probe->inconclusive && !probe->https_hard &&
+  bool keep=!probe->primary && !ok && (consecutive==1 || probe->https_retry) && !probe->inconclusive && !probe->https_hard &&
             (timeout || probe->https_retry) && probe_failure(probe)!='r' &&
             proof_until(previous,profile,now)>now;
-  if (keep) m_add(row,"prior_proof",json_object_get(previous));
+  if (keep) m_add(row,"prior_proof",json_object_get(last_proof(previous)));
   if (!ok) {
     const char *reason=probe_failure(probe)=='r' ? "region" : probe->inconclusive ? "unknown" :
         probe->https_hard ? "https_failure" : probe->https_retry ? "https_transient" :
@@ -187,7 +187,7 @@ void sweep_save(const struct ai_sweep *s, J *result) {
 
 J *last_proof(J *probe) {
   J *prior=m_get(probe,"prior_proof");
-  return prior && m_int(probe,"consecutive")==1 ? prior : probe;
+  return prior ? prior : probe;
 }
 
 static int64_t proof_until(J *proof, unsigned profile, time_t now) {

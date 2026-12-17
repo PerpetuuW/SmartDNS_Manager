@@ -9,9 +9,7 @@
 #include <unistd.h>
 #include "ai_internal.h"
 
-static unsigned domain_profile(const char *domain) {
-  if (*domain == '*' && domain[1] != '.') domain++;
-  static const struct { const char *suffix; unsigned service; } domains[] = {
+static const struct { const char *suffix; unsigned service; } domains[] = {
     {"chatgpt.com", 1}, {"openai.com", 1}, {"oaistatic.com", 1}, {"oaiusercontent.com", 1},
     {"oaistatsig.com", 1}, {"cdn.openaimerge.com", 1}, {"chat.com", 1},
     {"claude.ai", 2}, {"claude.com", 2}, {"anthropic.com", 2}, {"claudeusercontent.com", 2},
@@ -37,10 +35,18 @@ static unsigned domain_profile(const char *domain) {
     {"discoveryengine.googleapis.com", 4}, {"discoveryengine.mtls.googleapis.com", 4},
     {"us-discoveryengine.googleapis.com", 4}, {"us-discoveryengine.mtls.googleapis.com", 4},
     {"eu-discoveryengine.googleapis.com", 4}, {"eu-discoveryengine.mtls.googleapis.com", 4},
-    {"grok.com", DNS_AI_GROK}, {"grokusercontent.com", DNS_AI_GROK},
+    {"openrouter.ai", DNS_AI_OPENROUTER}, {"grok.com", DNS_AI_GROK}, {"grokusercontent.com", DNS_AI_GROK},
     {"accounts.x.ai", DNS_AI_GROK}, {"accounts.spacexsi.com", DNS_AI_GROK},
     {"api.x.ai", DNS_AI_GROK}, {"app-media.x.ai", DNS_AI_GROK}, {"media.x.ai", DNS_AI_GROK},
   };
+J *m_ai_domains(void) {
+  J *result=json_object_new_array();
+  for(size_t i=0;i<sizeof(domains)/sizeof(*domains);i++)
+    json_object_array_add(result,json_object_new_string(domains[i].suffix));
+  return result;
+}
+static unsigned domain_profile(const char *domain) {
+  if (*domain=='*' && domain[1]!='.') domain++;
   size_t n = strlen(domain);
   for (size_t i = 0; i < sizeof(domains) / sizeof(*domains); i++) {
     size_t suffix = strlen(domains[i].suffix);
@@ -188,7 +194,7 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
   size_t current_index = count;
   for (size_t i = 0; i < count; i++)
     if (!strcmp(current.url, list[i].url)) { current = list[i]; current_index = i; break; }
-  if (!m_ai_route(current.url, profile)) current = (struct ai_candidate){"", "", ""};
+  if ((!strncmp(current.id,"manual:",7) && current_index==count) || !m_ai_route(current.url, profile)) current = (struct ai_candidate){"", "", ""};
   struct ai_candidate selected = current;
   J *prior_history = m_get(previous, "history");
   J *history = json_object_new_object();
@@ -563,6 +569,11 @@ int m_ai_scan_main(int argc, char **argv) {
   int result = 1;
   if (!transport_init(*cafile ? cafile : NULL)) {
     J *state = read_small(m, AI_STATE), *catalog = catalog_load(m, false, false);
+    char path[4096];
+    m_path(m,path,"config.json");
+    J *config_json=m_json_file(path);
+    catalog_add_manual(catalog,m_get(config_json,"manual_smart_dns"));
+    if(config_json) json_object_put(config_json);
     J *row = scan_route(m, profile, m_get(state, argv[4]), catalog, &boot, wire,
                         argc == 7 ? &sample : NULL, mode);
     puts(json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN));
@@ -580,7 +591,7 @@ int m_ai_scan_main(int argc, char **argv) {
 
 int m_ai_apply_ready(struct manager *m, struct dns_ai_profiles profiles) {
   if (dns_ai_profiles_have(profiles, 0))
-    return m_error(m, "Добавьте в группу DNS-AI домены ChatGPT, Claude, Gemini или Grok");
+    return m_error(m, "Добавьте в группу DNS-AI домены ChatGPT, Claude, Gemini, Grok или OpenRouter");
   J *state = read_small(m, AI_STATE);
   bool ready = true;
   for (unsigned i = 1; i < DNS_AI_PROFILE_COUNT; i++) {
@@ -695,13 +706,14 @@ void m_ai_tick(struct manager *m) {
   struct stat st;
   m_path(m, snapshot, "active.hosts");
   ino_t inode = !stat(snapshot, &st) ? st.st_ino : 0;
-  if (!(desired.legacy || desired.grok) && m->ai_polled && !(m->ai_applied.legacy || m->ai_applied.grok) &&
+  if (!(dns_ai_profiles_any(desired)) && m->ai_polled && !(dns_ai_profiles_any(m->ai_applied)) &&
       inode == m->ai_snapshot_inode) {
     pthread_mutex_unlock(&m->lock);
     return;
   }
   J *active = m_ipc(m, "GET", "/ai-profiles", NULL);
-  struct dns_ai_profiles applied = {(uint64_t)m_int(active, "profiles"), (uint64_t)m_int(active, "profiles_grok")};
+  struct dns_ai_profiles applied = {(uint64_t)m_int(active, "profiles"), (uint64_t)m_int(active, "profiles_grok"),
+      (uint64_t)m_int(active,"profiles_openrouter"), (uint64_t)m_int(active,"profiles_mixed")};
   if (active) {
     m->ai_polled = true;
     m->ai_applied = applied;
@@ -710,7 +722,9 @@ void m_ai_tick(struct manager *m) {
   struct dns_ai_profiles profiles = applied;
   profiles.legacy |= desired.legacy;
   profiles.grok |= desired.grok;
-  J *state = ((profiles.legacy & ~UINT64_C(1)) || profiles.grok) ? read_small(m, AI_STATE) : NULL;
+  profiles.openrouter |= desired.openrouter;
+  profiles.mixed |= desired.mixed;
+  J *state = ((profiles.legacy & ~UINT64_C(1)) || profiles.grok || profiles.openrouter || profiles.mixed) ? read_small(m, AI_STATE) : NULL;
   if (!json_object_is_type(state, json_type_object)) {
     if (state) json_object_put(state);
     state = NULL;

@@ -81,7 +81,7 @@ void apply_ai_state(struct host_table *hosts, J *state, bool load_routes) {
     }
 }
 void load_ai_routes(const char *hosts_path, struct host_table *hosts) {
-    if (!(hosts->ai_profiles.legacy || hosts->ai_profiles.grok)) return;
+    if (!(dns_ai_profiles_any(hosts->ai_profiles))) return;
     J *state = read_ai_state(hosts_path);
     apply_ai_state(hosts, state, true);
     if (state) json_object_put(state);

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "ai_runtime.h"
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 
 void ai_sample(struct ai_window *w,bool ok,bool timeout,uint64_t now) {
@@ -110,6 +111,7 @@ struct dns_flight *flight_join(unsigned profile,uint64_t generation,const uint8_
     struct dns_flight *f=calloc(1,sizeof(*f)+size+key_size);
     if (!f) return NULL;
     retained+=size+key_size;
+    atomic_init(&f->done,false);
     f->size=size;
     memcpy(f->query,query,size);
     f->ptr_key_size=key_size;
@@ -137,7 +139,9 @@ void flight_finish(struct dns_flight *f,const uint8_t *answer,size_t length,
     struct dns_flight **p=&active;
     while (*p && *p!=f) p=&(*p)->next;
     if (*p) *p=f->next;
-    f->done=true;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    f->completed_ms=(uint64_t)now.tv_sec*1000+(uint64_t)now.tv_nsec/1000000;
     if (f->refs>1) {
         f->path=path;
         f->origin=origin;
@@ -148,5 +152,6 @@ void flight_finish(struct dns_flight *f,const uint8_t *answer,size_t length,
             retained+=length;
         }
     }
+    atomic_store(&f->done,true);
     flight_release(f);
 }

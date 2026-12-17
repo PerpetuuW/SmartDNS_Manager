@@ -91,27 +91,24 @@ int main(int argc,char **argv) {
     struct tcp_inputs inputs={0};
     if (socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0,pool.reuse)) stopping=1;
     pool.root=config; pool.hosts=&hosts;
-    pool.normal_limit=WORKER_COUNT-(hosts.ai_profiles.legacy || hosts.ai_profiles.grok);
+    pool.reserve_ai=dns_ai_profiles_any(hosts.ai_profiles);
+    pool.normal_limit=WORKER_COUNT-pool.reserve_ai;
     pthread_mutex_init(&pool.mutex,NULL);
     pthread_condattr_t ready_attr;
     pthread_condattr_init(&ready_attr);
     pthread_condattr_setclock(&ready_attr,CLOCK_MONOTONIC);
     pthread_cond_init(&pool.ready,&ready_attr);
     pthread_condattr_destroy(&ready_attr);
-    struct dns_worker workers[WORKER_COUNT]={0};
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes); pthread_attr_setstacksize(&attributes,256*1024);
+    struct dns_worker workers[WORKER_MAX]={0};
+    pool.workers=workers;
+    /* Never clone a live configuration while workers update its health/cache. */
+    pool.seed=clone_config(config);
     size_t started_workers=0;
-    for (size_t i=0;i<WORKER_COUNT;i++) {
-        workers[i].pool=&pool; workers[i].config=clone_config(config); workers[i].number=(unsigned)i;
-        if (!workers[i].config || pthread_create(&workers[i].thread,&attributes,worker_run,&workers[i])) {
-            free_clone(workers[i].config); break;
-        }
+    while (started_workers<WORKER_COUNT && !pool_start(&pool,(unsigned)started_workers))
         started_workers++;
-    }
-    pthread_attr_destroy(&attributes);
+    pool.live=pool.peak=(unsigned)started_workers;
     if (!inspector || started_workers!=WORKER_COUNT) stopping=1;
-    struct control_context control_context={control,config,inspector,&hosts};
+    struct control_context control_context={&pool,control,config,inspector,&hosts};
     pthread_t control_thread;
     bool control_started=false;
     if (!stopping && !pthread_create(&control_thread,NULL,control_run,&control_context)) control_started=true;
@@ -128,13 +125,15 @@ int main(int argc,char **argv) {
     uint64_t next_probe=dns_now_ms()+2000,round_end=next_probe+30000;
     uint64_t next_prune=dns_now_ms()+30000;
     unsigned probe_pool=0; size_t probe_index=0;
-    bool check_network=!config->gateway_mode && !getenv("SDM_NO_NETWORK_PROBES");
-    struct sockaddr_in targets[2]={{.sin_family=AF_INET,.sin_port=htons(443)},
+    bool check_network=!getenv("SDM_NO_NETWORK_PROBES");
+    struct sockaddr_in targets[3]={{.sin_family=AF_INET,.sin_port=htons(443)},
                                    {.sin_family=AF_INET,.sin_port=htons(443)}};
     inet_pton(AF_INET,"1.1.1.1",&targets[0].sin_addr);
     inet_pton(AF_INET,"8.8.8.8",&targets[1].sin_addr);
+    targets[2]=targets[0];
+    targets[2].sin_port=htons(53);
     while (!stopping) {
-        if (check_network) network_tick(targets);
+        if (check_network) network_tick(config->gateway_mode ? NULL : targets);
         if (dns_now_ms()>=next_prune) {
             pthread_mutex_lock(&cache_lock);
             cache_prune(&config->cache,cache_now());
@@ -170,7 +169,8 @@ int main(int argc,char **argv) {
                 pthread_mutex_unlock(&cache_lock);
                 pthread_rwlock_unlock(&hosts_lock);
                 pthread_mutex_lock(&pool.mutex);
-                pool.normal_limit=WORKER_COUNT-(hosts.ai_profiles.legacy || hosts.ai_profiles.grok);
+                pool.reserve_ai=dns_ai_profiles_any(hosts.ai_profiles);
+                pool.normal_limit=pool.live-pool.reserve_ai;
                 pthread_cond_broadcast(&pool.ready);
                 pthread_mutex_unlock(&pool.mutex);
                 hosts_free(&old);
@@ -216,9 +216,10 @@ int main(int argc,char **argv) {
         if (job->tcp) close(job->fd);
     }
     pthread_cond_broadcast(&pool.ready); pthread_mutex_unlock(&pool.mutex);
-    for (size_t i=0;i<started_workers;i++) {
+    for (size_t i=0;i<pool.live;i++) {
         pthread_join(workers[i].thread,NULL); free_clone(workers[i].config);
     }
+    free_clone(pool.seed);
     if (pool.reuse[0]>=0) {
         struct tcp_peer peer;
         while (recv(pool.reuse[0],&peer,sizeof(peer),0)==sizeof(peer)) close(peer.fd);

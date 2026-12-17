@@ -7,6 +7,7 @@ Use --three-spares for a silent primary and two silent reserves before a delayed
 Use --flapping for alternating timeouts and successes on a ready route.
 Use --warm for first failover with four slow TLS handshakes.
 Use --idle or --idle-fast to compare expensive and cheap first DNS exchanges.
+Use --burst-gaps for shared replies across idle periods, --manual-tls for DoT/DoH timing.
 Use --priority for a burst of stalled reverse lookups with live cache and AI clients.
 Use --queue for AI requests with all workers busy, including a split TCP frame.
 Use --ptr-proxy PATH_TO_TEST_DOT_RELAY to repeat an EDNS PTR through the local DoT relay.
@@ -23,6 +24,7 @@ import re
 import socket
 import socketserver
 import ssl
+import statistics
 import struct
 import subprocess
 import sys
@@ -59,6 +61,8 @@ class Bootstrap(socketserver.BaseRequestHandler):
 
 class Resolver(socketserver.BaseRequestHandler):
     def handle(self):
+        if hasattr(self.server, 'accepted_at'):
+            self.server.accepted_at[self.client_address] = time.monotonic()
         if getattr(self.server, 'handshake_delay', 0):
             if hasattr(self.server, 'started'):
                 self.server.started.set()
@@ -96,7 +100,8 @@ class Resolver(socketserver.BaseRequestHandler):
                         conn.sendall(len(data).to_bytes(2, 'big')+data)
                         continue
                     if hasattr(self.server, 'gate'):
-                        self.server.hits[q[2:]] += 1
+                        # Ordinary A/AAAA sends AD upstream. Count by client question, without ID or AD.
+                        self.server.hits[q[2:3]+bytes([q[3]&~0x20])+q[4:]] += 1
                         if q[-4:-2] == b'\x00\x0c' or b'\x04hold' in q:
                             self.server.gate.wait(5)
                         elif b'\x06cached' in q:
@@ -105,12 +110,18 @@ class Resolver(socketserver.BaseRequestHandler):
                             continue
                         elif b'\x05delay' in q:
                             continue
+                    if hasattr(self.server, 'accepted_at') and q[13:14] == b'q' and b'\x04test\x00' in q[12:]:
+                        query_id = int(q[14:13+q[12]])
+                        self.server.connection_for[query_id] = self.client_address
+                    if hasattr(self.server,'reply_delay'):
+                        time.sleep(self.server.reply_delay)
                     if hasattr(self.server, 'sessions'):
                         self.server.sessions.append(self.client_address)
                         if getattr(self.server, 'first_delay', 0) and self.server.sessions.count(self.client_address)==1:
                             time.sleep(self.server.first_delay)
                     if hasattr(self.server, 'mode') and b'\x04test\x00' in q:
-                        self.server.hits[q[2:]] += 1
+                        # Ordinary A/AAAA sends AD upstream. Count by client question, without ID or AD.
+                        self.server.hits[q[2:3]+bytes([q[3]&~0x20])+q[4:]] += 1
                         mode = self.server.mode
                         if mode == 'silent':
                             continue
@@ -152,8 +163,8 @@ class Resolver(socketserver.BaseRequestHandler):
                         slow_reply.set()
 
 
-def lookup(group, i, tcp=False):
-    q = question(f'q{i}.{group}.test', 28 if i % 2 else 1)
+def lookup(group, i, tcp=False, ident=123):
+    q = ident.to_bytes(2, 'big') + question(f'q{i}.{group}.test', 28 if i % 2 else 1)[2:]
     start = time.monotonic()
     with socket.socket(type=socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
         sock.settimeout(7)
@@ -165,6 +176,7 @@ def lookup(group, i, tcp=False):
         else:
             sock.send(q)
             data = sock.recv(2048)
+    assert data[:2] == q[:2]
     return data[3] & 15, time.monotonic() - start
 
 
@@ -556,12 +568,13 @@ def recovery(folder, primary, url):
 def queue_deadline(folder, primary):
     """Keep normal workers busy, then interleave retries and fresh AI traffic."""
     primary.hits, primary.mode = Counter(), 'silent'
-    with concurrent.futures.ThreadPoolExecutor(max_workers=36) as clients:
-        ordinary = [clients.submit(lookup, 'ordinary', i) for i in range(3)]
+    # Saturate the expanded pool, leaving the reserved AI slot.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=40) as clients:
+        ordinary = [clients.submit(lookup, 'ordinary', i) for i in range(11)]
         end = time.monotonic() + 1
-        while sum(primary.hits.values()) < 3 and time.monotonic() < end:
+        while sum(primary.hits.values()) < 11 and time.monotonic() < end:
             time.sleep(.005)
-        assert sum(primary.hits.values()) == 3, primary.hits
+        assert sum(primary.hits.values()) == 11, primary.hits
         # A partial frame starts its clock first but enters the queue last.
         # This client must finish before the only AI worker exits the later I/O.
         with socket.create_connection(('127.0.0.1',5354),timeout=2) as sock:
@@ -1091,6 +1104,152 @@ def tls_errors(folder, log, port):
     assert not control(folder, 'GET', '/journal'), 'background probes entered client log'
 
 
+class LoadEndpoint(socketserver.ThreadingTCPServer):
+    request_queue_size=64
+
+
+def full_pool_routes(stack, context):
+    servers={}
+    for group in GROUPS:
+        server=stack.enter_context(LoadEndpoint((IP, 0), Resolver))
+        server.context,server.daemon_threads=context,True
+        server.accepted_at = {}
+        server.connection_for = {}
+        server.handshake_delay,server.reply_delay=.20,.04
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        stack.callback(server.shutdown)
+        servers[group]=server
+    return servers
+
+
+def full_pool_load(servers, pid):
+    width = int(os.environ.get('SDM_TEST_CONCURRENCY', '4'))
+    hot = 'chatgpt'
+    warmup, batches = 4, 16
+    elapsed, rss, anonymous = [], [], []
+    handshakes = Counter()
+    errors = 0
+
+    def request(group, index):
+        start = time.monotonic()
+        rc, seconds = lookup(group, index)
+        server = servers[group]
+        peer = server.connection_for.get(index)
+        cold = peer is not None and server.accepted_at[peer] >= start
+        return rc, seconds * 1000, cold
+
+    for name in servers:
+        assert request(name, 0)[0] == 0
+    with concurrent.futures.ThreadPoolExecutor(width) as clients:
+        for i in range(batches):
+            replies = list(clients.map(lambda n: request(hot, n), range(1+i*width, 1+(i+1)*width)))
+            errors += sum(rc != 0 for rc, _, _ in replies)
+            if i >= warmup:
+                elapsed.extend(ms for _, ms, _ in replies)
+                handshakes[hot] += sum(cold for _, _, cold in replies)
+            for name in servers:
+                if name != hot:
+                    rc, _, cold = request(name, i+1)
+                    assert rc == 0
+                    if i >= warmup:
+                        handshakes[name] += cold
+            memory = Path(f'/proc/{pid}/smaps_rollup').read_text()
+            anonymous.append(int(re.search(r'^Anonymous:\s+(\d+)', memory, re.M)[1]))
+            rss.append(int(re.search(r'^Rss:\s+(\d+)', memory, re.M)[1]))
+    p95 = sorted(elapsed)[int(.95*(len(elapsed)-1))]
+    print(json.dumps(dict(width=width, measured=len(elapsed), errors=errors,
+          mean_ms=round(statistics.mean(elapsed), 1), p95_ms=round(p95, 1),
+          rss_kib=statistics.median(rss[warmup:]), anon_kib=statistics.median(anonymous[warmup:]),
+          sampled_peak_kib=max(rss), client_handshakes=handshakes)), flush=True)
+    assert not errors
+    assert len(servers[hot].connection_for) == 1 + width*batches
+    if '--baseline' not in sys.argv:
+        assert handshakes[hot] <= width-1, handshakes
+        assert p95 < servers[hot].handshake_delay * 1000, p95
+
+    if '--rotate' in sys.argv:
+        # Fill the burst slots for another address, then shift demand back.
+        with concurrent.futures.ThreadPoolExecutor(width) as clients:
+            for turn, name in enumerate(('claude', hot)):
+                for batch in range(8):
+                    start = 10000 + (turn*8 + batch)*width
+                    replies = list(clients.map(lambda n: request(name, n), range(start, start+width)))
+                    assert all(rc == 0 for rc, _, _ in replies)
+                    if batch >= 4:
+                        assert all(not cold for _, _, cold in replies), (name, batch)
+
+        def open_sessions():
+            ports = {server.server_address[1] for server in servers.values()}
+            rows = (line.split() for line in Path('/proc/net/tcp').read_text().splitlines()[1:])
+            return sum(row[3] == '01' and int(row[2].split(':')[1], 16) in ports for row in rows)
+
+        active = open_sessions()
+        until = time.monotonic() + 50
+        while open_sessions() > len(servers) and time.monotonic() < until:
+            time.sleep(.25)
+        remaining = open_sessions()
+        print(f'Established DoT sessions: after rotation {active}, after idle {remaining}', flush=True)
+        assert active > len(servers) and remaining <= len(servers)
+
+
+
+def burst_gaps(folder, tls, pid):
+    """Four simultaneous misses with two followers each, separated by router-like quiet periods."""
+    baseline = '--baseline' in sys.argv
+    with concurrent.futures.ThreadPoolExecutor(12) as clients:
+        def batch(index):
+            names = [2*(4*index+i) for i in range(4)]
+            gate = threading.Barrier(12)
+            def query(i):
+                gate.wait(timeout=5)
+                return lookup('chatgpt', names[i%4], ident=100+i)
+            replies = list(clients.map(query, range(12)))
+            assert all(rc == 0 for rc, _ in replies)
+            domains = {f'q{n}.chatgpt.test' for n in names}
+            rows = [r for r in control(folder, 'GET', '/journal') if r['domain'] in domains]
+            attempts = [a for r in rows for a in r.get('attempts', [])]
+            assert len(rows) == 12 and len(attempts) == 4, (len(rows), len(attempts))
+            wait = [r['deferred_ms'] for r in rows if r.get('deferred_ms')]
+            assert wait
+            if not baseline:
+                assert all(r.get('waited_for_reply') for r in rows if r.get('deferred_ms'))
+            rss = int(re.search(r'^Rss:\s+(\d+)', Path(f'/proc/{pid}/smaps_rollup').read_text(), re.M)[1])
+            return dict(new=sum(not a['reused'] for a in attempts), followers=len(wait),
+                        wait_ms=round(statistics.mean(wait),1),
+                        mean_ms=round(statistics.mean(t for _,t in replies)*1000,1), rss_kib=rss)
+        for index in range(4):
+            batch(index)
+        for index, gap in enumerate((16,38,47), start=4):
+            previous = set(tls.connection_for.values())
+            time.sleep(gap)
+            # A background probe can create another socket while clients are idle.
+            if gap == 47:
+                rows = (line.split() for line in Path('/proc/net/tcp').read_text().splitlines()[1:])
+                port = tls.server_address[1]
+                established = {int(row[2].split(':')[1],16) for row in rows
+                               if row[3]=='01' and int(row[1].split(':')[1],16)==port}
+                assert not any(peer[1] in established for peer in previous), established
+            idle_rss = int(re.search(r'^Rss:\s+(\d+)', Path(f'/proc/{pid}/smaps_rollup').read_text(), re.M)[1])
+            result = batch(index)
+            result['idle_rss_kib'] = idle_rss
+            print('Quiet period', gap, json.dumps(result), flush=True)
+            if not baseline and gap < 45:
+                assert result['new'] < 4, result
+
+
+def manual_tls(folder):
+    for group in ('manual-dot', 'manual-doh'):
+        for i in range(20):
+            assert lookup(group, 1000+2*i)[0] == 0
+        rows = [r for r in control(folder, 'GET', '/journal') if r.get('group') == group]
+        attempts = [a for r in rows for a in r.get('attempts', [])]
+        assert len(attempts) == 20
+        assert {a['reused'] for a in attempts} == {True, False}
+        assert all(a['connect_ms'] == 0 if a['reused'] else a['connect_ms'] > 0 for a in attempts)
+        assert all('exchange_ms' in a for a in attempts)
+        print(group, 'reused', sum(a['reused'] for a in attempts), 'of', len(attempts), flush=True)
+
+
 def run(binary, folder):
     cert, key = folder/'cert.pem', folder/'key.pem'
     mismatch = '--tls-errors' in sys.argv
@@ -1098,7 +1257,7 @@ def run(binary, folder):
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                     '-subj', '/CN='+cn, '-addext', 'subjectAltName=DNS:'+cn,
                     '-out', cert, '-keyout', key], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    with socketserver.UDPServer(('127.0.0.1', 0), Bootstrap) as bootstrap, socketserver.ThreadingTCPServer((IP, 0), Resolver) as tls:
+    with contextlib.ExitStack() as fixtures, socketserver.UDPServer(('127.0.0.1', 0), Bootstrap) as bootstrap, socketserver.ThreadingTCPServer((IP, 0), Resolver) as tls:
         tls.daemon_threads = True
         tls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.context.load_cert_chain(cert, key)
@@ -1108,6 +1267,12 @@ def run(binary, folder):
         for server in (bootstrap, tls):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         idle='--idle' in sys.argv or '--idle-fast' in sys.argv
+        if '--burst-gaps' in sys.argv:
+            tls.accepted_at, tls.connection_for = {}, {}
+        if '--manual-tls' in sys.argv or '--burst-gaps' in sys.argv:
+            tls.mode, tls.hits, tls.ip = 'healthy', Counter(), IP
+        if any(flag in sys.argv for flag in ('--paired', '--burst-gaps', '--manual-tls')):
+            tls.sessions,tls.handshake_delay,tls.reply_delay=[],.20,.04
         if idle:
             tls.sessions, tls.handshake_delay = [], .20
             tls.first_delay = .25 if '--idle' in sys.argv else 0
@@ -1116,9 +1281,16 @@ def run(binary, folder):
         hosts.write_text('# smartdns-disable-local\n' + ''.join(
             f'# smartdns-group *.{name}.test {name}\n# smartdns-group-ai {name} {profile}\n'
             for name, profile in GROUPS.items()))
-        (folder/'hosts.dns-ai.json').write_text(json.dumps({p: {'url': url} for p in GROUPS.values()}))
+        if '--manual-tls' in sys.argv:
+            with hosts.open('a') as f:
+                for group, endpoint in [('manual-dot', url), ('manual-doh', f'https://resolver.test:{tls.server_address[1]}/dns-query')]:
+                    f.write(f'# smartdns-group *.{group}.test {group}\n# smartdns-group-dns {group} {endpoint}\n')
+        full=full_pool_routes(fixtures,tls.context) if '--full-pool' in sys.argv else {}
+        routes={profile:{'url': f'tls://resolver.test:{full[name].server_address[1]}' if full else url}
+                for name,profile in GROUPS.items()}
+        (folder/'hosts.dns-ai.json').write_text(json.dumps(routes))
         config = folder/'dns.conf'
-        if any(m in sys.argv for m in ('--budget-burst', '--resilience', '--three-spares', '--flapping', '--warm', '--ptr-proxy', '--queue')):
+        if any(m in sys.argv for m in ('--budget-burst', '--resilience', '--three-spares', '--flapping', '--warm', '--ptr-proxy', '--queue', '--burst-gaps', '--manual-tls')):
             (folder/'config.json').write_text('{"query_log_enabled":true}')
         config.write_text(f'listen 127.0.0.1:5354\nhosts {hosts}\nbootstrap 127.0.0.1:{bootstrap.server_address[1]}\nca_file {cert}\nupstream {url}\n')
         if mismatch:
@@ -1133,6 +1305,23 @@ def run(binary, folder):
             for _ in range(100):
                 if (folder/'dns.conf.sock').exists(): break
                 time.sleep(.05)
+            if '--burst-gaps' in sys.argv:
+                return burst_gaps(folder, tls, proc.pid)
+            if '--manual-tls' in sys.argv:
+                return manual_tls(folder)
+            if full:
+                return full_pool_load(full,proc.pid)
+            if '--paired' in sys.argv:
+                durations=[]
+                with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    for batch in range(10):
+                        replies=list(pool.map(lambda i:lookup('chatgpt',i),range(batch*2,batch*2+2)))
+                        assert all(rc==0 for rc,_ in replies)
+                        if batch:durations.extend(t for _,t in replies)
+                print('Paired requests: mean %.1f ms, TLS sessions %d' %
+                      (1000*sum(durations)/len(durations),len(set(tls.sessions))),flush=True)
+                if '--baseline' not in sys.argv:assert len(set(tls.sessions))<=3
+                return
             if '--alpn' in sys.argv:
                 for name in GROUPS:
                     assert lookup(name, 0)[0] == 0
@@ -1203,6 +1392,8 @@ def run(binary, folder):
 
 
 if __name__ == '__main__':
+    if '--openrouter' in sys.argv:
+        GROUPS['openrouter']=80
     if {name for _, name in socket.if_nameindex()} != {'lo'} or os.path.samefile('/proc/self/ns/net', '/proc/1/ns/net'):
         sys.exit('Run in an isolated network namespace with only loopback')
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)

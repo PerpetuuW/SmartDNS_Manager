@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(smartdns_core VERSION 0.10.0 LANGUAGES C)
+project(smartdns_core VERSION 0.10.1 LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -27,12 +27,13 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/update_key.c
             ${CMAKE_CURRENT_BINARY_DIR}/update_key.c smartdns_update_public_key
     DEPENDS ../packaging/update-public.pem ../scripts/embed-certs.py)
 pkg_check_modules(QUIC REQUIRED IMPORTED_TARGET libngtcp2 libngtcp2_crypto_ossl)
+pkg_check_modules(HTTP2 REQUIRED IMPORTED_TARGET libnghttp2>=1.71)
 pkg_check_modules(HTTP3 REQUIRED IMPORTED_TARGET libnghttp3>=1.19)
 pkg_check_modules(JSON REQUIRED IMPORTED_TARGET json-c>=0.19)
 add_library(smartdns_telemetry src/telemetry.c)
 target_link_libraries(smartdns_telemetry PUBLIC smartdns_wire PkgConfig::JSON)
-add_library(smartdns_transport src/transport.c src/selection.c src/quic.c src/http3.c ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c)
-target_link_libraries(smartdns_transport PUBLIC smartdns_wire PkgConfig::QUIC PkgConfig::HTTP3 OpenSSL::SSL OpenSSL::Crypto)
+add_library(smartdns_transport src/transport.c src/selection.c src/quic.c src/http2.c src/http3.c ${CMAKE_CURRENT_BINARY_DIR}/trust_bundle.c)
+target_link_libraries(smartdns_transport PUBLIC smartdns_wire PkgConfig::QUIC PkgConfig::HTTP2 PkgConfig::HTTP3 OpenSSL::SSL OpenSSL::Crypto)
 add_library(smartdns_puff STATIC ../third_party/puff/puff.c)
 target_include_directories(smartdns_puff INTERFACE ../third_party/puff)
 add_executable(smartdns-core src/config.c

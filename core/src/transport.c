@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-#include "transport.h"
+/* glibc hides SO_MARK in strict POSIX builds. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include "http2.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -149,21 +153,30 @@ static const char *isolation_flag(bool v6,bool failed) {
     if (v6) return failed ? SDM_ISOLATION_V6 ".failed" : SDM_ISOLATION_V6;
     return failed ? SDM_ISOLATION_V4 ".failed" : SDM_ISOLATION_V4;
 }
-static bool isolation_enabled(const char *ip) {
-    return !access(isolation_flag(strchr(ip,':')!=NULL,false),F_OK);
+unsigned dns_isolation_mark(bool v6) {
+    int fd=open(isolation_flag(v6,false),O_RDONLY|O_CLOEXEC);
+    if (fd<0) return 0;
+    char buf[16]={0};
+    ssize_t n=read(fd,buf,sizeof(buf)-1);
+    close(fd);
+    if (!n) return SDM_ISOLATION_BIT; /* Legacy empty flag. */
+    if (n!=11 || buf[0]!='0' || buf[1]!='x' || buf[10]!='\n') return 0;
+    char *end;
+    unsigned long value=strtoul(buf,&end,16);
+    return end==buf+10 && value && !(value&(value-1)) ? (unsigned)value : 0;
 }
-bool dns_mark_upstream(int fd, const char *ip) {
-    if (fd < 0 || !isolation_enabled(ip)) return false;
-    /* Cache the requested mode even on failure to avoid a reconnect loop. */
-    if (!dns_public_address(ip)) return true;
+unsigned dns_mark_upstream(int fd, const char *ip) {
     bool v6=strchr(ip,':')!=NULL;
+    unsigned bit=dns_isolation_mark(v6);
+    if (fd < 0 || !bit) return 0;
+    /* Cache the requested mode even on failure to avoid a reconnect loop. */
+    if (!dns_public_address(ip)) return bit;
     const char *failure=isolation_flag(v6,true);
 #ifdef SO_MARK
-    const unsigned bit=SDM_ISOLATION_BIT;
     if (!setsockopt(fd,SOL_SOCKET,SO_MARK,&bit,sizeof(bit))) {
         if (!access(failure,F_OK) && !unlink(failure))
             fprintf(stderr,"smartdns: IPv%d SO_MARK restored\n",v6 ? 6 : 4);
-        return true;
+        return bit;
     }
 #else
     errno=ENOTSUP;
@@ -175,15 +188,15 @@ bool dns_mark_upstream(int fd, const char *ip) {
         fprintf(stderr,"smartdns: IPv%d SO_MARK failed: %s, continuing without isolation\n",
                 v6 ? 6 : 4,strerror(saved));
     }
-    return true;
+    return bit;
 }
-static int open_numeric(const char *ip, const char *port, int type, uint64_t deadline, bool *mode) {
+static int open_numeric(const char *ip, const char *port, int type, uint64_t deadline, unsigned *mode) {
     struct addrinfo hints = {0}, *addr = NULL;
     hints.ai_socktype = type; hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
     if (getaddrinfo(ip, port, &hints, &addr)) return -1;
     int fd = socket(addr->ai_family, type, 0);
     if (fd < 0) { freeaddrinfo(addr); return -1; }
-    bool isolated=dns_mark_upstream(fd,ip);
+    unsigned isolated=dns_mark_upstream(fd,ip);
     if (mode) *mode=isolated;
     if (fcntl(fd, F_SETFL, O_NONBLOCK)) goto failed;
     if (connect(fd, addr->ai_addr, addr->ai_addrlen)) {
@@ -302,10 +315,14 @@ int upstream_init(struct upstream *s, const char *url) {
     return 0;
 }
 void upstream_disconnect(struct upstream *s) {
-    if (s->tls) SSL_free(s->tls);
+    if (s->tls) {
+        if (s->protocol==DNS_DOH) h2_free(s->tls);
+        SSL_free(s->tls);
+    }
     if (s->fd>=0) close(s->fd);
     if (s->quic) quic_close(s->quic);
     s->tls=NULL; s->fd=-1; s->quic=NULL;
+    s->ai_tls_uses=0;
 }
 void upstream_free(struct upstream *s) { upstream_disconnect(s); }
 
@@ -345,7 +362,7 @@ static int ssl_wait(struct upstream *s,int result,uint64_t deadline,const char *
     return -1;
 }
 static int tls_connect(struct upstream *s, const char *ip, uint64_t deadline) {
-    s->fd = open_numeric(ip,s->port,SOCK_STREAM,deadline,&s->isolated);
+    s->fd = open_numeric(ip,s->port,SOCK_STREAM,deadline,&s->isolation_mark);
     if (s->fd<0) return -1;
     /* DoH headers and DoT length prefixes are sent before the DNS payload. */
     const int no_delay = 1;
@@ -358,7 +375,7 @@ static int tls_connect(struct upstream *s, const char *ip, uint64_t deadline) {
     if (inet_pton(AF_INET,s->host,numeric)==1 || inet_pton(AF_INET6,s->host,numeric)==1) {
         if (!X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s->tls),s->host)) return -1;
     } else if (!SSL_set1_host(s->tls,s->host) || !SSL_set_tlsext_host_name(s->tls,s->host)) return -1;
-    static const uint8_t http[] = {8,'h','t','t','p','/','1','.','1'};
+    static const uint8_t http[] = {2,'h','2',8,'h','t','t','p','/','1','.','1'};
     static const uint8_t dot[] = {3,'d','o','t'};
     if (s->protocol==DNS_DOH && SSL_set_alpn_protos(s->tls,http,sizeof(http))) return -1;
     if (s->protocol==DNS_DOT && SSL_set_alpn_protos(s->tls,dot,sizeof(dot))) return -1;
@@ -385,16 +402,20 @@ static int tls_connect(struct upstream *s, const char *ip, uint64_t deadline) {
         return -1;
     }
 }
-static int tls_exact(struct upstream *s, uint8_t *data, size_t length, bool write, uint64_t deadline) {
-    while (length) {
-        int block = (int)(length>16384 ? 16384 : length);
+int tls_io(struct upstream *s, uint8_t *data, int block, bool write, uint64_t deadline) {
+    for (;;) {
         ERR_clear_error();
         errno=0;
         int result = write ? SSL_write(s->tls,data,block) : SSL_read(s->tls,data,block);
-        if (result<=0) {
-            if (ssl_wait(s,result,deadline,write ? "SSL_write" : "SSL_read")) return -1;
-            continue;
-        }
+        if (result>0) return result;
+        if (ssl_wait(s,result,deadline,write ? "SSL_write" : "SSL_read")) return -1;
+    }
+}
+static int tls_exact(struct upstream *s, uint8_t *data, size_t length, bool write, uint64_t deadline) {
+    while (length) {
+        int block = (int)(length>16384 ? 16384 : length);
+        int result=tls_io(s,data,block,write,deadline);
+        if (result<0) return -1;
         data += result; length -= (size_t)result;
     }
     return 0;
@@ -419,9 +440,14 @@ static int dot_exchange(struct upstream *s,const uint8_t *query,size_t size,
     *length=dns_u16(prefix);
     return *length<12 ? -1 : tls_exact(s,answer,*length,false,deadline);
 }
-enum { DOH_HTTP_ERROR = -2 };
 static int doh_exchange(struct upstream *s,const uint8_t *query,size_t size,
                          uint8_t *answer,size_t *length,uint64_t deadline) {
+    const unsigned char *alpn=NULL;
+    unsigned alpn_len=0;
+    SSL_get0_alpn_selected(s->tls,&alpn,&alpn_len);
+    s->health.http_version=(alpn_len==2 && !memcmp(alpn,"h2",2)) ? 2 : 1;
+    if (s->health.http_version==2)
+        return h2_exchange(s,query,size,answer,length,deadline);
     char header[4096];
     bool ipv6=strchr(s->host,':')!=NULL;
     int n=snprintf(header,sizeof(header),
@@ -620,9 +646,12 @@ struct address_race {
 };
 static int exchange_address(struct upstream *s,const char *ip,const uint8_t *query,size_t length,
                             uint8_t *answer,size_t *answer_length,uint64_t deadline) {
+    /* Keep the reason from the current attempt, not a discarded idle socket. */
+    s->health.tls_error=(struct tls_failure){0};
     if (s->protocol==DNS_DOQ || s->protocol==DNS_DOH3)
         return quic_exchange(s,ip,query,length,answer,answer_length,deadline);
     uint64_t start=dns_now_ms();
+    s->health.http_version=0;
     if (tls_connect(s,ip,deadline)) {
         s->health.connect_ms=(unsigned)(dns_now_ms()-start);
         if (s->fd>=0 && !s->health.tls_error.stage && ERR_peek_last_error())
@@ -635,6 +664,9 @@ static int exchange_address(struct upstream *s,const char *ip,const uint8_t *que
     int rc=s->protocol==DNS_DOT ? dot_exchange(s,query,length,answer,answer_length,deadline) :
                                  doh_exchange(s,query,length,answer,answer_length,deadline);
     s->health.exchange_ms=(unsigned)(dns_now_ms()-start);
+    const struct tls_failure *failure=&s->health.tls_error;
+    if (rc && failure->category==SSL_ERROR_ZERO_RETURN && failure->stage &&
+        !strcmp(failure->stage,"SSL_read")) return UPSTREAM_PEER_CLOSED;
     return rc;
 }
 static void *race_address(void *opaque) {
@@ -713,8 +745,9 @@ done:
         if ((int)i==winner) {
             server->tls=attempt->connection.tls; server->fd=attempt->connection.fd;
             server->quic=attempt->connection.quic;
-            server->isolated=attempt->connection.isolated;
+            server->isolation_mark=attempt->connection.isolation_mark;
             server->health.connect_ms=attempt->connection.health.connect_ms;
+            server->health.http_version=attempt->connection.health.http_version;
             server->health.exchange_ms=attempt->connection.health.exchange_ms;
             memcpy(answer,attempt->answer,attempt->answer_size); *answer_size=attempt->answer_size;
             if (attempt->index) {
@@ -722,6 +755,8 @@ done:
                 strcpy(server->addresses[attempt->index],server->addresses[0]); strcpy(server->addresses[0],preferred);
             }
         } else {
+            if (winner<0 && attempt->connection.health.http_version)
+                server->health.http_version=attempt->connection.health.http_version;
             server->health.certificate_error |= attempt->connection.health.certificate_error;
             const struct tls_failure *failure=&attempt->connection.health.tls_error;
             if (winner<0 && failure->stage && (!server->health.tls_error.stage || failure->verify))
@@ -749,11 +784,12 @@ static int exchange_impl(struct upstream *s,const struct bootstrap_servers *boot
                       uint8_t answer[DNS_MAX_PACKET],size_t *answer_length,uint64_t deadline,bool recovery) {
     (void)cafile;
     uint64_t start=dns_now_ms();
-    if (((s->tls || s->quic) && s->isolated!=isolation_enabled(s->addresses[0])) ||
-        (s->last_used && start-s->last_used>(s->short_idle ? 12000U : 90000U))) upstream_disconnect(s);
+    if (((s->tls || s->quic) && s->isolation_mark!=dns_isolation_mark(strchr(s->addresses[0],':')!=NULL)) ||
+        (s->last_used && start-s->last_used>upstream_idle_ms(s,false))) upstream_disconnect(s);
     bool persistent=s->tls || s->quic;
     int result=-1;
     s->health.connect_ms=s->health.exchange_ms=0;
+    s->health.http_version=0;
     s->health.reused=false;
     s->health.certificate_error=false;
     s->health.tls_error=(struct tls_failure){0};
@@ -796,6 +832,12 @@ static int exchange_impl(struct upstream *s,const struct bootstrap_servers *boot
         remaining--;
         uint64_t attempt=address_deadline(deadline,remaining);
         result=exchange_address(s,s->addresses[i],query,length,answer,answer_length,attempt);
+        /* Reuse and multi-address paths already get another connection. */
+        if (result==UPSTREAM_PEER_CLOSED && !persistent && s->address_count==1 &&
+            !dns_cancelled() && dns_now_ms()<attempt) {
+            upstream_disconnect(s);
+            result=exchange_address(s,s->addresses[i],query,length,answer,answer_length,attempt);
+        }
         if (!result && matching_response(query,length,answer,*answer_length)) {
             if (i) {
                 char preferred[INET6_ADDRSTRLEN]; strcpy(preferred,s->addresses[i]);

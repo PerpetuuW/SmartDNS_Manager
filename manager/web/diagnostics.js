@@ -1,4 +1,12 @@
 'use strict';
+function queueStats(p) {
+  return `<details><summary>Очередь DNS · занято потоков ${num(p.busy)} из ${num(p.workers)} · готовы к обработке ${num(p.ready)}</summary>
+    <p>Пик потоков — ${num(p.peak)} · расширений — ${num(p.expansions)} · отклонено при постановке — ${num(p.rejected)}</p>
+    <p>Пик очереди независимых запросов без PTR — ${num(p.max_ready)} · ждут общего ответа или повтора — ${num(p.waiting)}</p>
+    <p>Ожидание обработки · в среднем ${num(p.mean_us)} мкс · максимум ${num(p.max_ms)} мс · сейчас до ${num(p.oldest_ms)} мс</p>
+  </details>`;
+}
+
 function networkEvidence(e){
  const tcp={ok:'доступен',failed:'нет соединения',timeout:'тайм-аут',local_error:'локальная ошибка',pending:'проверка'};
  const reason={timeout:'тайм-аут',certificate:'ошибка сертификата',tls:'ошибка TLS',exchange:'ошибка обмена'};
@@ -6,6 +14,10 @@ function networkEvidence(e){
  const details=Object.entries(e.transports||{}).map(([name,v])=>
   esc(name)+' '+esc(v.host||'')+' · '+(reason[v.failure]||'ошибка')+' · '+(phase[v.phase]||'')+' · '+ms(v.ms)+(v.stage?' · '+esc(v.stage):'')+(v.openssl?' · OpenSSL '+esc(Number(v.openssl).toString(16)):'')+(v.errno?' · errno '+num(v.errno):''));
  if(e.tcp_cloudflare || e.tcp_google) details.push('TCP 443 · 1.1.1.1 — '+(tcp[e.tcp_cloudflare]||'нет данных')+' · 8.8.8.8 — '+(tcp[e.tcp_google]||'нет данных'));
+ if(e.dns_cloudflare) details.push('DNS UDP 53 · 1.1.1.1 · example.com — '+(tcp[e.dns_cloudflare]||({invalid:'неверный ответ',dns_error:'ошибка DNS'})[e.dns_cloudflare]||'нет данных'));
+ const misses={missing:'нет записи',expired:'истёк срок',type:'тип запроса',disabled:'кэш выключен',ineligible:'запись не подходит',unusable:'запись недоступна',not_timeout:'другая ошибка'};
+ for(const [key,n] of Object.entries(e.stale_reasons||{})) details.push('Аварийный кэш · '+(misses[key]||esc(key))+' · '+num(n));
+ if(e.active_probes!=null) details.push('Фоновых проверок при последнем тайм-ауте — '+num(e.active_probes)+(e.active_probes?' · старейшая занимала поток '+ms(e.oldest_probe_ms):''));
  if(e.max_queue_ms!=null) details.push('Максимум в очереди — '+ms(e.max_queue_ms)+' · ожидание восстановления — '+ms(e.max_deferred_ms));
  return details.length?'<br>'+details.join('<br>'):'';
 }
@@ -34,6 +46,7 @@ function diagnosticStatistics(data){
   </section>
   ${data.network_incidents!=null?`<section class="panel diagnostic-network">
    <h2>Доступность внешних DNS</h2>
+   ${data.worker_pool?queueStats(data.worker_pool):''}
    ${ai?`<p>Ошибки DNS-AI с запуска · после обращения к DNS <strong>${num(ai.attempted)}</strong> · повторы общего запроса <strong>${num(ai.coalesced)}</strong> · пауза <strong>${num(ai.paused)}</strong> · истёк срок в очереди <strong>${num(ai.queued)}</strong>${ai.other?' · прочие '+num(ai.other):''}</p>`:''}
    <div class="network-summary"><p>${data.network_incident_active?'<strong class="error-text">Сейчас несколько серверов не отвечают</strong> · ':''}Массовых сбоев с запуска — <strong>${num(data.network_incidents)}</strong>${data.last_network_incident?' · Последний — '+esc(date(data.last_network_incident)):''}</p>
    <p>Запросов сразу через резервный DoT после тайм-аутов DoQ — <strong>${num(data.dot_priority_queries||0)}</strong></p></div>

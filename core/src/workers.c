@@ -14,6 +14,147 @@ static void answer_udp(int fd,const struct sockaddr_storage *peer,socklen_t peer
     }
     sendto(fd,answer,size,0,(const struct sockaddr *)peer,peer_size);
 }
+/* Only the listener changes the size of the pool. The four permanent slots
+ * retain ownership of probes, route maintenance and recovery. */
+int pool_start(struct worker_pool *pool,unsigned i) {
+    struct dns_worker *w=&pool->workers[i];
+    *w=(struct dns_worker){.number=i,.pool=pool};
+    w->config=clone_config(pool->seed ? pool->seed : pool->root);
+    if (!w->config) return -1;
+    w->frame=malloc(DNS_MAX_PACKET+2);
+    if (!w->frame) { free_clone(w->config); return -1; }
+    w->config->shared=pool->root;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    int rc=pthread_attr_setstacksize(&attr,256*1024);
+    if (!rc) rc=pthread_create(&w->thread,&attr,worker_run,w);
+    pthread_attr_destroy(&attr);
+    if (rc) { free(w->frame); free_clone(w->config); }
+    return rc;
+}
+
+/* A follower owns a reference. The owner publishes completed_ms before done.
+ * Do not turn time spent waiting on another exchange into runnable demand. */
+static uint64_t ready_at(const struct dns_job *j) {
+    if (j->waiting) return atomic_load(&j->waiting->done) ? j->waiting->completed_ms : UINT64_MAX;
+    return j->resume_at>j->queued_at ? j->resume_at : j->queued_at;
+}
+
+static unsigned demand(struct worker_pool *p,uint64_t now,uint64_t *age,unsigned *waiting) {
+    unsigned ready=0;
+    for (size_t i=0;i<p->count;i++) {
+        struct dns_job *j=&p->jobs[i];
+        if (j->probe) continue;
+        uint64_t at=ready_at(j);
+        if (at>now) { (*waiting)++; continue; }
+        /* Completed replies take no network slot. PTR has its own hard cap. */
+        if (j->waiting || j->priority==JOB_PTR) continue;
+        ready++;
+        if (now-at>*age) *age=now-at;
+    }
+    return ready;
+}
+
+void pool_snapshot(struct worker_pool *p,struct json_object *result) {
+    struct json_object *o=json_object_new_object();
+    pthread_mutex_lock(&p->mutex);
+    uint64_t age=0;
+    unsigned waiting=0;
+    json_number(o,"ready",demand(p,dns_now_ms(),&age,&waiting));
+    json_number(o,"waiting",waiting);
+    json_number(o,"workers",p->live);
+    json_number(o,"peak",p->peak);
+    json_number(o,"busy",p->active_normal+p->active_ai);
+    json_number(o,"expansions",p->expansions);
+    json_number(o,"max_ready",p->max_ready);
+    json_number(o,"oldest_ms",age);
+    json_number(o,"max_ms",p->max_wait);
+    json_number(o,"mean_us",p->dispatched ? p->wait_total*1000/p->dispatched : 0);
+    json_number(o,"rejected",p->rejected);
+    pthread_mutex_unlock(&p->mutex);
+    json_object_object_add(result,"worker_pool",o);
+}
+
+/* Read procfs only on demand, at most once per second, outside the queue lock. */
+static unsigned resource_limit(struct worker_pool *p) {
+    unsigned long available=0;
+    FILE *f=fopen("/proc/meminfo","r");
+    if (f) {
+        char line[128];
+        while (fgets(line,sizeof(line),f))
+            if (sscanf(line,"MemAvailable: %lu",&available)==1) break;
+        fclose(f);
+    }
+    unsigned cap=available>=65536 ? WORKER_MAX : available>=32768 ? 8 : available>=16384 ? 6 : WORKER_COUNT;
+    f=fopen("/proc/stat","r");
+    if (f) {
+        unsigned long long user,nice,sys,idle,io,irq,soft,steal;
+        if (fscanf(f,"cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &user,&nice,&sys,&idle,&io,&irq,&soft,&steal)==8) {
+            uint64_t total=user+nice+sys+idle+io+irq+soft+steal;
+            if (p->cpu_ticks && total>p->cpu_ticks && idle>=p->idle_ticks &&
+                (idle-p->idle_ticks)*10<total-p->cpu_ticks) cap=WORKER_COUNT;
+            p->cpu_ticks=total;
+            p->idle_ticks=idle;
+        }
+        fclose(f);
+    }
+    return cap;
+}
+
+static int adjust_pool(struct worker_pool *p,int wait) {
+    pthread_mutex_lock(&p->mutex);
+    uint64_t now=dns_now_ms(),age=0;
+    unsigned waiting=0,ready=demand(p,now,&age,&waiting);
+    if (ready>p->max_ready) p->max_ready=ready;
+    unsigned busy=p->active_normal+p->active_ai;
+    if (ready>=4 || age>=5 || busy>=WORKER_COUNT) p->shrink_at=now+30000;
+    if (p->live>WORKER_COUNT) {
+        struct dns_worker *last=&p->workers[p->live-1];
+        if (last->exited) {
+            p->live--;
+            p->normal_limit=p->live-p->reserve_ai;
+            pthread_mutex_unlock(&p->mutex);
+            pthread_join(last->thread,NULL);
+            free_clone(last->config);
+            return wait;
+        } else if (!last->retire && !p->count && busy<WORKER_COUNT && now>=p->shrink_at) {
+            last->retire=true;
+            pthread_cond_broadcast(&p->ready);
+        }
+    }
+    if (!ready || !p->seed || p->live>=WORKER_MAX || now<p->next_check ||
+        atomic_load(&recovery_pending) || p->workers[p->live-1].retire) goto done;
+    unsigned target=ready>=16 || age>=50 ? WORKER_MAX : ready>=8 || age>=20 ? 8 :
+                    ready>=4 && age>=5 ? 6 : WORKER_COUNT;
+    if (target>p->live) {
+        pthread_mutex_unlock(&p->mutex);
+        if (network_unavailable(p->root,now)) return wait;
+        if (now>=p->resource_at) {
+            p->resource_limit=resource_limit(p);
+            p->resource_at=now+1000;
+        }
+        pthread_mutex_lock(&p->mutex);
+        if (!p->count) goto done;
+        if (target>p->resource_limit) target=p->resource_limit;
+        unsigned old=p->live;
+        while (p->live<target) {
+            if (pool_start(p,p->live)) { p->next_check=now+1000; break; }
+            p->live++;
+        }
+        if (old<p->live) {
+            p->normal_limit=p->live-p->reserve_ai;
+            if (p->live>p->peak) p->peak=p->live;
+            p->expansions++;
+            pthread_cond_broadcast(&p->ready);
+        }
+    }
+    if (p->live<WORKER_MAX && (!p->resource_at || p->live<p->resource_limit || now>=p->resource_at) && wait>5) wait=5;
+done:
+    pthread_mutex_unlock(&p->mutex);
+    return wait;
+}
+
 /* Admission happens after framing, before a worker can block on network I/O.
  * Reserve queue space for AI and leave one worker free for latency-sensitive work. */
 bool enqueue(struct worker_pool *pool,struct dns_job job) {
@@ -25,7 +166,7 @@ bool enqueue(struct worker_pool *pool,struct dns_job job) {
             key_size=cache_ptr_key(&q,job.query,job.size,ptr_key);
     }
     pthread_mutex_lock(&pool->mutex);
-    size_t limit=job.priority==JOB_PTR ? JOB_LIMIT/2 : job.priority==JOB_AI ? JOB_LIMIT : JOB_LIMIT-16;
+    size_t limit=job.priority==JOB_PTR ? JOB_LIMIT/2 : (job.priority==JOB_AI || !pool->reserve_ai) ? JOB_LIMIT : JOB_LIMIT-16;
     size_t budget=job.priority==JOB_AI ? QUEUE_BYTES : QUEUE_BYTES-65536;
     bool accepted=pool->count<limit && !pool->shutdown && pool->bytes+job.size<=budget;
     if (accepted && job.resume_at) {
@@ -50,7 +191,7 @@ bool enqueue(struct worker_pool *pool,struct dns_job job) {
         job.queued_at=dns_now_ms();
         pool->jobs[pool->count++]=job;
         pthread_cond_broadcast(&pool->ready);
-    }
+    } else if (!job.probe) pool->rejected++;
     pthread_mutex_unlock(&pool->mutex);
     return accepted;
 }
@@ -77,10 +218,16 @@ static struct dns_job take_job(struct worker_pool *pool,size_t selected) {
     struct dns_job job=pool->jobs[selected];
     pool->bytes-=job.size;
     uint64_t now=dns_now_ms();
-    uint64_t hold=job.resume_at>job.queued_at ?
-        (job.resume_at<now ? job.resume_at : now)-job.queued_at : 0;
-    job.queue_ms+=now-job.queued_at-hold;
-    job.deferred_ms+=hold;
+    uint64_t at=ready_at(&job);
+    if (at>now) at=now;
+    if (at<job.queued_at) at=job.queued_at;
+    job.queue_ms+=now-at;
+    job.deferred_ms+=at-job.queued_at;
+    if (!job.probe) {
+        pool->dispatched++;
+        pool->wait_total+=now-at;
+        if (now-at>pool->max_wait) pool->max_wait=now-at;
+    }
     if (job.resume_at) {
         pool->waiting_count--;
         pool->waiting_bytes-=job.size;
@@ -93,26 +240,36 @@ static struct dns_job take_job(struct worker_pool *pool,size_t selected) {
 }
 
 static size_t next_job(struct worker_pool *pool,unsigned worker,uint64_t now,uint64_t *wait) {
-    size_t selected=pool->count;
+    size_t selected=pool->count,probe=pool->count,ai=pool->count;
     for (size_t i=0;i<pool->count;i++) {
         struct dns_job *job=&pool->jobs[i];
+        if (job->waiting) {
+            if (job->priority==JOB_PTR && pool->active_ptr>=PTR_LIMIT && job->waiting->ptr_key_size &&
+                !flight_exact(job->waiting,job->query,job->size)) continue;
+            /* The owner broadcasts on release. No periodic worker polling. */
+            if (atomic_load(&job->waiting->done)) return i;
+            continue;
+        }
         if (job->resume_at>now) {
             if (job->resume_at-now<*wait) *wait=job->resume_at-now;
             continue;
         }
-        if (job->probe && (job->pool*64+job->index)%WORKER_COUNT!=worker) continue;
-        /* Profile zero completes under the pool lock. AI followers use
-         * their existing per-client deadlines and resume timers. */
-        if (job->waiting && !job->waiting->profile && !job->waiting->done) continue;
-        if (job->priority==JOB_AI) return i;
+        if (job->priority==JOB_AI) {
+            if (ai==pool->count) ai=i;
+            continue;
+        }
         if (pool->active_normal>=pool->normal_limit) continue;
+        if (job->probe) {
+            if (probe==pool->count && (job->pool*64+job->index)%WORKER_COUNT==worker &&
+                pool->active_normal+pool->active_ai+1<pool->live) probe=i;
+            continue;
+        }
         if (job->priority==JOB_PTR && pool->active_ptr>=PTR_LIMIT) continue;
-        /* FIFO among eligible non-AI requests, including scheduled probes. */
         if (selected==pool->count) selected=i;
     }
-    return selected;
+    if (ai<pool->count) return ai;
+    return selected<pool->count ? selected : probe;
 }
-
 
 static void tcp_watch(struct tcp_inputs *inputs,struct tcp_peer peer) {
     if (inputs->count==TCP_INPUTS) { close(peer.fd); return; }
@@ -207,7 +364,7 @@ static void tcp_dispatch(struct tcp_inputs *inputs,size_t i,struct worker_pool *
     if (tcp_flush(inputs,in)<0) tcp_remove(inputs,i,false);
 }
 
-/* All four workers may be in I/O. Enforce the original client deadline on
+/* All workers may be in I/O. Enforce the original client deadline on
  * the listener too, without starting an exchange or blocking on a TCP peer. */
 static int drain_ai_deadlines(struct worker_pool *pool,struct tcp_inputs *inputs,uint8_t *answer) {
     for (;;) {
@@ -263,7 +420,7 @@ static int drain_ai_deadlines(struct worker_pool *pool,struct tcp_inputs *inputs
 
 void receive_clients(struct worker_pool *pool,struct tcp_inputs *inputs,int udp,int tcp,
                             uint8_t *query,uint8_t *answer) {
-    int wait=drain_ai_deadlines(pool,inputs,answer);
+    int wait=adjust_pool(pool,drain_ai_deadlines(pool,inputs,answer));
     struct pollfd ready[3+TCP_INPUTS]={{udp,POLLIN,0},{tcp,POLLIN,0},{pool->reuse[0],POLLIN,0}};
     for (size_t i=0;i<inputs->count;i++) {
         struct tcp_input *in=&inputs->slots[i];
@@ -424,14 +581,19 @@ void *worker_run(void *opaque) {
     struct configuration *config=worker->config,*root=pool->root;
     /* Send the TCP length with its payload. Separate small sends can leave
      * the payload waiting for a delayed ACK on a reused connection. */
-    uint8_t *frame=malloc(DNS_MAX_PACKET+2);
-    if (!frame) return NULL;
+    uint8_t *frame=worker->frame;
     uint8_t *answer=frame+2;
     uint64_t next_idle_check=dns_now_ms()+250,next_spare_check=0,next_recovery=0;
     for (;;) {
         pthread_mutex_lock(&pool->mutex);
         size_t selected=0;
         for (;;) {
+            if (worker->retire) {
+                worker->exited=true;
+                pthread_mutex_unlock(&pool->mutex);
+                free(frame);
+                return NULL;
+            }
             uint64_t now=dns_now_ms(),wait=250;
             /* Broadcasts can indefinitely postpone the normal idle wakeup.
              * Only the owning worker frees expired sessions. Keep network
@@ -448,7 +610,7 @@ void *worker_run(void *opaque) {
             selected=next_job(pool,worker->number,now,&wait);
             if (worker->number<2 && !pool->shutdown && atomic_load(&recovery_pending) &&
                 pool->active_normal<pool->normal_limit &&
-                (selected==pool->count || pool->jobs[selected].priority!=JOB_AI)) {
+                (selected==pool->count || pool->jobs[selected].probe)) {
                 if (now>=next_recovery) {
                     pool->active_normal++;
                     pthread_mutex_unlock(&pool->mutex);
@@ -510,6 +672,7 @@ void *worker_run(void *opaque) {
                     release_slot(pool,&job,config,NULL,0);
                     continue;
                 }
+                network_set_probe_start(worker->number,dns_now_ms());
                 struct upstream *server=&group;
                 if (group.short_idle && !group.public_only) {
                     struct upstream *reuse=take_route(group.url,false);
@@ -528,6 +691,7 @@ void *worker_run(void *opaque) {
             } else {
                 struct upstream *server=job.pool==0 ? &config->upstreams[job.index] :
                                         job.pool==1 ? &config->fallbacks[job.index] : &config->gateways[job.index];
+                network_set_probe_start(worker->number,dns_now_ms());
                 uint8_t question[512]; size_t size=dns_make_question(question,"example.com",1,0),length=0;
                 struct bootstrap_servers boot={config->bootstrap_addresses,config->bootstrap_count};
                 bool warm=job.pool==1 && shared_dot(config,server);
@@ -538,6 +702,7 @@ void *worker_run(void *opaque) {
                               !rc && length>=12 && !(answer[3]&15) && dns_u16(answer+6));
                 if (warm) park_reserve_dot(server);
             }
+            network_set_probe_start(worker->number,0);
             release_slot(pool,&job,config,NULL,0);
             continue;
         }
@@ -553,6 +718,7 @@ void *worker_run(void *opaque) {
         }
         if (config->ordinary_wait || config->stale_status || (job.deferred_ms && !*config->last_group))
             network_wait_result(config->ordinary_wait,config->stale_status,job.queue_ms,job.deferred_ms);
+        bool waited_for_reply=job.waiting && job.deferred_ms && atomic_load(&job.waiting->done);
         if (job.waiting) {
             pthread_mutex_lock(&cache_lock);
             flight_release(job.waiting);
@@ -585,6 +751,7 @@ void *worker_run(void *opaque) {
                 json_string(event,"ai_note","attempted");
             if (event) json_number(event,"queue_ms",job.queue_ms);
             if (event && job.deferred_ms) json_number(event,"deferred_ms",job.deferred_ms);
+            if (event && waited_for_reply) json_object_object_add(event,"waited_for_reply",json_object_new_boolean(true));
             if (event && config->ordinary_wait) json_string(event,"normal_note","recovery_timeout");
             if (event && config->stale_status) json_string(event,"stale_status",config->stale_status);
             pthread_mutex_lock(&telemetry_lock);

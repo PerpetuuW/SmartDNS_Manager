@@ -16,6 +16,8 @@ SOURCES = {
                 "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"),
     "ngtcp2": ("1.26.0", "https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.gz",
                "85174d674e7f8fd911a827c6e483fd417b21b1f54d7853dac464cee446c8d35f"),
+    "nghttp2": ("1.71.0", "https://github.com/nghttp2/nghttp2/releases/download/v1.71.0/nghttp2-1.71.0.tar.gz",
+                "0cdd35ecec77919b4b7b245f87fe8d2216e3d62da854eb0838c594ff058042fc"),
     "nghttp3": ("1.19.0", "https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.gz",
                "0dc9a55d38ca04c282524bfecdc5e31d393a4bb430200263dd06a87801a150af"),
     "json-c": ("0.19", "https://github.com/json-c/json-c/releases/download/json-c-0.19-20260627/json-c-0.19.tar.gz",
@@ -122,10 +124,10 @@ def build(root, architecture, jobs):
         if '#  define OPENSSL_THREADS' not in (prefix / 'include/openssl/configuration.h').read_text():
             raise RuntimeError('OpenSSL threading support missing')
         thread_stamp.write_text('OpenSSL threads enabled\n')
-    for name in ("ngtcp2", "nghttp3", "json-c"):
+    for name in ("ngtcp2", "nghttp2", "nghttp3", "json-c"):
         src = source(root, name)
         directory = target / name
-        archive_name = {"ngtcp2": "libngtcp2_crypto_ossl.a", "nghttp3": "libnghttp3.a", "json-c": "libjson-c.a"}
+        archive_name = {"ngtcp2": "libngtcp2_crypto_ossl.a", "nghttp2": "libnghttp2.a", "nghttp3": "libnghttp3.a", "json-c": "libjson-c.a"}
         marker = prefix / "lib" / archive_name[name]
         fixed = prefix / "json-c-f291fa8.stamp"
         if marker.exists() and (name != "json-c" or fixed.exists()):
@@ -139,6 +141,8 @@ def build(root, architecture, jobs):
                      "-DENABLE_OPENSSL=ON", "-DENABLE_GNUTLS=OFF", "-DENABLE_BORINGSSL=OFF",
                      "-DENABLE_PICOTLS=OFF", "-DOPENSSL_ROOT_DIR=" + str(prefix),
                      "-DOPENSSL_USE_STATIC_LIBS=TRUE"]
+        elif name == "nghttp2":
+            args += ["-DENABLE_LIB_ONLY=ON", "-DBUILD_STATIC_LIBS=ON"]
         elif name == "nghttp3":
             args += ["-DENABLE_LIB_ONLY=ON", "-DENABLE_STATIC_LIB=ON", "-DENABLE_SHARED_LIB=OFF"]
         else:

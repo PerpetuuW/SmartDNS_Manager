@@ -356,9 +356,9 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 			if err != nil || res.StatusCode != 200 || explanation.Path != "hosts" || !explanation.Diagnostic {
 				t.Fatalf("native explain failed: %+v, %v", explanation, err)
 			}
-			if protocol == "h3" {
-				content := "# smartdns-disable-local\n# smartdns-group routed.test h3-group\n" +
-					"# smartdns-group-dns h3-group " + endpoint + "\n"
+			if protocol == "h3" || protocol == "quic" {
+				content := "# smartdns-disable-local\n# smartdns-group routed.test quic-group\n" +
+					"# smartdns-group-dns quic-group " + endpoint + "\n"
 				if err := os.WriteFile(hosts, []byte(content), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -369,6 +369,7 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 				res.Body.Close()
 				var group struct {
 					Path, Group, Upstream string
+					Attempts              []struct{ Reused *bool }
 				}
 				for i := 0; i < 30; i++ {
 					res, err := control.Post("http://localhost/explain", "application/json", bytes.NewBufferString(
@@ -381,13 +382,13 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if group.Group == "h3-group" {
+					if group.Group == "quic-group" {
 						break
 					}
 					time.Sleep(20 * time.Millisecond)
 				}
-				if group.Group != "h3-group" || group.Upstream != endpoint || group.Path != "group" {
-					t.Fatalf("HTTP/3 group did not use its route: %+v", group)
+				if group.Group != "quic-group" || group.Upstream != endpoint || group.Path != "group" || len(group.Attempts) != 1 || group.Attempts[0].Reused == nil {
+					t.Fatalf("%s group route or transport telemetry missing: %+v", protocol, group)
 				}
 			}
 		})

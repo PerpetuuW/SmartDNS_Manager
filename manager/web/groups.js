@@ -33,6 +33,7 @@ document.addEventListener('change',async e=>{
  }
 });
 const aiGroupPresets = {
+ 'ai-openrouter': {name:'OpenRouter', domains:['openrouter.ai','*.openrouter.ai']},
  'ai-chatgpt': {name:'ChatGPT', domains:[
   'chatgpt.com', 'openai.com', 'oaistatic.com', 'oaiusercontent.com', 'oaistatsig.com',
   'cdn.openaimerge.com', 'cdn.workos.com', 'forwarder.workos.com',
@@ -89,11 +90,11 @@ function groupState(group,changes){
  if(group.ai_dns)return 'Проверяем маршрут DNS-AI';
  if(group.dns_profile_id)return profileTitle(group);
  if(group.dns)return 'Настроен отдельный DNS';
- return status.dns_profile==='gateway'?'Общий DNS · Cloudflare Gateway':'Общий DNS';
+ return status.dns_profile==='gateway'?'Основной DNS · Cloudflare Gateway':'Основной DNS';
 }
 function groupMark(id){
  const brand=Object.hasOwn(aiGroupPresets,id) ? id.slice(3) : '';
- const symbol=brand ? 'brand-'+brand : 'i-layers';
+ const symbol=brand && brand!=='openrouter' ? 'brand-'+brand : 'i-layers';
  return `<span class="group-mark" data-brand="${brand}" aria-hidden="true"><svg width="20" height="20"><use href="#${symbol}"/></svg></span>`;
 }
 function alignGroupSummaries(grid){
@@ -127,7 +128,7 @@ async function groupsPage(){
    ${groupCount(count)}
    <p${g.ai_dns?' data-ai-group="'+id+'" data-group-state="'+esc(state)+'"':''}>${esc(state)}</p></div>
    <details data-group-details="${id}"><summary>Подробности</summary>
-    <p class="muted">${g.ai_dns?'Умный DNS-AI':esc(g.dns_profile_id?profileTitle(g):g.dns||'Общий DNS')}</p>
+    <p class="muted">${g.ai_dns?'Умный DNS-AI':esc(g.dns_profile_id?profileTitle(g):g.dns||'Основной DNS')}</p>
     ${g.ai_dns?`<div data-ai-detail="${id}"><div></div></div>`:''}
     <div class="group-domains">${preview.map(d=>`<span class="chip mono">${esc(d)}</span>`).join('')}${count>preview.length?'<span class="muted">и другие</span>':''}</div>
     ${ob('Удалить','delete-group','data-id="'+id+'"','small danger')}</details>
@@ -144,7 +145,7 @@ document.addEventListener('toggle',event=>{
  if(event.target.id==='imported-group-panel' && event.target.open)renderImportedGroups();
 },true);
 const aiPhases={
- paused:'Приостановлен', unsupported:'Добавьте домены ChatGPT, Claude, Gemini или Grok',
+ paused:'Приостановлен', unsupported:'Добавьте домены ChatGPT, Claude, Gemini, Grok или OpenRouter',
  pending:'Ожидание проверки', checking:'Проверяем серверы', ready:'Сервер подобран',
  degraded:'Нестабильный DNS · ошибки клиентских запросов',
  retry:'Восстанавливается', unavailable:'Нет подтверждённого маршрута'
@@ -188,7 +189,7 @@ async function refreshAiGroups(){
    if(diagnostic){
     const reason={another_transport:'Другой транспорт того же поставщика',another_provider:'Замена поставщика',first_choice:'Первый выбранный адрес',client_failures:'Ошибки клиентских запросов',slow_transport:'Повторные тайм-ауты или медленное подключение'};
     const proof={confirmed:'подтверждён',blocked:'ограничен',unknown:'неопределён',cloudflare_challenge:'— требуется проверка Cloudflare',browser_check:'— регион подходит, вход требует проверки браузера',failed:'не подтверждён'};
-    const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini',grok:'Grok'};
+    const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini',grok:'Grok',openrouter:'OpenRouter'};
     const stats=state.statistics;
     const loss=state.reserve_failure;
     const causes={region:'Регион недоступен',unknown:'Доступ не подтверждён',https_failure:'Ошибка HTTPS',https_transient:'Временный сбой HTTPS',timeout:'Тайм-аут',failed:'Проверка не пройдена'};
@@ -287,28 +288,59 @@ function groupDomainList(text){
  }
  return {unique,duplicates,invalid};
 }
+let aiDomains;
+function supportsAi(domains){
+ return domains.some(domain=>{
+  const name=domain.toLowerCase().replace(/^\*\.?/,'');
+  return (aiDomains||[]).some(s=>name===s||name.endsWith('.'+s));
+ });
+}
+function groupDnsMode(g){
+ return g.ai_dns?'ai':g.dns_profile_id?'profile:'+g.dns_profile_id:g.dns?'manual':'default';
+}
+function groupDnsSelect(g){
+ const mode=groupDnsMode(g);
+ const domains=Object.keys(cfg.rule_groups||{}).filter(d=>cfg.rule_groups[d]===g.id);
+ const eligible=supportsAi(domains);
+ const option=(value,label)=>`<option value="${esc(value)}" ${value===mode?'selected':''} ${value==='ai'&&!eligible?'disabled hidden':''}>${esc(label)}</option>`;
+ return `<select name="dns_mode" data-group="${esc(g.id)}" aria-label="Источник DNS · ${esc(g.name)}">
+  ${option('default','Основной DNS')}${option('ai','Умный DNS-AI')}${option('manual','Свой DNS')}
+  ${namedProfiles().length?`<optgroup label="DNS-профили">${namedProfiles().map(p=>option('profile:'+p.id,p.name)).join('')}</optgroup>`:''}</select>`;
+}
+function withGroupDns(g,mode,address,transport){
+ const group={...g,ai_dns:mode==='ai',ai_transport:transport,dns:mode==='manual'?address.trim():''};
+ if(mode==='manual')delete group.last_manual_dns;
+ else if(g.dns)group.last_manual_dns=g.dns;
+ delete group.dns_profile_id;
+ if(mode==='manual'&&!group.dns)throw Error('Укажите DNS группы');
+ if(mode.startsWith('profile:')){
+  const p=namedProfile(mode.slice(8));
+  if(!p)throw Error('Выберите DNS-профиль');
+  group.dns_profile_id=p.id;
+ }
+ return group;
+}
 function groupDnsFields(g){
- const mode=g.ai_dns?'ai':g.dns_profile_id?'profile':g.dns?'manual':'default';
- return `${select('dns_mode','Источник DNS',[['default','Общий DNS'],['ai','Умный DNS-AI'],['manual','Свой DNS'],['profile','Из профиля']],mode)}
-  <div data-mode="manual">${field('dns','Отдельный DNS группы',g.dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"')}</div>
+ return `<label>Источник DNS${groupDnsSelect(g)}</label>
+  ${namedProfiles().length?'':'<p class="muted">Чтобы выбрать именованный профиль, сначала создайте его в разделе «DNS-профили».</p>'}
+  <div data-mode="manual">${field('dns','Отдельный DNS группы',g.dns||g.last_manual_dns||'','text','maxlength="2047" placeholder="https://dns.example.com/dns-query"')}</div>
   <div data-mode="ai">${select('ai_transport','Транспорт DNS-AI',[['auto','Автоматически'],...Object.entries(dnsTransportNames)],g.ai_transport||'auto')}
-   <p class="muted">Автоподбор поддерживает домены ChatGPT, Claude, Gemini и Grok.</p></div>
-  <div data-mode="profile">${select('dns_profile_id','DNS-профиль',[['','Выберите профиль'],...namedProfiles().map(p=>[p.id,p.name])],g.dns_profile_id||'')}
+   <p class="muted">Автоподбор поддерживает домены ChatGPT, Claude, Gemini, Grok и OpenRouter.</p></div>
+  <div data-mode="profile">
    <p class="muted" data-profile-summary></p></div>
   <p data-mode="default" class="muted">Используется общий профиль DNS роутера.</p>`;
 }
 function syncGroupDns(form){
- const mode=form.elements.dns_mode.value;
+ const value=form.elements.dns_mode.value,mode=value.startsWith('profile:')?'profile':value;
  for(const block of form.querySelectorAll('[data-mode]')){
   block.hidden=block.dataset.mode!==mode;
   for(const field of block.querySelectorAll('input,select'))field.disabled=block.hidden;
  }
  form.elements.dns.required=mode==='manual';
- form.elements.dns_profile_id.required=mode==='profile';
- const p=namedProfile(form.elements.dns_profile_id.value);
+ const p=mode==='profile'?namedProfile(value.slice(8)):null;
  form.querySelector('[data-profile-summary]').textContent=p?
   (p.server_selection==='fastest'?'Авто по задержке':'По порядку')+' · Основных — '+p.upstreams.length+' · Резервных — '+p.fallbacks.length:
-  namedProfiles().length?'Выберите профиль из списка.':'Сначала создайте профиль в разделе «DNS-профили».';
+  '';
 }
 function groupForm(id='', presetId=''){
  const assignments=cfg.rule_groups||{}, preset=aiGroupPresets[presetId];
@@ -323,8 +355,19 @@ function groupForm(id='', presetId=''){
   <div class="actions"><button type="button" class="small" data-deduplicate>Удалить дубли</button><span class="muted" role="status" data-duplicates></span></div>
   ${presetNote}${groupDnsFields(g)}${toggle('enabled','Группа включена',g.enabled)}<button class="primary">Сохранить группу</button></form>`);
  const form=$('#group-form'),input=form.elements.domains;
+ function updateAi(){
+  const allowed=supportsAi([...groupDomainList(input.value).unique.keys()]);
+  const option=form.elements.dns_mode.querySelector('[value="ai"]');
+  if(!allowed && form.elements.dns_mode.value==='ai'){
+   form.elements.dns_mode.value=form.elements.dns.value?'manual':'default';
+   syncGroupDns(form);
+  }
+  option.hidden=option.disabled=!allowed;
+ }
+ updateAi();
+ input.addEventListener('input',updateAi);
  syncGroupDns(form);
- form.elements.dns_mode.onchange=form.elements.dns_profile_id.onchange=()=>syncGroupDns(form);
+ form.elements.dns_mode.onchange=()=>syncGroupDns(form);
  const remove=form.querySelector('[data-deduplicate]'),status=form.querySelector('[data-duplicates]');
  function updateDuplicates(){
   const {duplicates,invalid}=groupDomainList(input.value);

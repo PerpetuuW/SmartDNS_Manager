@@ -383,8 +383,14 @@ static void *http_worker(void *context) {
 static void *scheduler(void *context) {
   struct manager *m = context;
   uint64_t next = 0, ai_next = 0, catalog_next = dns_now_ms() + 15000;
-  uint64_t isolation_next = 0;
+  uint64_t isolation_next = 0, update_next = 0;
   while (!m->stop) {
+    if (dns_now_ms() >= update_next) {
+      update_next = dns_now_ms() + 10000;
+      pthread_mutex_lock(&m->lock);
+      m_update_tick(m, time(NULL));
+      pthread_mutex_unlock(&m->lock);
+    }
     if (dns_now_ms() >= isolation_next) {
       isolation_next = dns_now_ms() + 30000;
       const char *wanted=isolation_file(m);
@@ -481,11 +487,6 @@ static J *empty_state(void) {
   return state;
 }
 static int serve(struct manager *m) {
-  char lock[4096];
-  m_path(m, lock, "manager.lock");
-  m->lockfd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  if (m->lockfd < 0 || flock(m->lockfd, LOCK_EX | LOCK_NB))
-    return m_error(m, "Менеджер уже запущен");
   if (m_recover(m))
     return -1;
   int fd = http_listen(*m->listen ? m->listen : m_str(m->config, "listen"));
@@ -584,10 +585,14 @@ int manager_main(int argc, char **argv) {
                    : "/opt/etc/init.d/S56smartdns-dns");
   snprintf(m->platform, sizeof(m->platform), "%s",
            openwrt ? "OpenWrt" : "Keenetic / Netcraze");
+  int result = -1;
+  if (!strcmp(mode, "auto-update")) {
+    result = m_schedule_cli(m, argc, argv);
+    goto done;
+  }
   const char *seed = NULL, *domain = "example.com", *address = NULL,
              *source_id = "", *task_request = NULL;
   bool force_source = false, apply_source = false;
-  int result = -1;
   for (int i = 2; i < argc; i++) {
     if (!strcmp(argv[i], "--request") && i + 1 < argc)
       task_request = argv[++i];
@@ -613,6 +618,14 @@ int manager_main(int argc, char **argv) {
       domain = argv[i];
     else {
       m_error(m, "Неизвестный параметр: %s", argv[i]);
+      goto done;
+    }
+  }
+  /* Serialize startup with offline auto-update edits before reading config. */
+  if (!strcmp(mode, "serve")) {
+    int locked = m_manager_lock(m);
+    if (locked) {
+      m_error(m, locked > 0 ? "Менеджер уже запущен" : "Не удалось открыть блокировку менеджера");
       goto done;
     }
   }

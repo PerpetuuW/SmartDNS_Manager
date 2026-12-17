@@ -739,3 +739,41 @@ func TestNormalPersistentOutage(t *testing.T) {
 		t.Fatal(event)
 	}
 }
+
+func TestNonrecursiveRefusal(t *testing.T) {
+	var fallback atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		if q.Unpack(b) != nil || len(q.Question) != 1 {
+			t.Error("bad request")
+			return
+		}
+		a := new(dns.Msg).SetReply(q)
+		if r.URL.Path == "/main" {
+			a.Rcode = dns.RcodeRefused
+		} else {
+			if q.Question[0].Name == "rd-check.test." {
+				fallback.Add(1)
+			}
+			a.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
+		}
+		out, _ := a.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(out)
+	}))
+	defer srv.Close()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	addr, _ := testResolver(t, "", "ca_file "+ca+"\nupstream "+srv.URL+"/main\nfallback "+srv.URL+"/reserve\n")
+	for i, rd := range []bool{false, true} {
+		q := new(dns.Msg).SetQuestion("rd-check.test.", dns.TypeA)
+		q.RecursionDesired = rd
+		a, _, err := (&dns.Client{Timeout: 4 * time.Second}).Exchange(q, addr)
+		if err != nil || a.Rcode != []int{dns.RcodeRefused, dns.RcodeSuccess}[i] || fallback.Load() != int32(i) {
+			t.Fatalf("RD=%v: reply=%v reserve=%d err=%v", rd, a, fallback.Load(), err)
+		}
+	}
+}

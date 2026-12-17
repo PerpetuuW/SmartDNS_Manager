@@ -175,6 +175,20 @@ bool owner_valid(struct installation *i) {
                       : !strcmp(target, "127.0.0.1"));
 }
 
+/* An init stop hook may be asynchronous or have its exit status ignored.
+ * Require explicit readback before deleting the installed recovery tools. */
+static int clear_isolation(struct installation *i) {
+  if (run_command(i, i->m.init, i->keenetic ? "isolation-off" : "isolation",
+                  i->keenetic ? NULL : "off", NULL, NULL))
+    return m_error(&i->m, "Не удалось подтвердить очистку правил изоляции SmartDNS. Повторите операцию после освобождения файрвола.");
+  return 0;
+}
+
+static int finish_uninstall(struct installation *i) {
+  if (clear_isolation(i) || stop_services(i)) return -1;
+  return cleanup(i);
+}
+
 static int uninstall_owned(struct installation *i, bool yes) {
   if (!yes) {
     m_error(&i->m, "Для полного удаления укажите --yes");
@@ -195,7 +209,7 @@ static int uninstall_owned(struct installation *i, bool yes) {
     return -1;
   if (restore_original_dns(i, false))
     return -1;
-  if (stop_services(i) || cleanup(i))
+  if (finish_uninstall(i))
     return -1;
   puts("SmartDNS Manager полностью удалён. Исходные настройки DNS "
        "восстановлены.");
@@ -424,6 +438,7 @@ static int record_files(struct installation *i) {
 }
 
 static int activate_services(struct installation *i, const char *lan, bool home_profile, bool priority, bool pin_clients) {
+  if (clear_isolation(i)) return -1;
   if (!i->keenetic && (run_command(i, i->m.init, "enable", NULL, NULL, NULL) ||
                        run_command(i, i->panel, "enable", NULL, NULL, NULL)))
     return -1;

@@ -8,7 +8,9 @@
 #define AI_CATALOG "dns-ai-catalog.json"
 #define AI_MAX_PROVIDERS 32
 #define AI_MAX_ENDPOINTS 8
-#define AI_MAX_CANDIDATES 128
+#define AI_PUBLIC_CANDIDATES 128
+#define AI_MAX_CANDIDATES (AI_PUBLIC_CANDIDATES + 32)
+void catalog_add_manual(J *, J *);
 #define AI_CATALOG_LIMIT (48U << 10)
 #define AI_PROBE_MS 3500U
 #define AI_GROK_PROBE_MS 6000U
@@ -20,7 +22,7 @@
 #define AI_ALTERNATIVE_SECONDS 1800
 #define AI_RECENT_SUCCESS_SECONDS 7200
 enum evidence { AI_FAILED, AI_UNKNOWN, AI_CF_CHALLENGE, AI_CONFIRMED, AI_BLOCKED, AI_CLAUDE_BROWSER };
-enum check_kind { AI_TRACE, AI_CLAUDE_TRACE, AI_GOOGLE_API, AI_GROK_APP, AI_CHATGPT_WEB, AI_CLAUDE_WEB, AI_GEMINI_WEB, AI_GROK_WEB };
+enum check_kind { AI_TRACE, AI_CLAUDE_TRACE, AI_GOOGLE_API, AI_GROK_APP, AI_CHATGPT_WEB, AI_CLAUDE_WEB, AI_GEMINI_WEB, AI_GROK_WEB, AI_OPENROUTER_API, AI_OPENROUTER_WEB };
 struct ai_candidate { const char *id, *name, *url; };
 enum aaaa_quality { AAAA_UNKNOWN, AAAA_POOR, AAAA_GOOD };
 /* Only repeated transient failures are shared within one scan. */
@@ -34,7 +36,7 @@ struct ai_scan {
 };
 struct ai_probe {
   struct ai_scan *scan;
-  char targets[AI_GROK_WEB+1][4][INET6_ADDRSTRLEN];
+  char targets[AI_OPENROUTER_WEB+1][4][INET6_ADDRSTRLEN];
   unsigned tcp_ok, https_tls_ok, http_ok, retries, shared_failures;
   char tls_error[512];
   uint64_t latency, first_exchange_ms, connect_ms;

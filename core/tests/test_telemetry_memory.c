@@ -99,6 +99,21 @@ int main(void) {
         telemetry_clear(&t);
         return 5;
     }
+    /* Export owns its bytes across ring eviction and clear. Nested diagnostics
+     * and escaped strings must survive both the page and the full download. */
+    struct json_object *special=json_tokener_parse(
+        "{\"domain\":\"unique.test\",\"diagnostic\":true,\"path\":\"group\","
+        "\"attempts\":[{\"ok\":false,\"ms\":1.25}]}");
+    if (!special) return 7;
+    json_string(special,"error","quoted \"TLS\"");
+    telemetry_record(&t,special);
+    char *exported=telemetry_journal_export(&t);
+    struct json_object *page=telemetry_snapshot(&t,50,0,"*unique*","group");
+    struct json_object *page_rows=json_object_object_get(page,"rows");
+    bool same=json_object_array_length(page_rows)==1 &&
+        json_object_equal(special,json_object_array_get_idx(page_rows,0));
+    json_object_put(page);
+    if (!exported || !same) return 8;
     long baseline = -1;
     for (unsigned i = 0; i < 5100; i++) {
         struct json_object *snapshot = telemetry_snapshot(&t,50,0,"","");
@@ -111,6 +126,12 @@ int main(void) {
     }
     long final = resident_kib();
     telemetry_clear(&t);
+    struct json_object *download=json_tokener_parse(exported);
+    free(exported);
+    if (!download || json_object_array_length(download)!=DNS_JOURNAL_CAPACITY ||
+        !json_object_equal(special,json_object_array_get_idx(download,0))) return 9;
+    json_object_put(special);
+    json_object_put(download);
     if (t.used || t.next || t.total != DNS_JOURNAL_CAPACITY+1) return 6;
     long allowance = 1024;
 #if defined(__SANITIZE_ADDRESS__) || defined(SDM_CLANG_ASAN)

@@ -5,7 +5,9 @@ const managerUpdater = {
 };
 const removalConfirmation = 'УДАЛИТЬ';
 
-function managerUpdatePanel() {
+function managerUpdatePanel(schedule) {
+  const minute = schedule?.minute ?? 240;
+  const time = [Math.floor(minute / 60), minute % 60].map(n => String(n).padStart(2, '0')).join(':');
   return `<section class="panel" id="manager-updater">
     <h2>Обновление менеджера</h2>
     <p class="muted" data-update-version></p>
@@ -14,9 +16,21 @@ function managerUpdatePanel() {
       <button type="button" data-manager-update="check" disabled>Проверить обновления</button>
       <button type="button" class="primary" data-manager-update="online" hidden>Скачать и установить</button>
     </div>
+    <div class="update-fields">
+    <form id="manager-schedule" hidden>
+      ${toggle('enabled', 'Автоматически устанавливать обновления', schedule?.enabled)}
+      <div class="actions">
+        <label>Ежедневная проверка <span class="muted" data-router-time></span>
+          <input type="time" name="time" required value="${esc(time)}" ${schedule?.enabled ? '' : 'disabled'}>
+        </label>
+        <button type="submit">Сохранить расписание</button>
+      </div>
+      <p class="muted">Новый стабильный выпуск установится без подтверждения. При перезапуске DNS возможен короткий перерыв.</p>
+    </form>
     <div class="actions manager-update-file">
       <label>Пакет для роутера (.tar.gz)<input type="file" id="manager-package" accept=".tar.gz,application/gzip"></label>
       <button type="button" data-manager-update="upload" disabled>Установить из файла</button>
+    </div>
     </div>
   </section>`;
 }
@@ -53,6 +67,13 @@ function renderManagerUpdater() {
   line.classList.toggle('error-text', state?.stage === 'failed');
   const controlsDisabled = busy || !info?.supported || removed;
   panel.querySelector('[data-manager-update="check"]').disabled = controlsDisabled;
+  const schedule = panel.querySelector('#manager-schedule');
+  schedule.hidden = !info?.supported || removed;
+  schedule.querySelector('[data-router-time]').textContent = info?.router_time
+    ? '· На роутере ' + info.router_time : '· По времени роутера';
+  schedule.elements.enabled.disabled = controlsDisabled;
+  schedule.elements.time.disabled = controlsDisabled || !schedule.elements.enabled.checked;
+  schedule.querySelector('button').disabled = controlsDisabled;
   const online = panel.querySelector('[data-manager-update="online"]');
   online.hidden = check?.stage !== 'available' || check.version === installed;
   online.disabled = controlsDisabled;
@@ -102,6 +123,8 @@ async function refreshManagerUpdater() {
 }
 
 document.addEventListener('change', event => {
+  if (event.target.form?.id === 'manager-schedule' && event.target.name === 'enabled')
+    event.target.form.elements.time.disabled = !event.target.checked;
   if (event.target.id === 'manager-package') renderManagerUpdater();
 });
 

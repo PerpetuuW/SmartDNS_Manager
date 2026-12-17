@@ -2,6 +2,7 @@
 #ifndef SMARTDNS_AI_RUNTIME_H
 #define SMARTDNS_AI_RUNTIME_H
 #include "core.h"
+#include <stdatomic.h>
 
 /* Owned by the DNS process. All calls are serialized by cache_lock. */
 struct ai_circuit {
@@ -39,7 +40,8 @@ struct dns_flight {
     struct dns_flight *next;
     uint64_t generation;
     unsigned profile, refs;
-    bool done;
+    atomic_bool done;
+    uint64_t completed_ms;
     size_t size, length, ptr_key_size;
     uint8_t *reply;
     const char *path, *origin;

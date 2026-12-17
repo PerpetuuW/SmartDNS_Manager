@@ -105,10 +105,18 @@ static int validate_profiles(struct manager *m, J *profiles) {
   return 0;
 }
 
+bool m_valid_schedule(J *schedule) {
+  return json_object_is_type(m_get(schedule, "enabled"), json_type_boolean) &&
+         json_object_is_type(m_get(schedule, "minute"), json_type_int) &&
+         m_int(schedule, "minute") >= 0 && m_int(schedule, "minute") < 1440;
+}
+
 int m_validate(struct manager *m, J *c) {
   if (!c || !json_object_is_type(c, json_type_object) ||
       m_int(c, "schema") != 1)
     return m_error(m, "Неподдерживаемый формат настроек");
+  if (m_get(c, "manager_update") && !m_valid_schedule(m_get(c, "manager_update")))
+    return m_error(m, "Некорректное расписание обновления менеджера");
   const char *integer_fields[] = {"schema", "keep_backups",
                                   "diagnostic_retries",
                                   "diagnostic_interval_seconds"};
@@ -210,6 +218,17 @@ int m_validate(struct manager *m, J *c) {
     m_flag(subscription_ids, id, true);
   }
   json_object_put(subscription_ids);
+  J *local_urls=m_get(c,"manual_smart_dns");
+  if (local_urls) {
+    if (!json_object_is_type(local_urls,json_type_array) || json_object_array_length(local_urls)>32)
+      return m_error(m,"В ручном каталоге допускается до 32 адресов");
+    for(size_t i=0;i<json_object_array_length(local_urls);i++) {
+      J *entry=json_object_array_get_idx(local_urls,i);
+      if(!json_object_is_type(entry,json_type_string) || !m_ai_url(json_object_get_string(entry)) ||
+          strlen(json_object_get_string(entry))!=(size_t)json_object_get_string_len(entry))
+        return m_error(m,"Проверьте адрес в ручном каталоге Smart DNS");
+    }
+  }
   if (validate_profiles(m,m_get(c,"dns_profiles"))) return -1;
   J *groups = m_get(c, "groups");
   if (json_object_array_length(groups) > 64)

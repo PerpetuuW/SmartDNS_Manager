@@ -496,7 +496,7 @@ int m_recover(struct manager *m) {
 int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
   if (confirmed && *confirmed && strcmp(confirmed, p->hash))
     return m_error(m, "Снимок изменился. Проверьте изменения ещё раз");
-  if ((p->ai_profiles.legacy || p->ai_profiles.grok) && m_ai_apply_ready(m, p->ai_profiles))
+  if ((dns_ai_profiles_any(p->ai_profiles)) && m_ai_apply_ready(m, p->ai_profiles))
     return -1;
   char existing_path[4096];
   m_path(m, existing_path, "active.hosts");

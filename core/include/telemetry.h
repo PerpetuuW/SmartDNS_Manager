@@ -19,7 +19,7 @@ struct ai_failures {
 void ai_note_reply(struct ai_failures **, const struct dns_question *, int, uint64_t);
 bool ai_recent_failures(const struct ai_failures *, uint64_t);
 struct telemetry {
-    struct json_object *events[DNS_JOURNAL_CAPACITY];
+    struct journal_entry *events[DNS_JOURNAL_CAPACITY];
     struct telemetry_bucket buckets[1440];
     struct error_peak {
         time_t minute;
@@ -38,8 +38,8 @@ struct telemetry {
 };
 void telemetry_init(struct telemetry *t);
 void telemetry_clear(struct telemetry *t);
-/* Entries are immutable. Acquire and release this array under the telemetry lock. */
-struct json_object *telemetry_journal_rows(const struct telemetry *t);
+/* Copy under the telemetry lock. Caller owns the serialized array. */
+char *telemetry_journal_export(const struct telemetry *t);
 struct json_object *telemetry_event(const uint8_t *query, size_t query_size,
     const uint8_t *answer, size_t size, const char *path, const char *rule,
     const char *source, const char *group, const char *upstream,

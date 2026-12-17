@@ -158,17 +158,24 @@ struct dns_job {
     socklen_t peer_size;
 };
 struct control_context {
+    struct worker_pool *pool;
     int listener;
     struct configuration *config,*inspector;
     struct host_table *hosts;
 };
-enum { WORKER_COUNT=4, PTR_LIMIT=2, JOB_LIMIT=128, QUEUE_BYTES=256*1024 };
+enum { WORKER_COUNT=4, WORKER_MAX=12, PTR_LIMIT=2, JOB_LIMIT=128, QUEUE_BYTES=256*1024 };
 struct worker_pool {
     pthread_mutex_t mutex;
     pthread_cond_t ready;
     struct dns_job jobs[JOB_LIMIT];
     size_t count,bytes,waiting_count,waiting_bytes;
     unsigned active_normal,active_ptr,active_ai,normal_limit;
+    unsigned live,peak,expansions,max_ready,resource_limit;
+    uint64_t wait_total,dispatched,max_wait,rejected,next_check,shrink_at,resource_at;
+    uint64_t cpu_ticks,idle_ticks;
+    bool reserve_ai;
+    struct configuration *seed;
+    struct dns_worker *workers;
     int reuse[2];
     bool shutdown;
     struct configuration *root;
@@ -179,6 +186,8 @@ struct dns_worker {
     struct configuration *config;
     unsigned number;
     pthread_t thread;
+    bool retire,exited;
+    uint8_t *frame;
 };
 /* The listener owns incomplete TCP frames and idle keep-alives. Workers get
  * only complete questions and return the connection after writing a reply. */
@@ -221,9 +230,11 @@ int update_group_servers(struct configuration *c,const struct host_table *hosts)
 int refresh_ai_routes(struct configuration *c,struct host_table *hosts);
 
 /* health.c */
+bool network_unavailable(struct configuration *,uint64_t);
 void network_snapshot(struct json_object *result);
-void network_tick(const struct sockaddr_in targets[2]);
+void network_tick(const struct sockaddr_in targets[3]);
 void observe_network(const struct upstream *s,bool primary,bool private_host);
+void network_set_probe_start(unsigned worker,uint64_t started);
 void network_pause(const struct configuration *root);
 bool profile_timed_out(const struct configuration *root);
 /* Only scheduled probes can mark an endpoint down. */
@@ -249,7 +260,7 @@ int profile_exchange(struct configuration *c,uint8_t *query,size_t size,uint8_t 
 static inline bool shared_dot(const struct configuration *c,const struct upstream *s) {
     if (c->gateway_mode || s->protocol!=DNS_DOT) return false;
     for (size_t i=0;i<c->fallback_count;i++)
-        if (c->fallbacks[i].protocol==DNS_DOT) return s==&c->fallbacks[i];
+        if (s==&c->fallbacks[i]) return true;
     return false;
 }
 void take_reserve_dot(struct upstream *server);
@@ -287,6 +298,8 @@ int control_listen(const char *config, char path[108]);
 void *control_run(void *opaque);
 
 /* workers.c */
+void pool_snapshot(struct worker_pool *,struct json_object *);
+int pool_start(struct worker_pool *,unsigned);
 bool enqueue(struct worker_pool *pool,struct dns_job job);
 void tcp_remove(struct tcp_inputs *inputs,size_t i,bool handed_off);
 void receive_clients(struct worker_pool *pool,struct tcp_inputs *inputs,int udp,int tcp,

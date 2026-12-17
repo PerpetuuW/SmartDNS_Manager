@@ -1,4 +1,8 @@
 /* SPDX-License-Identifier: MIT */
+/* glibc hides SO_MARK in strict POSIX builds. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "manager.h"
 #include "priority.h"
 #include <arpa/inet.h>
@@ -841,6 +845,13 @@ static void isolation_status(struct manager *m,J *data) {
         m_text(data,"isolation_backend",!strcmp(backend,"nft")?"nftables":"iptables");
       m_text(data,"isolation_ipv4",ipv4);
       m_text(data,"isolation_ipv6",ipv6);
+      for (int i=0;i<2;i++) {
+        unsigned mark=dns_isolation_mark(i!=0);
+        if (!mark) continue;
+        char value[12];
+        snprintf(value,sizeof(value),"0x%08x",mark);
+        m_text(data,i?"isolation_mark_ipv6":"isolation_mark_ipv4",value);
+      }
     }
     output.data[strcspn(output.data,"\r\n")]=0;
   }
@@ -886,6 +897,8 @@ static int isolation_change(struct manager *m,bool on,J **data) {
     failed=m_error(m,"Для установки %s требуется opkg",reason+5);
   else if (rc && !strcmp(reason,"absent"))
     failed=m_error(m,"D2K не установлен");
+  else if (rc && !on)
+    failed=m_error(m,"Не удалось подтвердить очистку правил изоляции SmartDNS. Повторите отключение позже.");
   else if (rc && !strcmp(reason,"rules"))
     failed=m_error(m,"Не удалось добавить правила. Проверьте поддержку conntrack, connmark, addrtype и comment в прошивке.");
   else if ((rc && (!on || strcmp(reason,"stopped"))) ||
@@ -953,6 +966,8 @@ void m_route(struct manager *m, const char *method, const char *target,
     m_text(data, "marker", m->marker);
   } else if (!strcmp(method, "GET") && !strcmp(path, "/api/config"))
     data = m_copy(m->config);
+  else if (!strcmp(method, "GET") && !strcmp(path, "/api/ai-domains"))
+    data = m_ai_domains();
   else if (!strcmp(method, "GET") && !strcmp(path, "/api/group-changes"))
     data = group_changes(m);
   else if (!strcmp(method, "GET") && !strcmp(path, "/api/ai-dns"))
@@ -1010,6 +1025,26 @@ void m_route(struct manager *m, const char *method, const char *target,
         m_priority_status(data);
       }
       if (owner) json_object_put(owner);
+    }
+  } else if (!strcmp(method, "PUT") && !strcmp(path, "/api/update-schedule")) {
+    if (!m_valid_schedule(input)) {
+      failed = m_error(m, "Укажите время проверки от 00:00 до 23:59");
+    } else {
+      char file[4096];
+      m_path(m, file, "config.json");
+      J *next = m_copy(m->config);
+      data = json_object_new_object();
+      m_flag(data, "enabled", m_bool(input, "enabled"));
+      m_num(data, "minute", m_int(input, "minute"));
+      if (next)
+        m_add(next, "manager_update", json_object_get(data));
+      if (!next || m_json_save(file, next)) {
+        json_object_put(next);
+        failed = m_error(m, "Не удалось сохранить расписание");
+      } else {
+        json_object_put(m->config);
+        m->config = next;
+      }
     }
   } else if (!strcmp(method, "PUT") && !strcmp(path, "/api/panel-access")) {
     J *enabled = m_get(input, "reverse_proxy");

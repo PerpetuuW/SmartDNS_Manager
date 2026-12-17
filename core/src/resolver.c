@@ -8,7 +8,7 @@ static int wait_for_reply(struct configuration *c,struct dns_flight *f,uint8_t *
     uint64_t now=dns_now_ms();
     if (!f->done) {
         if (now>=deadline) return -1;
-        *resume_at=deadline-now<10 ? deadline : now+10;
+        *resume_at=deadline; /* Owner wakes all waiting workers on completion. */
         return GROUP_DEFERRED;
     }
     snprintf(c->upstream_copy,sizeof(c->upstream_copy),"%s",f->upstream ? f->upstream : "");
@@ -117,6 +117,30 @@ static int ai_exchange(struct configuration *c,unsigned profile,const struct dns
             order[first_spare]=b+1;
             order[j]=a+1;
             break;
+        }
+    }
+    /* A transport shared across profiles can be in backoff even while this
+     * profile still lists it. Budget only for endpoints that can run now. */
+    if (count>1) {
+        unsigned eligible[AI_STANDBYS+1],n=0;
+        pthread_mutex_lock(&health_lock);
+        for (unsigned i=0;i<count;i++) {
+            unsigned slot=order[i];
+            const char *url=slot ? reserve[slot-1] : primary;
+            bool paused=false;
+            for (size_t j=0;j<root->group_server_count;j++) {
+                const struct group_health *entry=&root->group_servers[j];
+                if (!strcmp(entry->url,url)) {
+                    paused=entry->retry_after>now;
+                    break;
+                }
+            }
+            if (!paused) eligible[n++]=slot;
+        }
+        pthread_mutex_unlock(&health_lock);
+        if (n) {
+            memcpy(order,eligible,n*sizeof(*order));
+            count=n;
         }
     }
     bool owner=false;

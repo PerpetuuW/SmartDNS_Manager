@@ -31,8 +31,14 @@ struct quic_state {
     size_t pending;
     uint64_t started;
     unsigned connect_ms;
-    bool http_bound;
+    bool http_bound, stateless_reset;
 };
+/* Stateless resets also enter DRAINING without a CONNECTION_CLOSE code. */
+static int on_reset(ngtcp2_conn *conn,const ngtcp2_pkt_stateless_reset2 *packet,void *user) {
+    (void)conn; (void)packet;
+    ((struct quic_state *)user)->stateless_reset=true;
+    return 0;
+}
 static uint64_t timestamp(void) { return dns_now_ms()*NGTCP2_MILLISECONDS; }
 static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *reference) {
     struct quic_state *state=reference->user_data;
@@ -165,7 +171,7 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     state->remote_size=address->ai_addrlen;
     memcpy(&state->remote,address->ai_addr,address->ai_addrlen);
     state->fd=socket(address->ai_family,SOCK_DGRAM,0);
-    server->isolated=dns_mark_upstream(state->fd,ip);
+    server->isolation_mark=dns_mark_upstream(state->fd,ip);
     freeaddrinfo(address);
     if (state->fd<0 || fcntl(state->fd,F_SETFL,O_NONBLOCK) ||
         connect(state->fd,(struct sockaddr *)&state->remote,state->remote_size)) goto failed;
@@ -197,6 +203,7 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     callbacks.hp_mask=ngtcp2_crypto_hp_mask_cb;
     callbacks.recv_stream_data=receive_stream;
     callbacks.stream_close=stream_closed;
+    callbacks.recv_stateless_reset2=on_reset;
     callbacks.recv_retry=ngtcp2_crypto_recv_retry_cb;
     callbacks.rand=random_bytes;
     callbacks.get_new_connection_id=connection_id;
@@ -306,7 +313,15 @@ static int read_packets(struct quic_state *state) {
         if (size<=0) return -1;
         ngtcp2_pkt_info info={0};
         ERR_clear_error();
-        if (ngtcp2_conn_read_pkt(state->conn,&path,&info,packet,(size_t)size,timestamp())) return -1;
+        int rc=ngtcp2_conn_read_pkt(state->conn,&path,&info,packet,(size_t)size,timestamp());
+        if (rc==NGTCP2_ERR_DRAINING && !state->stateless_reset && ngtcp2_conn_get_handshake_completed2(state->conn)) {
+            const ngtcp2_ccerr *e=ngtcp2_conn_get_ccerr2(state->conn);
+            if ((e->type==NGTCP2_CCERR_TYPE_TRANSPORT && e->error_code==NGTCP2_NO_ERROR) ||
+                (e->type==NGTCP2_CCERR_TYPE_APPLICATION &&
+                 e->error_code==(state->http ? NGHTTP3_H3_NO_ERROR : 0)))
+                return UPSTREAM_PEER_CLOSED;
+        }
+        if (rc) return -1;
     }
     return 0;
 }
@@ -350,6 +365,7 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
     dns_put16(request->tx+frame,0);
     request->next=state->requests; state->requests=request;
     state->pending++; state->active=request;
+    bool peer_closed=false;
     while (!request->complete && !request->closed && dns_now_ms()<deadline && !dns_cancelled()) {
         if (state->http && !state->http_bound && ngtcp2_conn_get_streams_uni_left2(state->conn)>=3) {
             if (http3_bind(state->http,state->conn)) goto failed;
@@ -375,7 +391,20 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
         struct pollfd fd={state->fd,POLLIN,0};
         int ready=poll(&fd,1,(int)dns_wait_slice(current,wait));
         if (ready<0 && errno!=EINTR) goto failed;
-        if (ready>0 && read_packets(state)) goto failed;
+        if (ready>0) {
+            int rc=read_packets(state);
+            if (rc==UPSTREAM_PEER_CLOSED) {
+                peer_closed=true;
+                if (!request->complete) {
+                    if (request->status>=400) goto failed;
+                    quic_close(state);
+                    server->quic=NULL;
+                    return UPSTREAM_PEER_CLOSED;
+                }
+                break;
+            }
+            if (rc) goto failed;
+        }
         collect_requests(state);
     }
     if (!request->complete || request->rx_size<12+frame ||
@@ -389,6 +418,12 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
     memcpy(answer,request->rx+frame,*answer_length);
     dns_put16(answer,dns_u16(query));
     request->released=true; state->active=NULL;
+    /* A complete reply may be followed by CONNECTION_CLOSE in the same batch. */
+    if (peer_closed) {
+        quic_close(state);
+        server->quic=NULL;
+        return 0;
+    }
     /* Flush the FIN acknowledgement before the connection becomes idle. */
     if (write_packets(state,deadline)) goto failed;
     collect_requests(state);

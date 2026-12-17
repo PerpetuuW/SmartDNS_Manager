@@ -2,55 +2,71 @@
 #include "dns_internal.h"
 
 /* A DNS-AI connection has exactly one owner. Only idle sessions are shared.
- * Keep at most one per endpoint, including sessions from scheduled probes.
+ * Keep extra TLS sessions from concurrent exchanges in a bounded shared pool.
  * Never do network I/O or release a TLS/QUIC session under the pool lock. */
 enum { AI_NORMAL_SLOTS=4, AI_IDLE_SLOTS=AI_NORMAL_SLOTS+DNS_AI_SERVICE_COUNT };
 struct spare_slot { char url[251]; uint64_t retry_at; };
 static struct spare_slot spares[DNS_AI_SERVICE_COUNT];
-enum { ROUTE_SLOTS=AI_IDLE_SLOTS+4 };
+enum { BURST_START=AI_IDLE_SLOTS+4, ROUTE_SLOTS=BURST_START+WORKER_MAX-1 };
 static struct upstream *idle_routes[ROUTE_SLOTS];
 static pthread_mutex_t idle_lock=PTHREAD_MUTEX_INITIALIZER;
 
 static void dispose_route(struct upstream *s) {
     if (s) { upstream_free(s); free(s); }
 }
-bool ai_route_ready(const char *url) {
-    bool ready=false;
-    pthread_mutex_lock(&idle_lock);
-    for (unsigned i=0;i<AI_IDLE_SLOTS;i++) {
+static unsigned ready_slot(const char *url,bool ai) {
+    uint64_t now=dns_now_ms();
+    for (unsigned i=0;i<ROUTE_SLOTS;i++) {
         struct upstream *s=idle_routes[i];
-        if (s && !strcmp(s->url,url) && dns_now_ms()<=s->last_used+(s->short_idle ? 12000U : 90000U)) {
-            ready=true;
-            break;
-        }
+        if (!s || s->public_only!=ai || strcmp(s->url,url)) continue;
+        uint64_t idle_ms=upstream_idle_ms(s,i>=BURST_START);
+        if (now<=s->last_used+idle_ms) return i;
     }
+    return ROUTE_SLOTS;
+}
+
+bool ai_route_ready(const char *url) {
+    pthread_mutex_lock(&idle_lock);
+    bool ready=ready_slot(url,true)!=ROUTE_SLOTS;
     pthread_mutex_unlock(&idle_lock);
     return ready;
 }
 struct upstream *take_route(const char *url,bool ai) {
     struct upstream *s=NULL;
     pthread_mutex_lock(&idle_lock);
-    for (unsigned i=ai ? 0 : AI_IDLE_SLOTS;i<(ai ? AI_IDLE_SLOTS : ROUTE_SLOTS);i++) {
-        if (idle_routes[i] && !strcmp(idle_routes[i]->url,url)) {
-            s=idle_routes[i]; idle_routes[i]=NULL;
-            if (ai && i>=AI_NORMAL_SLOTS) {
-                struct spare_slot *slot=&spares[i-AI_NORMAL_SLOTS];
-                uint64_t busy=dns_now_ms()+AI_RECOVERY_CLIENT_MS;
-                if (slot->retry_at<busy) slot->retry_at=busy;
-            }
-            break;
+    unsigned i=ready_slot(url,ai);
+    if (i<ROUTE_SLOTS) {
+        s=idle_routes[i];
+        idle_routes[i]=NULL;
+        if (ai && i>=AI_NORMAL_SLOTS && i<AI_IDLE_SLOTS) {
+            struct spare_slot *slot=&spares[i-AI_NORMAL_SLOTS];
+            uint64_t busy=dns_now_ms()+AI_RECOVERY_CLIENT_MS;
+            if (slot->retry_at<busy) slot->retry_at=busy;
         }
     }
     pthread_mutex_unlock(&idle_lock);
     return s;
 }
+
+static unsigned free_or_oldest(unsigned first,unsigned end) {
+    unsigned oldest=first;
+    for (unsigned i=first;i<end;i++) {
+        if (!idle_routes[i]) return i;
+        if (idle_routes[i]->last_used<idle_routes[oldest]->last_used) oldest=i;
+    }
+    return oldest;
+}
 void return_route(struct upstream *s) {
     if (!s->tls && !s->quic) { dispose_route(s); return; }
     pthread_mutex_lock(&idle_lock);
-    unsigned slot=s->public_only ? 0 : AI_IDLE_SLOTS;
-    for (unsigned i=slot;i<(s->public_only ? AI_NORMAL_SLOTS : ROUTE_SLOTS);i++) {
-        if (idle_routes[i] && !strcmp(idle_routes[i]->url,s->url)) { slot=i; break; }
-        if (!idle_routes[i] || (idle_routes[slot] && idle_routes[i]->last_used<idle_routes[slot]->last_used)) slot=i;
+    unsigned first=s->public_only ? 0 : AI_IDLE_SLOTS;
+    unsigned end=s->public_only ? AI_NORMAL_SLOTS : BURST_START;
+    unsigned slot=free_or_oldest(first,end);
+    for (unsigned i=first;i<end;i++) {
+        if (idle_routes[i] && !strcmp(idle_routes[i]->url,s->url)) {
+            slot=i;
+            break;
+        }
     }
     for (unsigned i=0;s->public_only && i<DNS_AI_SERVICE_COUNT;i++) {
         if (!strcmp(spares[i].url,s->url)) {
@@ -59,12 +75,23 @@ void return_route(struct upstream *s) {
             break;
         }
     }
+    if (idle_routes[slot] && !strcmp(idle_routes[slot]->url,s->url)) {
+        if (s->tls) slot=free_or_oldest(BURST_START,ROUTE_SLOTS);
+        else if (slot<end && slot>=first) {
+            unsigned matches=0,empty=ROUTE_SLOTS;
+            for (unsigned i=first;i<end;i++) {
+                if (!idle_routes[i]) empty=i;
+                else if (!strcmp(idle_routes[i]->url,s->url)) matches++;
+            }
+            if (matches==1 && empty<ROUTE_SLOTS) slot=empty;
+        }
+    }
     struct upstream *old=idle_routes[slot];
     idle_routes[slot]=s;
     pthread_mutex_unlock(&idle_lock);
     dispose_route(old);
 }
-/* Only the first DoT fallback is shared across ordinary DNS workers.
+/* Share the last successful DoT fallback across ordinary DNS workers.
  * Transfer ownership, never let two threads touch the same SSL object. */
 static struct upstream *reserve_dot;
 void take_reserve_dot(struct upstream *s) {
@@ -107,7 +134,7 @@ void maintain_routes(bool shutdown_pool) {
     for (unsigned i=0;i<ROUTE_SLOTS;i++) {
         pthread_mutex_lock(&idle_lock);
         struct upstream *s=idle_routes[i];
-        bool expired=s && (shutdown_pool || now>s->last_used+(s->short_idle ? 12000U : 90000U));
+        bool expired=s && (shutdown_pool || now>s->last_used+upstream_idle_ms(s,i>=BURST_START));
         if (s && (expired || s->quic)) idle_routes[i]=NULL;
         else s=NULL;
         pthread_mutex_unlock(&idle_lock);

@@ -93,21 +93,7 @@ document.addEventListener('click', async (e) => {
   if (b.classList.contains('disabled')) return;
   const a = b.dataset.observe;
   try {
-    if (a === 'dns-catalog-open') {
-      const host = $('#catalog-host');
-      if (!host) return;
-      host.innerHTML = host.firstElementChild ? '' : dnsCatalogPanel();
-      if (host.firstElementChild) {
-        host.scrollIntoView();
-        try {
-          await refreshCatalogPanel();
-        } catch (err) {
-          host.replaceChildren();
-          throw err;
-        }
-      }
-      return;
-    }
+    if (a === 'copy-main' && dnsDraft.mode !== 'gateway') return profileForm('', true, {...dnsDraft, name:'Основной DNS'});
     if (a === 'test-server') {
       const url = b.dataset.url,
         output = b.nextElementSibling;
@@ -233,6 +219,10 @@ document.addEventListener('click', async (e) => {
   }
 });
 document.addEventListener('change', async (e) => {
+  if (e.target.matches('.profile-assignments select[name=dns_mode]')) {
+    try { await assignProfile(e.target); } catch (err) { observeError(err.message); }
+    return;
+  }
   if (e.target.closest('#dns-catalog-filters')) {
     try {
       await renderCatalogAddresses();
@@ -270,6 +260,7 @@ document.addEventListener('submit', async (e) => {
       'group-assignment',
       'hosts-mode-form',
       'dns-subscription-form',
+      'manual-catalog-form',
     ].includes(f.getAttribute('id'))
   )
     return;
@@ -277,6 +268,12 @@ document.addEventListener('submit', async (e) => {
   e.stopImmediatePropagation();
   const v = Object.fromEntries(new FormData(f));
   try {
+    if(f.id==='manual-catalog-form'){
+      const urls=[...new Set(v.urls.split(/\s+/).filter(Boolean))];
+      f.inert=true;
+      try{await save({...cfg,manual_smart_dns:urls});await renderCatalogAddresses()}finally{f.inert=false}
+      return;
+    }
     if (f.id === 'dns-subscription-form') {
       const old = f.dataset.id;
       const source = {
@@ -334,11 +331,10 @@ document.addEventListener('submit', async (e) => {
     }
     if (f.id === 'named-profile-form') return await saveProfile(f, v);
     if (f.getAttribute('id') === 'group-form') {
-      const prior = JSON.parse(JSON.stringify(cfg)),
-        id = v.id,
+      const id = v.id,
         old = f.dataset.id;
       const groups = cfg.groups || [],
-        assignments = cfg.rule_groups || {};
+        assignments = {...cfg.rule_groups};
       if (!old && groups.some((group) => group.id === id)) throw Error('Такой ID группы уже существует');
       const { unique, invalid } = groupDomainList(v.domains);
       if (invalid) throw Error('Проверьте домен: ' + invalid);
@@ -349,36 +345,19 @@ document.addEventListener('submit', async (e) => {
       );
       if (f.hasAttribute('data-preset') && !available.length)
         throw Error('Добавьте домен, который ещё не назначен другой группе');
-      const dns = v.dns_mode === 'manual' ? v.dns.trim() : '';
-      if (v.dns_mode === 'manual' && !dns) throw Error('Укажите DNS группы');
-      const group = {
-        id,
-        name: v.name,
-        enabled: !!v.enabled,
-        ai_dns: v.dns_mode === 'ai',
-        ai_transport: f.elements.ai_transport.value,
-        dns,
-      };
-      if (v.dns_mode === 'profile') {
-        if (!namedProfile(v.dns_profile_id)) throw Error('Выберите DNS-профиль');
-        group.dns_profile_id = v.dns_profile_id;
-      }
-      cfg.groups = old
+      if(v.dns_mode==='ai'&&!supportsAi(available))throw Error('Добавьте домен поддерживаемого сервиса DNS-AI');
+      const group = withGroupDns({...groups.find(item=>item.id===id),id, name:v.name, enabled:!!v.enabled}, v.dns_mode, v.dns, f.elements.ai_transport.value);
+      const nextGroups = old
         ? groups.map((existing) => (existing.id === old ? group : existing))
         : [...groups, group];
-      cfg.rule_groups = assignments;
+
       for (const [domain, groupId] of Object.entries(assignments))
         if (groupId === id) delete assignments[domain];
       for (const domain of available) assignments[domain] = id;
-      try {
-        await save();
-      } catch (err) {
-        cfg = prior;
-        throw err;
-      }
+      await save({...cfg,groups:nextGroups,rule_groups:assignments});
       $('#modal').close();
       notice('Группа сохранена. Просмотрите и примените изменения HOSTS.');
-      return groupsPage();
+      return render();
     }
     if (f.getAttribute('id') === 'group-assignment') {
       const prior = JSON.parse(JSON.stringify(cfg));

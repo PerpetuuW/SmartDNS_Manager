@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/pem.h>
@@ -161,6 +162,7 @@ static int write_state(const char *data, const char *stage, const char *version,
   char path[4352];
   snprintf(path, sizeof(path), "%s/" STATE_FILE, data);
   J *value = result(stage, version, message);
+  m_num(value, "updated_at", time(NULL));
   int saved = m_json_save(path, value);
   json_object_put(value);
   return saved;
@@ -197,6 +199,11 @@ static J *update_status(const struct update_platform *p, const char *data) {
     m_text(out, "stage", "failed");
     m_text(out, "message", "Обновление прервано. Проверьте текущую версию.");
   }
+  time_t now = time(NULL);
+  struct tm local;
+  char clock[6];
+  if (localtime_r(&now, &local) && strftime(clock, sizeof(clock), "%H:%M", &local))
+    m_text(out, "router_time", clock);
   m_flag(out, "supported", enabled);
   m_flag(out, "busy", busy);
   m_text(out, "current", SMARTDNS_VERSION);
@@ -335,6 +342,8 @@ static int removal_result(const struct update_platform *p, int client) {
   struct buffer output = {0};
   bool removed = !m_exec(args[0], args, &output, 240);
   const char *message = removed ? "SmartDNS Manager удалён." :
+    output.data && strstr(output.data, "Не удалось подтвердить очистку правил изоляции") ?
+    "Удаление остановлено. Не удалось подтвердить очистку правил изоляции SmartDNS. Повторите удаление позже." :
     output.data && strstr(output.data, "Не удалось восстановить настройки штатного DNS") ?
     "Роутер не принял исходные настройки DNS. SmartDNS и его данные сохранены." :
     "Удаление не завершилось. Проверьте состояние служб через SSH.";
@@ -365,6 +374,24 @@ int m_update_main(int argc, char **argv) {
     if (lock < 0 || client < 0 || lock == client || !supported(&p, argv[2]))
       return 2;
     return removal_result(&p, client);
+  }
+  if (argc == 4 && !strcmp(argv[1], "web-update") &&
+      inherited_fd(argv[3]) >= 0 && supported(&p, argv[2])) {
+    J *release = check_release(&p);
+    const char *version = m_str(release, "version");
+    const char *stage = m_str(release, "stage");
+    int rc;
+    char work[] = "/tmp/smartdns-update.XXXXXX";
+    struct statvfs space;
+    if (strcmp(stage, "available"))
+      rc = write_state(p.data, stage, version, m_str(release, "message"));
+    else if (statvfs("/tmp", &space) || (uint64_t)space.f_bavail * space.f_frsize < (8U << 20) ||
+             !mkdtemp(work))
+      rc = write_state(p.data, "failed", version, "Не удалось подготовить /tmp. Нужно 8 МиБ свободного места.");
+    else
+      rc = run_update(&p, work, version);
+    json_object_put(release);
+    return rc;
   }
   if (argc != 6 || strcmp(argv[1], "web-update"))
     return 2;
@@ -424,6 +451,137 @@ static bool launch(char *const args[], int lock, int client) {
     ended = waitpid(child, &status, 0);
   } while (ended < 0 && errno == EINTR);
   return ended == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* 0: exclusive access, 1: the service holds the lock, -1: other error. */
+int m_manager_lock(struct manager *m) {
+  char path[4096];
+  m_path(m, path, "manager.lock");
+  m->lockfd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (m->lockfd < 0)
+    return -1;
+  if (!flock(m->lockfd, LOCK_EX | LOCK_NB))
+    return 0;
+  return errno == EWOULDBLOCK ? 1 : -1;
+}
+
+/* Send only the schedule to the running panel, never the entire config. */
+static bool send_schedule(const char *listen, J *schedule) {
+  const char *colon = strrchr(listen, ':');
+  if (!colon || !colon[1] || strspn(colon+1, "0123456789") != strlen(colon+1))
+    return false;
+  unsigned long port = strtoul(colon+1, NULL, 10);
+  if (!port || port > 65535)
+    return false;
+  char host[INET6_ADDRSTRLEN], url[128];
+  bool v6 = *listen == '[';
+  size_t len = (size_t)(colon-listen);
+  if (v6 && (len < 3 || colon[-1] != ']'))
+    return false;
+  if (v6) len -= 2;
+  if (len >= sizeof(host))
+    return false;
+  memcpy(host, listen + v6, len);
+  host[len] = 0;
+  struct in6_addr addr;
+  if (!len || !strcmp(host, "0.0.0.0"))
+    strcpy(host, "127.0.0.1");
+  if (v6 && !strcmp(host, "::"))
+    strcpy(host, "::1");
+  if (inet_pton(v6 ? AF_INET6 : AF_INET, host, &addr) != 1)
+    return false;
+  snprintf(url, sizeof(url), v6 ? "http://[%s]:%lu/api/update-schedule" :
+           "http://%s:%lu/api/update-schedule", host, port);
+  char *args[] = {"curl", "-q", "--noproxy", "*", "--interface", "lo", "-fsS",
+                  "--max-time", "10", "-X", "PUT", "-H", "Content-Type: application/json",
+                  "--data-binary", (char *)json_object_to_json_string(schedule), url, NULL};
+  struct buffer out = {0};
+  J *reply = m_exec_stdout("curl", args, &out, 12) || !out.size ? NULL : m_json_parse(out.data);
+  bool ok = m_valid_schedule(reply) && m_bool(reply, "enabled") == m_bool(schedule, "enabled") &&
+            m_int(reply, "minute") == m_int(schedule, "minute");
+  json_object_put(reply);
+  free(out.data);
+  return ok;
+}
+
+int m_schedule_cli(struct manager *m, int argc, char **argv) {
+  bool on = argc >= 3 && !strcmp(argv[2], "on");
+  bool status = argc == 3 && !strcmp(argv[2], "status");
+  if (!status && !(argc == 3 && !strcmp(argv[2], "off")) &&
+      !(on && (argc == 3 || argc == 4)))
+    return m_error(m, "smartdns-manager auto-update on [HH:MM] | off | status");
+  int minute = -1;
+  if (argc == 4) {
+    const char *t = argv[3];
+    if (strlen(t) != 5 || t[2] != ':' || strspn(t, "0123456789") != 2 ||
+        strspn(t+3, "0123456789") != 2 || atoi(t) > 23 || atoi(t+3) > 59)
+      return m_error(m, "Время проверки должно быть от 00:00 до 23:59");
+    minute = atoi(t)*60 + atoi(t+3);
+  }
+  int running = m_manager_lock(m);
+  if (running < 0)
+    return m_error(m, "Не удалось открыть каталог менеджера. Проверьте установку и права root.");
+  char path[4096];
+  m_path(m, path, "config.json");
+  m->config = m_json_file(path);
+  J *old = m_get(m->config, "manager_update");
+  if (m_int(m->config, "schema") != 1 || (old && !m_valid_schedule(old)))
+    return m_error(m, "Проверьте config.json");
+  if (minute < 0)
+    minute = old ? (int)m_int(old, "minute") : 240;
+  if (status)
+    on = m_bool(old, "enabled");
+  else {
+    J *schedule = json_object_new_object();
+    m_flag(schedule, "enabled", on);
+    m_num(schedule, "minute", minute);
+    m_add(m->config, "manager_update", schedule);
+    if (running) {
+      if (!send_schedule(m_str(m->config, "listen"), schedule))
+        return m_error(m, "Панель не подтвердила сохранение. Проверьте её адрес и curl.");
+    } else if (m_json_save(path, m->config))
+      return m_error(m, "Не удалось сохранить расписание");
+  }
+  printf("Автообновление менеджера %s. Время проверки %02d:%02d по часам роутера.\n",
+         on ? "включено" : "выключено", minute/60, minute%60);
+  if (!running)
+    puts("Панель остановлена. Расписание действует после запуска менеджера.");
+  return 0;
+}
+
+/* Only start in the selected local minute. The detached updater owns the
+ * same lock as manual installation and survives a panel restart. */
+void m_update_tick(struct manager *m, time_t now) {
+  J *schedule = m_get(m->config, "manager_update");
+  struct tm local;
+  if (m->stop || !m_bool(schedule, "enabled") || !m_valid_schedule(schedule) ||
+      !localtime_r(&now, &local) || local.tm_year < 125 ||
+      local.tm_hour * 60 + local.tm_min != m_int(schedule, "minute"))
+    return;
+  struct update_platform p = platform();
+  if (!supported(&p, m->dir))
+    return;
+  int lock = update_lock(m->dir);
+  if (lock < 0)
+    return;
+  if (!flock(lock, LOCK_EX | LOCK_NB)) {
+    char path[4352], descriptor[16];
+    snprintf(path, sizeof(path), "%s/" STATE_FILE, m->dir);
+    J *state = m_json_file(path);
+    time_t last = m_int(state, "updated_at");
+    json_object_put(state);
+    struct tm prev;
+    if (!localtime_r(&last, &prev) || prev.tm_year != local.tm_year ||
+        prev.tm_yday != local.tm_yday || prev.tm_hour != local.tm_hour ||
+        prev.tm_min != local.tm_min) {
+      snprintf(descriptor, sizeof(descriptor), "%d", lock);
+      char *args[] = {"/proc/self/exe", "web-update", m->dir, descriptor, NULL};
+      if (!write_state(m->dir, "queued", "", "Проверка обновлений по расписанию…") &&
+          !launch(args, lock, -1))
+        write_state(m->dir, "failed", "", "Не удалось запустить автообновление.");
+    }
+  }
+  close(lock);
 }
 
 static void respond(struct response *response, int status, J *data) {

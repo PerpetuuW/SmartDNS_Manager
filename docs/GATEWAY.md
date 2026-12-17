@@ -1,6 +1,6 @@
 # Cloudflare Gateway
 
-В разделе «DNS-серверы» откройте «Изменить профиль» и выберите Cloudflare Gateway. Укажите персональные адреса из DNS location. DoH и DoT можно вписать в один список, по одному адресу на строку.
+В разделе «DNS-профили» нажмите «Изменить» на карточке «Основной DNS» и выберите Cloudflare Gateway. Укажите персональные адреса из DNS location. DoH и DoT можно вписать в один список, по одному адресу на строку.
 
 ```text
 https://LOCATION.cloudflare-gateway.com/dns-query

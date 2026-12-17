@@ -15,6 +15,10 @@ extra_command() { :; }
 run() ( set +eu; isolation "$1" )
 state() { run details | head -1; }
 ip link set lo up
+for family in 4 6; do
+ ip "-$family" rule add fwmark 0xffffaaa lookup 82
+ ip "-$family" rule add fwmark 0x3000000/0x3000000 lookup 82
+done
 ip addr add 198.18.0.1/32 dev lo
 test "$(state)" = absent
 if run on; then exit 1; fi
@@ -89,12 +93,41 @@ PY
 traffic
 nft list table inet d2k
 test "$(nft list table inet d2k | grep 'counter packets 1 ' | grep -c other-)" = 2
+nft add chain inet d2k mark_test
+nft 'add rule inet d2k mark_test meta mark 0xffffaaa return'
+test "$(state)" = active
+nft 'add rule inet d2k mark_test meta mark & 0x03000000 == 0x01000000 return'
+active=$root/var/run/smartdns-dns-isolated
+run sync
+test "$(cat "$active.4")" = 0x02000000
+test "$(cat "$active.6")" = 0x02000000
+test "$(state)" = active
+nft flush chain inet d2k mark_test
+nft 'add rule inet d2k mark_test meta mark set 0xffffaaa'
+run sync
+test "$(cat "$active.4")" = 0x10000000
+nft flush chain inet d2k mark_test
+nft 'add rule inet d2k mark_test meta nfproto ipv4 meta mark set 0xfeffffff'
+nft 'add rule inet d2k mark_test meta nfproto ipv6 meta mark set 0xfdffffff'
+run sync
+test "$(state)" = active
+test "$(cat "$active.4")" = 0x01000000
+test "$(cat "$active.6")" = 0x02000000
+test "$(nft list table inet d2k | grep -c sdm-dns)" = 4
 ip -4 rule add fwmark 0x1000000 lookup 81
-test "$(state)" = conflict
+run sync
+test "$(state)" = partial
+test ! -e "$active.4"
+test -e "$active.6"
+ip -6 rule add fwmark 0x2000000 lookup 81
 if run sync; then exit 1; fi
+test "$(state)" = conflict
 ! nft list table inet d2k | grep -q sdm-dns
 ip -4 rule del fwmark 0x1000000 lookup 81
+ip -6 rule del fwmark 0x2000000 lookup 81
+nft flush chain inet d2k mark_test
 run sync
+test "$(state)" = active
 nft flush chain inet d2k out
 run sync
 test "$(state)" = active
@@ -118,11 +151,18 @@ traffic
 iptables -t mangle -nvL | grep other-
 test "$(iptables -t mangle -nvL | awk '/other-/ && $1==1 {n++} END {print n}')" = 2
 ip -4 rule add fwmark 0x1000000 lookup 81
-test "$(state)" = partial
 run sync
+test "$(state)" = active
+test "$(cat "$active.4")" = 0x02000000
+test "$(cat "$active.6")" = 0x02000000
+iptables -t mangle -A D2K_OUT -j MARK --or-mark 0xffffffff
+run sync
+test "$(state)" = partial
 ! iptables -t mangle -S | grep -q sdm-dns
+iptables -t mangle -D D2K_OUT -j MARK --or-mark 0xffffffff
 ip -4 rule del fwmark 0x1000000 lookup 81
 run sync
+test "$(state)" = active
 (
  iptables() { return 4; }
  ip6tables() { return 4; }

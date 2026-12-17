@@ -18,6 +18,7 @@ static const struct {
     {"gemini", "gemini.google.com", "generativelanguage.googleapis.com", "/v1beta/models?key=smartdns-probe",
      "/app?hl=en", AI_GOOGLE_API, AI_GEMINI_WEB, AI_CLAUDE_GEMINI_PROBE_MS},
     {"grok", "grok.com", "grok.com", "/rest/app-chat/conversations", "/", AI_GROK_APP, AI_GROK_WEB, AI_GROK_PROBE_MS},
+    {"openrouter", "openrouter.ai", "openrouter.ai", "/api/v1/models/count", "/", AI_OPENROUTER_API, AI_OPENROUTER_WEB, AI_GROK_PROBE_MS},
 };
 
 const char *ai_service_id(unsigned index) { return ai_services[index].id; }
@@ -88,6 +89,16 @@ static enum evidence http_evidence(enum check_kind kind, int status,
     if (strstr(body, "location is not supported")) return AI_BLOCKED;
     if (status == 400 && strstr(body, "API_KEY_INVALID")) return AI_CONFIRMED;
     return status == 403 && challenge ? AI_UNKNOWN : AI_FAILED;
+  }
+  if (kind == AI_OPENROUTER_API || kind == AI_OPENROUTER_WEB) {
+    if (status == 451) return AI_BLOCKED;
+    if (challenge || status != 200) return AI_UNKNOWN;
+    if (kind == AI_OPENROUTER_WEB)
+      return strstr(body,"<title>") && strstr(body,"OpenRouter") ? AI_CONFIRMED : AI_UNKNOWN;
+    J *reply=m_json_parse(body), *data=m_get(reply,"data");
+    bool valid=json_object_is_type(m_get(data,"count"),json_type_int) && m_int(data,"count")>0;
+    if (reply) json_object_put(reply);
+    return valid ? AI_CONFIRMED : AI_UNKNOWN;
   }
   if (kind == AI_GROK_APP) {
     if (((status == 403 || status == 451) && strstr(body, "not available in your region")) ||
@@ -245,7 +256,7 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
   snprintf(url, sizeof(url), "https://%s%s", domain, path);
   size_t prefix_limit = 0;
   if (kind == AI_CHATGPT_WEB || kind == AI_GROK_WEB) prefix_limit = 32U << 10;
-  if (kind == AI_CLAUDE_WEB || kind == AI_GEMINI_WEB) prefix_limit = 96U << 10;
+  if (kind == AI_CLAUDE_WEB || kind == AI_GEMINI_WEB || kind == AI_OPENROUTER_WEB) prefix_limit = 96U << 10;
   enum evidence outcomes[2] = {AI_FAILED, AI_FAILED};
   bool temporary=false;
   for (unsigned family = 0; family < 2; family++) {

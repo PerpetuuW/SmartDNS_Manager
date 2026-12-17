@@ -7,6 +7,7 @@
 | LobeHub Icons (значки четырёх групп ИИ) | 1.107.0 | MIT, https://github.com/lobehub/lobe-icons |
 | OpenSSL | 3.5.10 | Apache-2.0, https://github.com/openssl/openssl/tree/openssl-3.5.10 |
 | ngtcp2 | 1.26.0 | MIT, https://github.com/ngtcp2/ngtcp2/tree/v1.26.0 |
+| nghttp2 | 1.71.0 | [MIT](../third_party/licenses/nghttp2-MIT.txt), https://github.com/nghttp2/nghttp2/tree/v1.71.0 |
 | nghttp3 | 1.19.0 | MIT, https://github.com/ngtcp2/nghttp3/tree/v1.19.0 |
 | puff | 2.3 из zlib 1.3.2 | Zlib, https://github.com/madler/zlib/tree/v1.3.2/contrib/puff |
 | json-c | 0.19 + f291fa8 | MIT, https://github.com/json-c/json-c/pull/936 |
@@ -17,13 +18,13 @@
 | ImMALWARE / dns.malw.link | совместимость с источником HOSTS | [Сохранённое уведомление MIT](../third_party/licenses/ImMALWARE-MIT.txt) |
 | Оформление веб-интерфейса | ранее использованные элементы | MIT, сохранённое уведомление keenetic-doq-web-MIT.txt |
 
-OpenSSL, ngtcp2, nghttp3, json-c и musl статически включены в исполняемый файл. Код примера ngtcp2 сохраняет отдельное MIT-уведомление. Исправление json-c f291fa81c6f21d925ea771a8cca597f5886309cc применено из официального проекта; его файл и исходные архивы проверяются по закреплённым SHA-256.
+OpenSSL, ngtcp2, nghttp2, nghttp3, json-c и musl статически включены в исполняемый файл. Код примера ngtcp2 сохраняет отдельное MIT-уведомление. Исправление json-c f291fa81c6f21d925ea771a8cca597f5886309cc применено из официального проекта; его файл и исходные архивы проверяются по закреплённым SHA-256.
 
 Тексты лицензий доступны в [LICENSE](../LICENSE) и [third_party/licenses](../third_party/licenses) в исходниках, а также в `LICENSE` и `licenses/` готового пакета. Исходный PEM находится в `core/certs/roots.pem` в репозитории и `certificates/roots.pem` в пакете. Его копия встроена как резерв. Можно использовать внешнюю копию через SSL_CERT_FILE. Сначала используются доступные системные сертификаты. Сертификаты проверяются, отключение TLS-проверки не предусмотрено.
 
 ### Дополнительные уведомления
 
-В [components-NOTICES.txt](../third_party/licenses/components-NOTICES.txt) собраны авторские уведомления из исходников json-c, nghttp3 и ngtcp2. В состав nghttp3 входит sfparse с декодером UTF-8 Бьёрна Хёрманна (MIT). Для кода PCG в ngtcp2 доступны Apache-2.0 или MIT, здесь выбран вариант MIT. В пакетах этот файл находится в каталоге `licenses/` начиная с версии 0.10.0.
+В [components-NOTICES.txt](../third_party/licenses/components-NOTICES.txt) собраны авторские уведомления из исходников json-c, nghttp2, nghttp3 и ngtcp2. В состав nghttp3 входит sfparse с декодером UTF-8 Бьёрна Хёрманна (MIT). Для кода PCG в ngtcp2 доступны Apache-2.0 или MIT, здесь выбран вариант MIT. В пакетах этот файл находится в каталоге `licenses/` начиная с версии 0.10.0.
 
 Встроенный снимок HOSTS взят из [RussiaFancyLists](https://github.com/Noktomezo/RussiaFancyLists). Адреса внешних DNS и ссылки на подписки, включая [AstraCat](https://github.com/ASTRACAT2022/host-DNS), приведены для настройки. Загружаемые списки и услуги регулируются условиями их поставщиков. Лицензия на графику не даёт прав на товарные знаки.
 
