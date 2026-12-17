@@ -146,7 +146,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
@@ -157,7 +158,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -350,7 +352,8 @@
             "chatgpt",
             "grok"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -396,7 +399,8 @@
             "chatgpt",
             "grok"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -497,7 +501,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "url": "https://d.webshiftvpn.ru/dns-query",
