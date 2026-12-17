@@ -262,13 +262,15 @@
           "protocol": "dot",
           "url": "tls://dagami.best:853",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "doq",
           "url": "quic://dagami.best:853",
           "status": "experimental",
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
