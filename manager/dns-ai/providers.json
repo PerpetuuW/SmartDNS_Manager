@@ -452,6 +452,19 @@
       ]
     },
     {
+      "id": "webshift",
+      "name": "WebShift DNS",
+      "enabled": true,
+      "endpoints": [
+        {
+          "url": "https://d.webshiftvpn.ru/dns-query",
+          "protocol": "doh",
+          "status": "experimental",
+          "reachability": "reachable"
+        }
+      ]
+    },
+    {
       "id": "xbox",
       "name": "Xbox DNS",
       "enabled": true,

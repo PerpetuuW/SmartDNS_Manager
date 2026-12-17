@@ -23,6 +23,7 @@ https://dns.weavevpn.com/dns-query
 https://dns.geohide.ru/dns-query
 https://geohide.ru/dns-query
 https://us.geohide.ru/dns-query
+https://d.webshiftvpn.ru/dns-query
 https://xbox-dns.ru/dns-query
 h3://dns.dns-ai.ru/dns-query
 h3://eu.geohide.ru/dns-query
