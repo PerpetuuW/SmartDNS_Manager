@@ -125,6 +125,28 @@
             "grok"
           ],
           "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://free.pereval.top",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://pereval.portbuddy.tech",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -291,6 +313,16 @@
           "url": "https://dns.wlrus.cfd/dns-query",
           "status": "experimental",
           "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.wlrus.cfd",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -324,6 +356,16 @@
           "protocol": "doh",
           "url": "https://dns.geodema.love/dns-query",
           "status": "unavailable"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.geodema.love",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -394,6 +436,24 @@
           "services": [
             "chatgpt",
             "grok"
+          ],
+          "local_transport_ok": true
+        }
+      ]
+    },
+    {
+      "id": "webshift",
+      "name": "WebShift DNS",
+      "enabled": true,
+      "endpoints": [
+        {
+          "protocol": "dot",
+          "url": "tls://d.webshiftvpn.ru",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
           ],
           "local_transport_ok": true
         }

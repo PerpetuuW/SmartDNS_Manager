@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 CATALOG = Path(__file__).resolve().parents[1] / "manager" / "dns-ai"
 PROTOCOLS = {"https": ("doh", 443), "h3": ("doh3", 443), "quic": ("doq", 853), "tls": ("dot", 853)}
 STATES = {"experimental", "confirmed", "unavailable", "retired"}
-SERVICES = {"chatgpt", "claude", "gemini", "grok"}
+SERVICES = {"chatgpt", "claude", "gemini", "grok", "openrouter"}
 
 
 def parse_endpoint(url):

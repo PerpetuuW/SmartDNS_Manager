@@ -20,8 +20,8 @@ https://sync.bezmezhau.com/dns-query
 https://dns.bezmezhau.com/dns-query
 https://dns2.xrock.cc/dns-query
 https://dns.weavevpn.com/dns-query
+https://d.webshiftvpn.ru/dns-query
 https://dns.geohide.ru/dns-query
 https://geohide.ru/dns-query
 https://us.geohide.ru/dns-query
-https://d.webshiftvpn.ru/dns-query
 https://xbox-dns.ru/dns-query
