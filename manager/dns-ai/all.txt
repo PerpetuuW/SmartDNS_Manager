@@ -20,6 +20,7 @@ https://sync.bezmezhau.com/dns-query
 https://dns.bezmezhau.com/dns-query
 https://dns2.xrock.cc/dns-query
 https://dns.weavevpn.com/dns-query
+https://dns.webshiftvpn.ru/dns-query
 https://d.webshiftvpn.ru/dns-query
 https://dns.geohide.ru/dns-query
 https://geohide.ru/dns-query
@@ -36,10 +37,12 @@ tls://dns.dns-ai.ru
 tls://free.pereval.top
 tls://pereval.portbuddy.tech
 tls://dns.magicdns.ru
+tls://api.magicinfo.art
 tls://dns.dagami.ru
 tls://luma.dagami.ru
 tls://doh.dagami.ru
 tls://dagami.best:853
+tls://lunemi.ru
 tls://dns.wlrus.cfd
 tls://dns.geodema.love
 tls://dns2.xrock.cc

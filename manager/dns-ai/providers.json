@@ -214,6 +214,18 @@
           "status": "experimental",
           "local_transport_ok": true,
           "reachability": "reachable"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://api.magicinfo.art",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "gemini",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -310,6 +322,17 @@
           "status": "experimental",
           "local_transport_ok": true,
           "reachability": "reachable"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://lunemi.ru",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -503,6 +526,17 @@
           ],
           "local_transport_ok": true,
           "reachability": "reachable"
+        },
+        {
+          "protocol": "doh",
+          "url": "https://dns.webshiftvpn.ru/dns-query",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         },
         {
           "url": "https://d.webshiftvpn.ru/dns-query",

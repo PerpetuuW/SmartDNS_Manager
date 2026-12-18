@@ -196,6 +196,18 @@
           "url": "https://api.magicinfo.art:8443/dns-query",
           "status": "experimental",
           "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://api.magicinfo.art",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "gemini",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -281,6 +293,17 @@
           "protocol": "doh",
           "url": "https://lunemi.ru/dns-query",
           "status": "experimental",
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://lunemi.ru",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
+          ],
           "local_transport_ok": true
         }
       ]
@@ -449,6 +472,17 @@
         {
           "protocol": "dot",
           "url": "tls://d.webshiftvpn.ru",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "doh",
+          "url": "https://dns.webshiftvpn.ru/dns-query",
           "status": "confirmed",
           "services": [
             "chatgpt",
