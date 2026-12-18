@@ -71,6 +71,10 @@ size_t dns_make_question(uint8_t packet[512], const char *name, uint16_t type, u
 int dns_age(uint8_t *packet, size_t length, uint32_t age, uint32_t *ttl);
 int dns_validate(const uint8_t *packet,size_t length);
 size_t dns_udp_limit(const uint8_t *packet,size_t length);
+/* A second resolver can implement an ordinary recursive QUERY that the first declined. */
+static inline bool dns_retry_notimp(const uint8_t *query,unsigned rcode) {
+    return rcode==4 && (query[2]&0x79)==1; /* opcode QUERY, RD set */
+}
 enum dns_failure_kind { DNS_FAILURE_STOP, DNS_FAILURE_OPAQUE, DNS_FAILURE_TEMPORARY };
 enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length);
 bool dns_service_marker(const char *name);

@@ -3,13 +3,15 @@ from playwright.sync_api import sync_playwright
 
 web=Path(__file__).resolve().parents[1]/'manager/web'
 main=dict(mode='normal',upstreams=['quic://dns.quad9.net'],fallbacks=['tls://dns.adguard-dns.com'],server_selection='ordered')
-config=dict(dns_profiles=[dict(id='media',name='Медиа',upstreams=['tls://media.test'],fallbacks=[],server_selection='fastest'),dict(id='game',name='Игры',upstreams=['tls://game.test'],fallbacks=[],server_selection='ordered')],groups=[dict(id='ai-chatgpt',name='ChatGPT',enabled=True,ai_dns=True,ai_transport='auto',dns='')],rule_groups={'chatgpt.com':'ai-chatgpt'})
+config=dict(dns_profiles=[dict(id='media',name='Медиа',upstreams=['tls://media.test'],fallbacks=[],server_selection='fastest'),dict(id='game',name='Игры',upstreams=['tls://game.test'],fallbacks=[],server_selection='ordered')],groups=[dict(id='ai-chatgpt',name='ChatGPT',enabled=True,dns_profile_id='media',ai_dns=False,ai_transport='auto',dns='')],rule_groups={'chatgpt.com':'ai-chatgpt'})
 responses={'status?summary=1':dict(platform='Keenetic',dns_ok=True,version='0.10.0'),'ai-domains':['chatgpt.com','openrouter.ai'],'config':config,'dns-profile':main,
  'upstreams':dict(upstreams=[dict(server=url,pool=pool,state='up') for url,pool in [('tls://media.test','group'),('quic://dns.quad9.net','primary')]]),
  'dns-catalog':dict(catalog=dict(providers=[dict(id='test',name='Test',enabled=True,url='tls://other.test',status='experimental')])), 'dns-subscriptions':{}}
 def serve(r):
  name=r.request.url.split('/')[-1] or 'index.html'
  if '/api/' in r.request.url:
+  if name=='action' and r.request.post_data_json=={'action':'apply-rules'}:
+   return r.fulfill(json={'applied':True})
   if r.request.method=='PUT':
    assert name in ('config','dns-profile')
    responses[name]=r.request.post_data_json
@@ -30,7 +32,7 @@ with sync_playwright() as pw:
  assert not q('nav a[href="#dns"],.main-profile [data-observe=profile-delete]').count()
  for width in [320,390,1024,1440,1920]:
   page.set_viewport_size(dict(width=width,height=920))
-  assert page.evaluate("Array.from(document.querySelectorAll('#content,.named-profile,.profile-assignment,.profile-tabs')).every(f=>f.scrollWidth<=f.clientWidth+1)"),width
+  assert page.evaluate("Array.from(document.querySelectorAll('#content,.named-profile,.profile-tabs')).every(f=>f.scrollWidth<=f.clientWidth+1)"),width
  page.set_viewport_size(dict(width=390,height=844))
  q('[data-observe=copy-main]').click()
  assert q('#named-profile-form [name=upstreams]').input_value()==main['upstreams'][0]
@@ -41,33 +43,25 @@ with sync_playwright() as pw:
  page.wait_for_function("document.querySelector('#group-form option[value=ai]').disabled")
  assert q('#group-form [name=dns_mode]').input_value()=='default'
  page.keyboard.press('Escape')
- q('.profile-assignment select').select_option('manual')
+ assert not q('.profile-assignments').count()
+ q('.profile-users button').click()
+ assert q('#group-form [name=dns_mode]').input_value()=='profile:media'
+ q('#group-form [name=dns_mode]').select_option('default')
+ q('#group-form button.primary').click()
+ q('.main-profile .profile-users button').wait_for()
+ q('nav a[href="#groups"]').click()
+ q('.rule-group-summary [data-action=edit-profile]').click()
+ assert q('#dns-profile-form [name=mode]').input_value()=='normal'
  page.keyboard.press('Escape')
- assert responses['config']['groups'][0]['ai_dns']
- q('.profile-assignment select').select_option('profile:media')
- q('#group-form button.primary').click()
- page.wait_for_function("cfg.groups[0].dns_profile_id==='media'")
- assert not responses['config']['groups'][0]['ai_dns']
- assert q('[data-observe=profile-delete]').first.is_disabled()
- q('.profile-assignment select').select_option('manual')
- q('#group-form [name=dns]').fill('tls://custom.test')
- q('#group-form button.primary').click()
- page.wait_for_function("cfg.groups[0].dns==='tls://custom.test'")
- assert 'dns_profile_id' not in responses['config']['groups'][0]
- q('.profile-assignment select').select_option('default')
- q('#group-form button.primary').click()
- page.wait_for_function("cfg.groups[0].dns===''")
- q('.profile-assignment select').select_option('manual')
- assert q('#group-form [name=dns]').input_value()=='tls://custom.test'
- page.keyboard.press('Escape')
- q('.profile-assignment select').select_option('ai')
- q('#group-form button.primary').click()
- page.wait_for_function("cfg.groups[0].ai_dns")
- q('.profile-assignment button').click()
+ q('.rule-group-grid [data-observe=edit-group]').click()
  q('#group-form [name=dns_mode]').select_option('profile:media')
  q('#group-form button.primary').click()
- page.wait_for_function("cfg.groups[0].dns_profile_id==='media'")
- q('.profile-counts a').nth(2).click()
+ q('.rule-group-summary [data-observe=profile-edit]').click()
+ assert q('#named-profile-form [name=name]').input_value()=='Медиа'
+ page.keyboard.press('Escape')
+ q('nav a[href="#profiles"]').click()
+ q('.profile-counts[href="#dns?profile=profile%3Amedia"]').focus()
+ page.keyboard.press('Enter')
  q('#dns-server-status').wait_for()
  assert 'media.test' in q('#dns-server-status').inner_text() and 'quad9' not in q('#dns-server-status').inner_text()
  q('[href="#dns"]').click()

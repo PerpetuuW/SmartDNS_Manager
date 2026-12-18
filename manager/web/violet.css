@@ -42,7 +42,8 @@ body::before {
 .section-symbol,.top-actions .icon,nav a,.resource-process {background:var(--glass-base)}
 nav a.active,nav a.active:hover {background:var(--action-fill);color:#fff;box-shadow:0 6px 20px var(--halo)}
 nav a:hover:not(.active) {background:var(--accent-soft)}
-#theme {font:22px/1 system-ui,sans-serif;color:var(--accent)}
+#theme {display:inline-grid;place-items:center;color:var(--accent)}
+#theme .svg-icon {width:22px;height:22px}
 .panel,.card,.side-note,body[data-dashboard=ready] .overview-metrics .card {
   position:relative;isolation:isolate;border-radius:20px;
   background:linear-gradient(128deg,var(--glass-light),transparent 65%),var(--glass-base);
@@ -204,4 +205,21 @@ html:root[data-theme][data-simple] {--glass-base:var(--panel);--glass-light:var(
 @media(max-width:420px){
  #journal-counts,.journal-pages {grid-column:1/-1}
  .journal-files {white-space:normal}
+}
+
+.logo .snow-cap {display:none}
+html[data-winter] .logo {position:relative}
+html[data-winter] .logo .snow-cap {display:block;position:absolute;top:-9%;left:0;width:94%;height:auto;pointer-events:none}
+.entry-snow {display:none}
+@media (min-width:901px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
+  html[data-winter]:not([data-simple]) .topbar {position:relative}
+  html[data-winter]:not([data-simple]) .entry-snow {position:absolute;inset:0 12% 0 38%;display:flex;justify-content:space-around;overflow:hidden;pointer-events:none;color:var(--blue)}
+  .entry-snow i {opacity:0;font:14px/1 sans-serif;animation:entry-snowfall 3s ease-out 1}
+  .entry-snow i:nth-child(even) {animation-delay:.65s;font-size:10px}
+  .entry-snow i:nth-child(3n) {animation-delay:1s;font-size:12px}
+  @keyframes entry-snowfall {
+    0% {transform:translate(-5px,-12px) rotate(-18deg);opacity:0}
+    22% {opacity:.65}
+    100% {transform:translate(12px,52px) rotate(35deg);opacity:0}
+  }
 }

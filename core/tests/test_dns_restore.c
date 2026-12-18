@@ -16,6 +16,9 @@ int main(void) {
   interfaces[0].ifa_addr=(struct sockaddr *)&lan4;interfaces[1].ifa_addr=(struct sockaddr *)&ula;
   interfaces[2].ifa_addr=(struct sockaddr *)&local;interfaces[3].ifa_addr=(struct sockaddr *)&wan;
   J *endpoints=m_recovery_endpoints("192.0.2.1:5354",interfaces);
+  J *moved=m_recovery_endpoints("192.0.2.99:5354",interfaces);
+  assert(json_object_array_length(moved)==2 && !strstr(json_object_to_json_string(moved),"192.0.2.99"));
+  json_object_put(moved);
   assert(json_object_array_length(endpoints)==5);
   assert(!strcmp(json_object_get_string(json_object_array_get_idx(endpoints,0)),"[fe80::1234%br0]:53"));
   assert(!strcmp(json_object_get_string(json_object_array_get_idx(endpoints,1)),"[fd00:1::10]:53"));

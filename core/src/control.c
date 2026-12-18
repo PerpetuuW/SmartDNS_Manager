@@ -371,7 +371,7 @@ static void handle_control(struct worker_pool *pool,int listener,struct configur
             struct timespec start,end;
             clock_gettime(CLOCK_MONOTONIC,&start);
             if (resolve(inspector,hosts,query,query_size,answer,DNS_MAX_PACKET,&answer_size,
-                        dns_now_ms(),NULL,true,NULL)) {
+                        dns_now_ms(),0,NULL,true,NULL)) {
                 memcpy(answer,query,query_size);
                 dns_put16(answer+2,0x8182); answer_size=query_size;
             }

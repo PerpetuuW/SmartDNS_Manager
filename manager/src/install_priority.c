@@ -68,7 +68,12 @@ int finish_home_conversion(struct installation *i) {
 /* Journal ownership before changing routing. Save the plain registration
  * change before the watchdog creates its runtime-only DoT entry. */
 int undo_auto_priority(struct installation *i) {
-  if ((!m_bool(i->owner,"home_profile") && register_plain(i,true)) || priority_remove(i)) return -1;
+  if (!m_bool(i->owner,"home_profile") && register_plain(i,true)) {
+    /* Keep a working resolver. Leave the journal pending until registration succeeds. */
+    if (independent_dns(i)) priority_remove(i);
+    return -1;
+  }
+  if (priority_remove(i)) return -1;
   json_object_object_del(i->owner,"auto_priority_pending");
   if (m_bool(i->owner,"priority_restore_off")) m_flag(i->owner,"priority",false);
   else json_object_object_del(i->owner,"priority");

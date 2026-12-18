@@ -11,7 +11,7 @@ struct stream_request {
     uint8_t *tx, *rx;
     size_t tx_size, sent, rx_size, rx_capacity;
     unsigned status;
-    bool complete, closed, released, dns_content, sent_body;
+    bool complete, rejected, closed, released, dns_content, sent_body;
 };
 
 int stream_append(struct stream_request *request, const uint8_t *data, size_t size, size_t limit);

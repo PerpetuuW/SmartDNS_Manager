@@ -80,6 +80,8 @@ struct configuration {
     const char *ai_note;
     const char *ptr_cache;
     bool ai_request,ai_attempted,attempt_timeout,attempt_short;
+    uint64_t dominant_queue_ms; /* Ready-queue wait, when it consumed most of this route's deadline. */
+    bool queue_short,queue_timeout;
     const char *last_path, *last_rule, *last_source, *last_group, *last_upstream;
     char rule_copy[DNS_MAX_NAME],source_copy[256],group_copy[256],exclusion_copy[DNS_MAX_NAME];
     uint64_t generation;
@@ -117,7 +119,7 @@ enum { GROUP_DEFERRED = -2, GROUP_CLIENT_TIMEOUT_MS = 4000 };
 /* Queue time, all pools and any DS checks share one client budget. */
 enum {
     PTR_CLIENT_MS=1500, NORMAL_CLIENT_MS=3000, NORMAL_FOLLOWER_MS=2250,
-    PTR_ATTEMPTS=3, GATEWAY_ATTEMPTS=4
+    PROFILE_COLD_FLOOR_MS=250, PTR_ATTEMPTS=3, GATEWAY_ATTEMPTS=4
 };
 /* Leave time for delivery. Followers may spend 15 ms of that margin waiting
  * for the owner to publish the final result, but never start another exchange. */
@@ -130,6 +132,9 @@ static inline bool ai_short_idle(const struct upstream *server) {
 }
 /* Copy at most the ordinary retry budget while HOSTS is pinned. No pointer
  * into configuration or a previous generation survives a network call. */
+static inline bool short_queued_ptr(const struct configuration *c,bool ptr) {
+    return ptr && c->dominant_queue_ms && c->request_deadline<=dns_now_ms()+PROFILE_COLD_FLOOR_MS;
+}
 struct named_plan {
     char *url[PROFILE_ENDPOINTS];
     unsigned latency[PROFILE_ENDPOINTS];
@@ -163,7 +168,7 @@ struct control_context {
     struct configuration *config,*inspector;
     struct host_table *hosts;
 };
-enum { WORKER_COUNT=4, WORKER_MAX=12, PTR_LIMIT=2, JOB_LIMIT=128, QUEUE_BYTES=256*1024 };
+enum { WORKER_COUNT=4, WORKER_MAX=12, PTR_BASE=2, JOB_LIMIT=128, QUEUE_BYTES=256*1024 };
 struct worker_pool {
     pthread_mutex_t mutex;
     pthread_cond_t ready;
@@ -233,7 +238,7 @@ int refresh_ai_routes(struct configuration *c,struct host_table *hosts);
 bool network_unavailable(struct configuration *,uint64_t);
 void network_snapshot(struct json_object *result);
 void network_tick(const struct sockaddr_in targets[3]);
-void observe_network(const struct upstream *s,bool primary,bool private_host);
+void observe_network(const struct upstream *s,bool private_host);
 void network_set_probe_start(unsigned worker,uint64_t started);
 void network_pause(const struct configuration *root);
 bool profile_timed_out(const struct configuration *root);
@@ -246,8 +251,11 @@ const char *watchdog_state(const struct configuration *c,uint64_t now);
 void record_health(struct upstream_health *target,const struct upstream_health *sample);
 bool record_probe(struct upstream_health *target,const struct upstream_health *sample);
 void log_probe(const struct upstream *server,const char *pool,size_t index);
-/* Caller holds health_lock. A positive decision increments dot_priority_queries. */
-bool prefer_tls_reserve(const struct configuration *root);
+/* Called with health_lock held. A nonzero slot is one-based. */
+bool recent_primary_timeout(const struct upstream_health *health,time_t now);
+bool recent_reserve_success(const struct upstream_health *health,time_t now);
+size_t recent_reserve(const struct configuration *root,time_t now);
+void count_reserve_first(const struct configuration *root,const struct upstream *reserve);
 
 /* upstream.c */
 int group_server_exchange(struct configuration *c,struct upstream *server,uint64_t revision,
@@ -266,7 +274,7 @@ static inline bool shared_dot(const struct configuration *c,const struct upstrea
 void take_reserve_dot(struct upstream *server);
 void park_reserve_dot(struct upstream *server);
 void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_t deferred);
-void plan_named(struct configuration *root,const char *id,bool ptr,struct named_plan *plan);
+void plan_named(struct configuration *root,const char *id,bool ptr,bool single,struct named_plan *plan);
 int named_exchange(struct named_plan *plan,struct configuration *c,uint8_t *query,
                           size_t size,uint8_t *answer,size_t *length,uint64_t *resume_at);
 int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query,
@@ -286,7 +294,7 @@ bool temporary_reply(const uint8_t *answer,size_t length);
 time_t cache_now(void);
 int resolve(struct configuration *c, struct host_table *hosts,
                    uint8_t *query, size_t size, uint8_t *answer, size_t capacity, size_t *length,
-                   uint64_t started,uint64_t *resume_at,bool trace,struct dns_flight **waiting);
+                   uint64_t started,uint64_t queue_ms,uint64_t *resume_at,bool trace,struct dns_flight **waiting);
 void decorate_event(struct json_object *event,struct configuration *c);
 size_t expire_ai(struct configuration *,struct host_table *,struct dns_job *,uint8_t *);
 size_t fast_local(struct configuration *config,struct host_table *hosts,

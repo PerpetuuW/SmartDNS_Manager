@@ -21,7 +21,7 @@ import (
 func TestDoHNegotiation(t *testing.T) {
 	for _, major := range []int{2, 1} {
 		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
-			var probes atomic.Int32
+			var probes, rejects atomic.Int32
 			peers := make(chan string, 64)
 			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.ProtoMajor != major || r.Method != "POST" || r.URL.Path != "/dns-query" || r.Header.Get("Content-Type") != "application/dns-message" {
@@ -38,6 +38,7 @@ func TestDoHNegotiation(t *testing.T) {
 				name := q.Question[0].Name
 				switch name {
 				case "reject.test.":
+					rejects.Add(1)
 					w.WriteHeader(403)
 					return
 				case "mime.test.":
@@ -119,8 +120,11 @@ func TestDoHNegotiation(t *testing.T) {
 			for i := 0; i < 8; i++ {
 				check(fmt.Sprintf("after-idle%d.test.", i), true)
 			}
-			check("mime.test.", false)
 			check("reject.test.", false)
+			if rejects.Load() != 1 {
+				t.Fatalf("one DNS question sent %d times after HTTP 403", rejects.Load())
+			}
+			check("mime.test.", false)
 		})
 	}
 }

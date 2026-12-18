@@ -23,6 +23,8 @@ extern const unsigned char *m_asset(const char *, size_t *, size_t *, const char
 extern const unsigned char smartdns_builtin_hosts[];
 extern const size_t smartdns_builtin_hosts_size;
 static struct manager *active_manager;
+/* Writers and scheduled operations retain this lock while a child owns the files. */
+static pthread_mutex_t operations_lock = PTHREAD_MUTEX_INITIALIZER;
 bool m_manager_stopping(void) { return active_manager && active_manager->stop; }
 static void manager_signal(int signal) {
   (void)signal;
@@ -49,7 +51,7 @@ static int socket_send(int fd, const char *data, size_t n) {
   }
   return 0;
 }
-void m_http_reply(int fd, const struct response *response) {
+static void send_reply(int fd, const struct response *response, FILE *file) {
   struct buffer output = {0};
   m_printf(&output,
            "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: "
@@ -58,6 +60,7 @@ void m_http_reply(int fd, const struct response *response) {
            response->status, response->status == 200 ? "OK" :
            response->status == 403 ? "Forbidden" :
            response->status == 404 ? "Not Found" :
+           response->status == 503 ? "Service Unavailable" :
            response->status == 415 ? "Unsupported Media Type" : "Bad Request",
            response->type ? response->type : "application/octet-stream",
            response->body.size);
@@ -67,10 +70,21 @@ void m_http_reply(int fd, const struct response *response) {
     m_printf(&output, "Content-Disposition: attachment; filename=%s\r\n",
              response->filename);
   m_buffer(&output, "\r\n", 2);
-  if (!socket_send(fd, output.data, output.size))
-    socket_send(fd, response->gzip_asset ? (const char *)response->gzip_asset : response->body.data,
-                response->body.size);
+  if (!socket_send(fd, output.data, output.size)) {
+    if (file) {
+      char chunk[8192];
+      size_t n;
+      while (!m_manager_stopping() && (n = fread(chunk, 1, sizeof(chunk), file)) &&
+             !socket_send(fd, chunk, n)) {}
+    } else {
+      socket_send(fd, response->gzip_asset ? (const char *)response->gzip_asset : response->body.data,
+                  response->body.size);
+    }
+  }
   free(output.data);
+}
+void m_http_reply(int fd, const struct response *response) {
+  send_reply(fd, response, NULL);
 }
 /* Only the address reached by this connection may serve the management API. */
 static bool router_authority(int fd, const char *host, size_t size, bool allow_localhost) {
@@ -189,6 +203,25 @@ static int load_asset(struct response *response, const char *name, bool gzip) {
   return 0;
 }
 
+static ssize_t read_request(struct manager *m, int fd, char *out, size_t size,
+                            uint64_t deadline) {
+  uint64_t idle = dns_now_ms() + 5000;
+  if (deadline > idle) deadline = idle;
+  while (!m->stop) {
+    uint64_t now = dns_now_ms();
+    if (now >= deadline) break;
+    struct pollfd socket = {fd, POLLIN, 0};
+    int wait = deadline - now > 200 ? 200 : (int)(deadline - now);
+    int ready = poll(&socket, 1, wait);
+    if (!ready || (ready < 0 && errno == EINTR)) continue;
+    if (ready < 0) break;
+    ssize_t n = recv(fd, out, size, MSG_DONTWAIT);
+    if (n >= 0) return n;
+    if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+  }
+  return 0;
+}
+
 static void serve_client(struct http_pool *pool, int fd) {
   char headers[16384];
   size_t used = 0, header_size = 0;
@@ -200,8 +233,9 @@ static void serve_client(struct http_pool *pool, int fd) {
   char *body = NULL;
   struct response response = {.status = 200,
                               .type = "text/plain; charset=utf-8"};
+  const uint64_t read_deadline = dns_now_ms() + 30000;
   while (used + 1 < sizeof(headers)) {
-    ssize_t n = recv(fd, headers + used, sizeof(headers) - used - 1, 0);
+    ssize_t n = read_request(pool->manager, fd, headers + used, sizeof(headers) - used - 1, read_deadline);
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0)
@@ -301,6 +335,10 @@ static void serve_client(struct http_pool *pool, int fd) {
       goto reply;
     }
   }
+  if (api && pool->manager->recovery_read_only && strcmp(method, "GET")) {
+    api_reject(&response, 503, "Не удалось прочитать transaction.json. Доступен только просмотр.");
+    goto reply;
+  }
   if (update) {
     bool approved = update_header;
     m_update_http(pool->manager, method, target, approved, fd,
@@ -324,7 +362,7 @@ static void serve_client(struct http_pool *pool, int fd) {
     goto done;
   memcpy(body, headers + header_size, received);
   while (received < content_length) {
-    ssize_t n = recv(fd, body + received, content_length - received, 0);
+    ssize_t n = read_request(pool->manager, fd, body + received, content_length - received, read_deadline);
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0)
@@ -334,10 +372,44 @@ static void serve_client(struct http_pool *pool, int fd) {
   if (memchr(body, 0, content_length))
     goto done;
   body[content_length] = 0;
+  if (!strcmp(method, "GET") && !strncmp(target, "/api/export?", 12)) {
+    char kind[32], id[64];
+    m_query_parameter(target, "kind", kind, sizeof(kind));
+    if (!strcmp(kind, "backup")) {
+      m_query_parameter(target, "id", id, sizeof(id));
+      if (!*id || strlen(id) > 40 || strspn(id, "0123456789") != strlen(id)) {
+        api_reject(&response, 400, "Неверный ID копии");
+        goto reply;
+      }
+      char name[96], path[4096];
+      snprintf(name, sizeof(name), "backups/%s.json", id);
+      m_path(pool->manager, path, name);
+      int backup = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+      struct stat st;
+      FILE *file = NULL;
+      if (backup < 0 || fstat(backup, &st) || !S_ISREG(st.st_mode) || !(file = fdopen(backup, "rb"))) {
+        if (backup >= 0) close(backup);
+        api_reject(&response, 404, "Файл копии не найден");
+        goto reply;
+      }
+      response.type = "application/octet-stream";
+      response.filename = "smartdns-backup.json";
+      response.body.size = (size_t)st.st_size;
+      send_reply(fd, &response, file);
+      fclose(file);
+      goto done;
+    }
+  }
   if (api) {
+    size_t route_len = strcspn(target, "?");
+    bool read_only = !strcmp(method, "GET") &&
+        ((route_len == strlen("/api/runtime") && !strncmp(target, "/api/runtime", route_len)) ||
+         (route_len == strlen("/api/config") && !strncmp(target, "/api/config", route_len)));
+    if (!read_only) pthread_mutex_lock(&operations_lock);
     pthread_mutex_lock(&pool->manager->lock);
     m_route(pool->manager, method, target, body, &response);
     pthread_mutex_unlock(&pool->manager->lock);
+    if (!read_only) pthread_mutex_unlock(&operations_lock);
   } else if (!strcmp(method, "GET")) {
     char path[2048];
     snprintf(path, sizeof(path), "%s", target);
@@ -385,6 +457,7 @@ static void *scheduler(void *context) {
   uint64_t next = 0, ai_next = 0, catalog_next = dns_now_ms() + 15000;
   uint64_t isolation_next = 0, update_next = 0;
   while (!m->stop) {
+    pthread_mutex_lock(&operations_lock);
     if (dns_now_ms() >= update_next) {
       update_next = dns_now_ms() + 10000;
       pthread_mutex_lock(&m->lock);
@@ -431,6 +504,7 @@ static void *scheduler(void *context) {
       m_ai_tick(m);
       ai_next = dns_now_ms() + 5000;
     }
+    pthread_mutex_unlock(&operations_lock);
     struct timespec wait = {0, 200000000};
     nanosleep(&wait, NULL);
   }
@@ -487,8 +561,12 @@ static J *empty_state(void) {
   return state;
 }
 static int serve(struct manager *m) {
-  if (m_recover(m))
-    return -1;
+  int recovery = m_recover(m);
+  if (recovery) {
+    if (recovery != M_RECOVERY_UNREADABLE) return -1;
+    m->recovery_read_only = true;
+    fprintf(stderr, "SmartDNS Manager: %s\n", m->error);
+  }
   int fd = http_listen(*m->listen ? m->listen : m_str(m->config, "listen"));
   if (fd < 0)
     return m_error(m, "Не удалось открыть порт панели");
@@ -515,17 +593,20 @@ static int serve(struct manager *m) {
     started++;
   }
   bool scheduler_started =
-      started == 4 && !pthread_create(&timer, &attr, scheduler, m);
+      started == 4 && !m->recovery_read_only && !pthread_create(&timer, &attr, scheduler, m);
   pthread_attr_destroy(&attr);
-  if (!scheduler_started)
+  if (started != 4 || (!scheduler_started && !m->recovery_read_only))
     m->stop = true;
   while (!m->stop) {
     struct pollfd pollfd = {fd, POLLIN, 0};
     if (poll(&pollfd, 1, 200) <= 0)
       continue;
     int client = accept(fd, NULL, NULL);
-    if (client < 0)
+    if (client < 0) {
+      if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM)
+        poll(NULL, 0, 200);
       continue;
+    }
     fcntl(client, F_SETFD, FD_CLOEXEC);
     pthread_mutex_lock(&pool.lock);
     if (pool.used < 32) {
@@ -551,10 +632,12 @@ static int serve(struct manager *m) {
   pthread_mutex_destroy(&pool.body_lock);
   pthread_cond_destroy(&pool.ready);
   active_manager = NULL;
-  return scheduler_started ? 0 : -1;
+  return started == 4 && (scheduler_started || m->recovery_read_only) ? 0 : -1;
 }
 int manager_main(int argc, char **argv) {
   const char *mode = argc > 1 ? argv[1] : "serve";
+  if (!strcmp(mode, "openwrt-isolation-lock"))
+    return flock(9, LOCK_EX | LOCK_NB) != 0;
   if (!strcmp(mode,"openwrt-watch") || !strcmp(mode,"openwrt-release"))
     return m_openwrt_guard(!strcmp(mode,"openwrt-release"));
   if (!strcmp(mode,"priority-watch") || !strcmp(mode,"priority-release")) return m_priority_main(mode);
@@ -568,7 +651,7 @@ int manager_main(int argc, char **argv) {
       !strcmp(mode, "verify-update-package"))
     return m_update_main(argc, argv);
   if (!strcmp(mode, "install") || !strcmp(mode, "uninstall") ||
-      !strcmp(mode, "update") || !strcmp(mode, "home-clients") || !strcmp(mode,"priority-setting"))
+      !strcmp(mode, "update") || !strcmp(mode, "recover-upgrade") || !strcmp(mode, "home-clients") || !strcmp(mode,"priority-setting"))
     return m_install_main(argc, argv);
   struct manager *m = calloc(1, sizeof(*m));
   if (!m)

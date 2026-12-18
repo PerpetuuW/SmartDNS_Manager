@@ -93,3 +93,22 @@ func TestBootstrapTCPWhenUDPDoesNotRespond(t *testing.T) {
 		t.Fatalf("TCP bootstrap: %v %v calls=%d log=%s", r, err, calls.Load(), log.String())
 	}
 }
+
+func TestNTPBootstrapDeadline(t *testing.T) {
+	conf := "ntp_bootstrap time.deadline.test\nupstream tls://127.0.0.1:1\n"
+	for i := 0; i < 5; i++ {
+		udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer udp.Close()
+		conf += "bootstrap " + udp.LocalAddr().String() + "\n"
+	}
+	addr, _ := testResolver(t, "192.0.2.1 local.test\n", conf)
+	client := dns.Client{Timeout: 6 * time.Second}
+	response, elapsed, err := client.Exchange(new(dns.Msg).SetQuestion("time.deadline.test.", dns.TypeA), addr)
+	if err != nil || response.Rcode != dns.RcodeServerFailure || elapsed > 3500*time.Millisecond {
+		t.Fatalf("exhausted bootstrap list: elapsed=%v reply=%v err=%v", elapsed, response, err)
+	}
+	t.Logf("five silent bootstrap addresses: client received SERVFAIL in %v", elapsed)
+}

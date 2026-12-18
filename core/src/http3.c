@@ -16,7 +16,10 @@ static int consume(nghttp3_conn *http, int64_t id, size_t size, void *conn, void
 static int body(nghttp3_conn *http, int64_t id, const uint8_t *data, size_t size,
                 void *conn, void *opaque) {
     struct stream_request *request = opaque;
-    if (!request || request->status != 200 || !request->dns_content ||
+    if (!request) return NGHTTP3_ERR_CALLBACK_FAILURE;
+    /* Drain an HTTP rejection up to FIN without retaining its body. */
+    if (request->status >= 300) return consume(http, id, size, conn, opaque);
+    if (request->status != 200 || !request->dns_content ||
         stream_append(request, data, size, DNS_MAX_PACKET))
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     return consume(http, id, size, conn, opaque);
@@ -69,8 +72,14 @@ static int reset(nghttp3_conn *http, int64_t id, uint64_t error, void *conn, voi
     return ngtcp2_conn_shutdown_stream_write(conn, 0, id, error) ? NGHTTP3_ERR_CALLBACK_FAILURE : 0;
 }
 
+/* nghttp3 calls rand synchronously in conn_client_new to seed its stream
+ * map. The callback has neither an error return nor a connection context. */
+static _Thread_local bool random_failed;
 static void randomize(uint8_t *dest, size_t size) {
-    if (RAND_bytes(dest, (int)size) != 1) abort();
+    if (RAND_bytes(dest, (int)size) != 1) {
+        memset(dest, 0, size);
+        random_failed = true;
+    }
 }
 
 int http3_init(nghttp3_conn **http, ngtcp2_conn *quic) {
@@ -89,7 +98,14 @@ int http3_init(nghttp3_conn **http, ngtcp2_conn *quic) {
     settings.qpack_max_dtable_capacity = 0;
     settings.qpack_encoder_max_dtable_capacity = 0;
     settings.qpack_blocked_streams = 0;
-    return nghttp3_conn_client_new(http, &callbacks, &settings, NULL, quic);
+    random_failed = false;
+    int result = nghttp3_conn_client_new(http, &callbacks, &settings, NULL, quic);
+    if (!result && random_failed) {
+        nghttp3_conn_del(*http);
+        *http = NULL;
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
+    return result;
 }
 
 int http3_bind(nghttp3_conn *http, ngtcp2_conn *quic) {

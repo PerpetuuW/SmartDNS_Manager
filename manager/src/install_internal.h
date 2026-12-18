@@ -83,6 +83,7 @@ bool resolver_answers(const char *endpoint);
 void bootstrap_config(struct installation *i, struct buffer *conf);
 int verify_original_dns(struct installation *i);
 int restore_original_dns(struct installation *i, bool verify);
+int recover_changed_files(struct installation *i);
 int recover_install(struct installation *i);
 
 /* install.c */

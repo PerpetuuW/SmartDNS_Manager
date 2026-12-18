@@ -21,12 +21,12 @@ static void test_incidents(void) {
     struct upstream s={.health={.failed=true,.timed_out=true}};
     strcpy(s.host,"dual.test");
     s.protocol=DNS_DOQ;
-    observe_network(&s,true,false);
+    observe_network(&s,false);
     s.protocol=DNS_DOT;
-    observe_network(&s,false,false);
+    observe_network(&s,false);
     s.protocol=DNS_DOQ;
     strcpy(s.host,"other.test");
-    observe_network(&s,false,false);
+    observe_network(&s,false);
     struct json_object *snap=json_object_new_object();
     network_snapshot(snap);
     assert(!json_object_array_length(json_object_object_get(snap,"network_history")));
@@ -34,7 +34,7 @@ static void test_incidents(void) {
     network_set_probe_start(0,start-200);
     network_set_probe_start(2,start-50);
     strcpy(s.host,"private.test");
-    observe_network(&s,false,true);
+    observe_network(&s,true);
     network_set_probe_start(0,0);
     network_set_probe_start(2,0);
     network_wait_result(true,"missing",32,800);
@@ -62,7 +62,7 @@ static void test_incidents(void) {
     network_tick(NULL);
     close(sockets[0]); close(sockets[1]);
     s.health=(struct upstream_health){0};
-    observe_network(&s,true,false);
+    observe_network(&s,false);
     network_snapshot(snap);
     struct json_object *events=json_object_object_get(snap,"network_history");
     assert(json_object_array_length(events)==1);
@@ -79,7 +79,7 @@ static void test_incidents(void) {
     assert(json_object_get_int(json_object_object_get(event,"active_probes"))==2);
     assert(json_object_get_int64(json_object_object_get(event,"oldest_probe_ms"))>=200);
     s.health.failed=s.health.timed_out=true;
-    observe_network(&s,false,false);
+    observe_network(&s,false);
     network_pause(&(struct configuration){0});
     network_snapshot(snap);
     event=json_object_array_get_idx(json_object_object_get(snap,"network_history"),0);
@@ -88,10 +88,10 @@ static void test_incidents(void) {
     assert(json_object_object_get(event,"oldest_probe_ms") &&
            !json_object_get_int64(json_object_object_get(event,"oldest_probe_ms")));
     s.health=(struct upstream_health){0};
-    observe_network(&s,true,false);
+    observe_network(&s,false);
     for (int i=0;i<10;i++) {
         network_pause(&(struct configuration){0});
-        observe_network(&s,true,false);
+        observe_network(&s,false);
     }
     network_snapshot(snap);
     assert(json_object_array_length(json_object_object_get(snap,"network_history"))==8);
@@ -120,7 +120,26 @@ static void test_watchdog(void) {
     assert(!strcmp(watchdog_state(&c,90104),"up"));
 }
 
+static void test_reserve_order(void) {
+    struct upstream main[2]={0}, reserve[2]={0};
+    struct configuration c={.upstreams=main,.upstream_count=2,.fallbacks=reserve,.fallback_count=2};
+    main[0].protocol=DNS_DOH3;
+    main[1].protocol=DNS_DOT;
+    main[0].health=(struct upstream_health){.failed=true,.timed_out=true,.last_failure=90};
+    reserve[1].health.last_success=80;
+    assert(!recent_reserve(&c,100)); /* Another primary remains untested. */
+    main[1].health=main[0].health;
+    assert(recent_reserve(&c,100)==2);
+    assert(!recent_reserve(&c,106)); /* Retry the primaries. */
+    reserve[1].health.failed=true;
+    assert(!recent_reserve(&c,100));
+    reserve[1].health.failed=false;
+    main[1].health.failed=false;
+    assert(!recent_reserve(&c,100)); /* Primary recovered. */
+}
+
 int main(void) {
+    test_reserve_order();
     test_watchdog();
     test_incidents();
     struct upstream servers[3] = {0};

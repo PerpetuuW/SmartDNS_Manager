@@ -9,6 +9,7 @@ Use --warm for first failover with four slow TLS handshakes.
 Use --idle or --idle-fast to compare expensive and cheap first DNS exchanges.
 Use --burst-gaps for shared replies across idle periods, --manual-tls for DoT/DoH timing.
 Use --priority for a burst of stalled reverse lookups with live cache and AI clients.
+Use --mixed-ptr --openrouter for a mixed PTR/A/AAAA/DNS-AI burst and per-class p95.
 Use --queue for AI requests with all workers busy, including a split TCP frame.
 Use --ptr-proxy PATH_TO_TEST_DOT_RELAY to repeat an EDNS PTR through the local DoT relay.
 Use --alpn to verify DoT protocol negotiation.
@@ -85,6 +86,15 @@ class Resolver(socketserver.BaseRequestHandler):
                                      b'Content-Length: ' + str(len(data)).encode() + b'\r\n\r\n' + data)
                         continue
                     q = stream.read(int.from_bytes(header, 'big'))
+                    if getattr(self.server, 'mixed', False):
+                        kind = int.from_bytes(q[-4:-2], 'big')
+                        payload = {1: socket.inet_aton(IP), 28: socket.inet_pton(socket.AF_INET6, '2001:db8::1'),
+                                   12: b'\x03ptr\x04test\0'}[kind]
+                        time.sleep(.220 if kind == 12 else .015)
+                        rr = struct.pack('!HHHIH', 0xc00c, kind, 1, 0, len(payload)) + payload
+                        data = q[:2] + struct.pack('!5H', 0x8180, 1, 1, 0, 0) + q[12:] + rr
+                        conn.sendall(len(data).to_bytes(2, 'big') + data)
+                        continue
                     if hasattr(self.server, 'reverse') and b'\x07in-addr\x04arpa' in q.lower():
                         self.server.reverse += 1
                         if hasattr(self.server, 'ptr_gate'):
@@ -136,6 +146,8 @@ class Resolver(socketserver.BaseRequestHandler):
                             opt = b'' if mode == 'opaque' else b'\0'+struct.pack(
                                 '!HHIHHHH', 41, 1232, 0, 6, 15, 2, code)
                             data = q[:2]+struct.pack('!5H', 0x8182, 1, 0, 0, bool(opt))+q[12:]+opt
+                        elif mode == 'notimp':
+                            data = q[:2] + struct.pack('!5H', 0x8184, 1, 0, 0, 0) + q[12:]
                         elif mode == 'formerr':
                             data = q[:2] + struct.pack('!5H', 0x8181, 1, 0, 0, 0) + q[12:]
                         elif mode == 'refused':
@@ -278,7 +290,7 @@ def resilience(folder, primary, url):
                     name, attempt, result, control(folder,'GET','/ai-profiles'),
                     control(folder,'GET','/journal')[:4])
             print(name, 'first refusal uses reserve, repeated failures prefer standby', flush=True)
-        assert sum(primary.hits.values()) == 10 and sum(reserve.hits.values()) == 16
+        assert sum(primary.hits.values()) == 2 + 2*len(GROUPS) and sum(reserve.hits.values()) == 4*len(GROUPS)
         time.sleep(1.05)
         primary.mode = reserve.mode = 'silent'
         start = time.monotonic()
@@ -482,8 +494,10 @@ def recovery(folder, primary, url):
         (folder/'hosts.dns-ai.json').write_text(json.dumps(state))
         control(folder,'POST','/ai-health')
 
-    def request(name):
+    def request(name, recursive=True):
         q = question(name+'.test', 1)
+        if not recursive:
+            q = q[:2] + b'\0' + q[3:]
         with socket.socket(type=socket.SOCK_DGRAM) as sock:
             sock.settimeout(5)
             sock.sendto(q, ('127.0.0.1',5354))
@@ -509,6 +523,12 @@ def recovery(folder, primary, url):
         reserve.ip, reserve.mode = '192.0.2.2', 'ready'
         threading.Thread(target=reserve.serve_forever, daemon=True).start()
         apply('ready', f'tls://resolver.test:{reserve.server_address[1]}')
+        primary.mode = 'notimp'
+        assert request('norecurse.chatgpt', recursive=False)[0] == 4
+        for name in GROUPS:
+            result = request('unsupported.'+name)
+            assert result[1] == reserve.ip, (name, result)
+            assert primary.hits[question('unsupported.'+name+'.test',1)[2:]]
         for name in GROUPS:
             for tag in ('bogus','opaque'):
                 primary.mode = tag
@@ -973,6 +993,55 @@ def ptr_proxy(folder, server):
         proc.wait(timeout=5)
 
 
+def mixed_ptr(folder):
+    """Unique cold queries; both builds get the same arrivals and upstream delays."""
+    jobs = []
+    def ask(name, kind):
+        wire = question(name, kind)
+        with socket.socket(type=socket.SOCK_DGRAM) as sock:
+            sock.settimeout(4)
+            start = time.monotonic()
+            sock.sendto(wire, ('127.0.0.1', 5354))
+            data = sock.recv(2048)
+        elapsed = (time.monotonic()-start)*1000
+        assert data[:2] == wire[:2] and data[12:len(wire)] == wire[12:]
+        code = data[3] & 15
+        assert code in (0, 2) and (code or int.from_bytes(data[6:8], 'big') == 1)
+        return code, elapsed
+
+    samples = []
+    with concurrent.futures.ThreadPoolExecutor(48) as clients:
+        for i in range(24):
+            name = f'{i+1}.8.8.8.in-addr.arpa'
+            jobs.append(('PTR', name, clients.submit(ask, name, 12)))
+        start = time.monotonic()
+        for i in range(16):
+            for label, group, kind in [('A','ordinary',1),('AAAA','ordinary',28),
+                                       ('DNS-AI', list(GROUPS)[i%len(GROUPS)],1)]:
+                name = f'm{i}-{kind}.{group}.test'
+                jobs.append((label, name, clients.submit(ask, name, kind)))
+            samples.append(control(folder, 'GET', '/runtime?summary=1')['worker_pool'])
+            time.sleep(max(0, start+(i+1)*.040-time.monotonic()))
+    rows = {r['domain']:r for r in control(folder, 'GET', '/journal')}
+    for label in ('PTR','A','AAAA','DNS-AI'):
+        batch = [(rows[n], f.result()) for group,n,f in jobs if group==label]
+        queue = sorted(r['queue_ms'] for r,_ in batch)
+        wall = sorted(t for _,(_,t) in batch)
+        fails = sum(code == 2 for _,(code,_) in batch)
+        pos = len(batch)*95//100
+        print(f'{label} n={len(batch)} queue_p95={queue[pos]} latency_p95={wall[pos]:.1f} '
+              f'max={max(wall):.1f} servfail={fails}', flush=True)
+        if label == 'DNS-AI':
+            assert all(r.get('dns_ai') for r,_ in batch)
+        if '--baseline' not in sys.argv:
+            assert not fails and max(wall) < (1500 if label=='PTR' else 500), label
+    if '--baseline' not in sys.argv:
+        assert max(p['ptr_ready'] for p in samples)>0 and max(p['ptr_oldest_ms'] for p in samples)>0
+        assert max(p['ptr_busy'] for p in samples)>2
+        assert all(p['ptr_busy'] <= p['workers']//2 for p in samples)
+        assert control(folder,'GET','/runtime?summary=1')['worker_pool']['ptr_ready']==0
+
+
 def priority(folder, server):
     server.hits, server.gate = Counter(), threading.Event()
 
@@ -1007,8 +1076,8 @@ def priority(folder, server):
                     break
                 time.sleep(.005)
             print('PTR upstream requests while stalled:', active, flush=True)
-            assert active == 2, active
-            # Fill the third normal slot. The duplicate has a different ID and transport.
+            assert 2 <= active <= len(names), active
+            # Start ordinary traffic alongside the blocked PTRs. The duplicate has a different ID and transport.
             general = [pool.submit(ask, 'hold.test', 1, 600+i, bool(i)) for i in range(2)]
             for _ in range(100):
                 if server.hits[question('hold.test', 1)[2:]]:
@@ -1036,7 +1105,7 @@ def priority(folder, server):
                     except TimeoutError as err:
                         raise AssertionError((i, name, server.hits[q[2:]])) from err
                     assert data[:2] == q[:2] and data.endswith(socket.inet_aton(IP)), (i, data)
-            assert sum(server.hits[question(n, 12)[2:]] for n in names) == 2
+            assert all(server.hits[question(n, 12)[2:]] <= 1 for n in names)
             assert not any(f.done() for f in pending + general)
         finally:
             server.gate.set()
@@ -1055,7 +1124,7 @@ def priority(folder, server):
         print('18 PTR, upstream requests per name:', counts, flush=True)
         assert counts == [1]*len(names)
 
-        # This time the two active reverse lookups never reply. The rest
+        # This time the active reverse lookups never reply. The rest
         # must include queue time in their budget, even with TCP duplicates.
         server.gate.clear()
         try:
@@ -1237,7 +1306,7 @@ def burst_gaps(folder, tls, pid):
                 assert result['new'] < 4, result
 
 
-def manual_tls(folder):
+def manual_tls(folder, tls):
     for group in ('manual-dot', 'manual-doh'):
         for i in range(20):
             assert lookup(group, 1000+2*i)[0] == 0
@@ -1248,6 +1317,24 @@ def manual_tls(folder):
         assert all(a['connect_ms'] == 0 if a['reused'] else a['connect_ms'] > 0 for a in attempts)
         assert all('exchange_ms' in a for a in attempts)
         print(group, 'reused', sum(a['reused'] for a in attempts), 'of', len(attempts), flush=True)
+        if group == 'manual-dot':
+            tls.mode = 'refused'
+            try:
+                for i in range(8):
+                    lookup(group, 1100+2*i)
+                    row = control(folder, 'GET', '/journal')[0]
+                    opened = [t for a in row.get('attempts', []) for t in a.get('address_attempts', [])
+                              if t['already_open']]
+                    if opened:
+                        t = opened[0]
+                        assert t['ip'] == IP and t['tcp_ms'] == t['tls_ms'] == 0 and t['exchange_ms'] >= 35, t
+                        print('open connection on refusal', t, flush=True)
+                        break
+                else:
+                    raise AssertionError('no failed attempt on an open connection')
+            finally:
+                tls.mode = 'healthy'
+
 
 
 def run(binary, folder):
@@ -1259,6 +1346,7 @@ def run(binary, folder):
                     '-out', cert, '-keyout', key], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with contextlib.ExitStack() as fixtures, socketserver.UDPServer(('127.0.0.1', 0), Bootstrap) as bootstrap, socketserver.ThreadingTCPServer((IP, 0), Resolver) as tls:
         tls.daemon_threads = True
+        tls.mixed = '--mixed-ptr' in sys.argv
         tls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.context.load_cert_chain(cert, key)
         if '--alpn' in sys.argv:
@@ -1290,7 +1378,7 @@ def run(binary, folder):
                 for name,profile in GROUPS.items()}
         (folder/'hosts.dns-ai.json').write_text(json.dumps(routes))
         config = folder/'dns.conf'
-        if any(m in sys.argv for m in ('--budget-burst', '--resilience', '--three-spares', '--flapping', '--warm', '--ptr-proxy', '--queue', '--burst-gaps', '--manual-tls')):
+        if any(m in sys.argv for m in ('--mixed-ptr', '--budget-burst', '--resilience', '--three-spares', '--flapping', '--warm', '--ptr-proxy', '--queue', '--burst-gaps', '--manual-tls')):
             (folder/'config.json').write_text('{"query_log_enabled":true}')
         config.write_text(f'listen 127.0.0.1:5354\nhosts {hosts}\nbootstrap 127.0.0.1:{bootstrap.server_address[1]}\nca_file {cert}\nupstream {url}\n')
         if mismatch:
@@ -1308,7 +1396,7 @@ def run(binary, folder):
             if '--burst-gaps' in sys.argv:
                 return burst_gaps(folder, tls, proc.pid)
             if '--manual-tls' in sys.argv:
-                return manual_tls(folder)
+                return manual_tls(folder, tls)
             if full:
                 return full_pool_load(full,proc.pid)
             if '--paired' in sys.argv:
@@ -1344,6 +1432,8 @@ def run(binary, folder):
                 return
             if '--ptr-proxy' in sys.argv:
                 return ptr_proxy(folder, tls)
+            if tls.mixed:
+                return mixed_ptr(folder)
             if '--priority' in sys.argv:
                 return priority(folder, tls)
             if '--queue' in sys.argv:

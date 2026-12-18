@@ -136,7 +136,7 @@ J *m_profile(struct manager *m) {
   free(data);
   return p;
 }
-static int probe_server(struct manager *m, const char *url) {
+static int probe_server(struct manager *m, const char *url, uint64_t deadline) {
   struct upstream s;
   if (upstream_init(&s, url))
     return m_error(m, "Неверный адрес DNS-сервера");
@@ -162,7 +162,7 @@ static int probe_server(struct manager *m, const char *url) {
   uint8_t question[512], *answer = malloc(DNS_MAX_PACKET);
   size_t q = dns_make_question(question, "example.com", 1, 0), length = 0;
   int r = answer ? upstream_exchange(&s, &boot, NULL, question, q, answer,
-                                     &length, dns_now_ms() + 5000)
+                                     &length, deadline)
                  : -1;
   free(answer);
   upstream_free(&s);
@@ -261,9 +261,16 @@ int m_set_profile(struct manager *m, J *p) {
     return m_error(m, "Конфигурация DNS отклонена");
   }
   unlink(candidate);
+  uint64_t probe_deadline = dns_now_ms() + 60000;
   bool alive = false;
   for (size_t i = 0; i < probe_count; i++) {
-    if (!probe_server(m, probe_urls[i])) {
+    uint64_t now = dns_now_ms();
+    if (now >= probe_deadline) {
+      free(next.data);
+      return m_error(m, "Истекло время проверки DNS-профиля. Проверено серверов: %zu из %zu", i, probe_count);
+    }
+    uint64_t slice = (probe_deadline - now) / (probe_count - i);
+    if (!probe_server(m, probe_urls[i], now + (slice < 5000 ? slice : 5000))) {
       alive = true;
       break;
     }
@@ -305,6 +312,7 @@ int m_set_profile(struct manager *m, J *p) {
   return 0;
 }
 J *m_diagnose(struct manager *m, const char *raw, const char *public_dns) {
+  const uint64_t checks_until = dns_now_ms() + 240000;
   char domain[256];
   snprintf(domain, sizeof(domain), "%s", raw);
   if (!m_domain(domain) || !strncmp(domain, "*.", 2)) {
@@ -424,7 +432,11 @@ J *m_diagnose(struct manager *m, const char *raw, const char *public_dns) {
   }
   for (size_t i = 0; i < n && json_object_array_length(checks) < 24; i++)
     for (int k = 0; k < m_int(m->config, "diagnostic_retries"); k++) {
-      J *check = m_check_ip(m, domain, ips[i]);
+      if (dns_now_ms() >= checks_until) {
+        m_flag(r, "checks_truncated", true);
+        goto checks_done;
+      }
+      J *check = m_check_ip_until(m, domain, ips[i], checks_until);
       if (!confirmed && m_bool(check, "tls")) {
         m_text(check, "status", "Неизвестно");
         m_text(check, "error", "TCP/TLS ответил, но DNS не подтверждён");
@@ -434,9 +446,14 @@ J *m_diagnose(struct manager *m, const char *raw, const char *public_dns) {
       if (k + 1 < m_int(m->config, "diagnostic_retries")) {
         struct timespec delay = {
             (time_t)m_int(m->config, "diagnostic_interval_seconds"), 0};
+        if (dns_now_ms() + (uint64_t)delay.tv_sec * 1000 >= checks_until) {
+          m_flag(r, "checks_truncated", true);
+          goto checks_done;
+        }
         nanosleep(&delay, NULL);
       }
     }
+checks_done:
   free(ips);
   json_object_put(all_ips);
   J *attempts=m_get(trace,"attempts");

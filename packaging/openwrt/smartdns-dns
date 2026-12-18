@@ -485,6 +485,11 @@ iso_clean_once() {
  done
  [ "$found" = yes ] || { [ ! -f "$active.4" ] && [ ! -f "$active.6" ]; }
 }
+iso_try_lock() {
+ if command -v flock >/dev/null; then flock -n 9
+ else /usr/sbin/smartdns-manager openwrt-isolation-lock
+ fi
+}
 isolation() (
  PATH=$PATH:/opt/sbin:/opt/bin
  action=$1
@@ -494,11 +499,15 @@ isolation() (
  saved4= saved6= mark4= mark6=
  case "$action" in details|sync|off|on|teardown) ;; *) exit 1;; esac
  if [ "$action" != details ]; then
-   if [ "$action" = off ] || [ "$action" = teardown ]; then
-     for attempt in 1 2; do [ -d "$active.lock" ] || break; sleep 1; done
-   fi
-   mkdir "$active.lock" 2>/dev/null || { echo busy; exit 1; }
-   trap 'rmdir "$active.lock"' EXIT
+   # Keep a stable inode, distinct from the mkdir lock used by older releases.
+   exec 9>>"$active.flock" || exit 1
+   tries=0
+   case "$action" in off|teardown) tries=2;; esac
+   until iso_try_lock; do
+     [ "$tries" -gt 0 ] || { echo busy; exit 1; }
+     tries=$((tries-1))
+     sleep 1
+   done
  fi
  if [ "$action" = sync ] && [ ! -f "$wanted" ]; then exit 0; fi
  case "$action" in

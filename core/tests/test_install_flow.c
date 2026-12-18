@@ -204,10 +204,10 @@ int main(void) {
   assert(!initial_config(&i));
   char *defaults=m_read(i.m.conf,16384,NULL);
   assert(defaults && strstr(defaults,"\nupstream quic://dns.quad9.net\nfallback tls://one.one.one.one\n"
-                            "fallback tls://dns.google\nfallback quic://p0.freedns.controld.com\n"));
+                            "fallback tls://dns.google\nfallback https://dns.google/dns-query\nfallback quic://p0.freedns.controld.com\n"));
   unsigned reserve_count=0;
   for (char *p=defaults;(p=strstr(p,"\nfallback "));p++) reserve_count++;
-  assert(reserve_count==8);
+  assert(reserve_count==9);
   free(defaults);
   assert(!setenv("SDM_INITIAL_UPSTREAM","tls://custom.test",1));
   assert(!initial_config(&i));

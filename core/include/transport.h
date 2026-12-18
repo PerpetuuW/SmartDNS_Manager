@@ -31,7 +31,18 @@ struct upstream_health {
     time_t checked, last_success, last_failure;
     bool failed;
 };
+struct address_timing {
+    char ip[INET6_ADDRSTRLEN];
+    unsigned timeout_ms, tcp_ms, tls_ms, exchange_ms;
+    bool open, cancelled;
+};
+struct exchange_trace {
+    /* 16 bootstrap addresses, a reused connection and one fresh retry. */
+    struct address_timing addresses[18];
+    unsigned count, timeout_ms;
+};
 struct upstream {
+    struct exchange_trace *trace; /* borrowed for one journalled request */
     char url[2048], host[256], port[6], path[1536];
     enum { DNS_DOQ, DNS_DOT, DNS_DOH, DNS_DOH3 } protocol;
     SSL *tls;
@@ -85,7 +96,7 @@ void dns_set_cancel_fd(int fd);
 bool dns_cancelled(void);
 /* A validated SERVFAIL/REFUSED reply is available in answer. Other nonzero
  * returns denote a failed transport or invalid packet, with no usable reply. */
-enum { UPSTREAM_DNS_ERROR = 1, UPSTREAM_PEER_CLOSED = -3 };
+enum { UPSTREAM_DNS_ERROR = 1, UPSTREAM_PEER_CLOSED = -3, UPSTREAM_STREAM_REJECTED = -4 };
 bool upstream_recovery_probe(struct upstream *,const struct bootstrap_servers *,
                              uint8_t answer[DNS_MAX_PACKET],uint64_t deadline);
 bool dns_unsigned_reply(struct upstream *server, const struct bootstrap_servers *bootstrap,
@@ -96,7 +107,7 @@ int upstream_exchange(struct upstream *server, const struct bootstrap_servers *b
                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length,
                       uint64_t deadline);
 int bootstrap_exchange(const char *server, const uint8_t *query, size_t length,
-                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length);
+                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length, uint64_t deadline);
 int bootstrap_exchange_udp(const char *server, const uint8_t *query, size_t length,
                        uint8_t answer[DNS_MAX_PACKET], size_t *answer_length);
 int quic_exchange(struct upstream *server, const char *ip,

@@ -2,7 +2,8 @@
 function queueStats(p) {
   return `<details><summary>Очередь DNS · занято потоков ${num(p.busy)} из ${num(p.workers)} · готовы к обработке ${num(p.ready)}</summary>
     <p>Пик потоков — ${num(p.peak)} · расширений — ${num(p.expansions)} · отклонено при постановке — ${num(p.rejected)}</p>
-    <p>Пик очереди независимых запросов без PTR — ${num(p.max_ready)} · ждут общего ответа или повтора — ${num(p.waiting)}</p>
+    <p>Пик очереди независимых запросов — ${num(p.max_ready)} · ждут общего ответа или повтора — ${num(p.waiting)}</p>
+    ${p.ptr_ready!=null?`<p>PTR · выполняются ${num(p.ptr_busy)} · в очереди ${num(p.ptr_queued)} · готовы к обработке ${num(p.ptr_ready)} · дольше всех ждёт ${num(p.ptr_oldest_ms)} мс</p>`:''}
     <p>Ожидание обработки · в среднем ${num(p.mean_us)} мкс · максимум ${num(p.max_ms)} мс · сейчас до ${num(p.oldest_ms)} мс</p>
   </details>`;
 }
@@ -49,7 +50,7 @@ function diagnosticStatistics(data){
    ${data.worker_pool?queueStats(data.worker_pool):''}
    ${ai?`<p>Ошибки DNS-AI с запуска · после обращения к DNS <strong>${num(ai.attempted)}</strong> · повторы общего запроса <strong>${num(ai.coalesced)}</strong> · пауза <strong>${num(ai.paused)}</strong> · истёк срок в очереди <strong>${num(ai.queued)}</strong>${ai.other?' · прочие '+num(ai.other):''}</p>`:''}
    <div class="network-summary"><p>${data.network_incident_active?'<strong class="error-text">Сейчас несколько серверов не отвечают</strong> · ':''}Массовых сбоев с запуска — <strong>${num(data.network_incidents)}</strong>${data.last_network_incident?' · Последний — '+esc(date(data.last_network_incident)):''}</p>
-   <p>Запросов сразу через резервный DoT после тайм-аутов DoQ — <strong>${num(data.dot_priority_queries||0)}</strong></p></div>
+   <p>Запросов сразу через резерв после тайм-аутов основных DNS — <strong>${num(data.reserve_priority_queries||0)}</strong></p></div>
    <p>Обычный DNS · из аварийного кэша — <strong>${num(data.normal_stale||0)}</strong> · без внешней попытки при восстановлении — <strong>${num(data.normal_skipped||0)}</strong></p>
    ${data.network_history?.length?`<details><summary>История сбоев DNS</summary>
     ${data.network_history.map(e=>`<p><strong>${esc(date(e.at))}</strong> · ${e.reason==='mixed_timeout'?'Тайм-ауты UDP и TCP':'Все серверы профиля недоступны'} · ${e.active?'продолжается · ':''}${ms(e.duration_ms)}<br>

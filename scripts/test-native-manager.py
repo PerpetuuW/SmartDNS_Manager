@@ -418,6 +418,9 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/config','PUT',routing)
   request(base,'/api/action','POST',{'action':'apply-rules'})
   backups=request(base,'/api/backups');assert backups
+  backup_id=backups[0]['id']
+  exported=request(base,'/api/export?kind=backup&id='+backup_id,raw=True)
+  assert exported==(data/'backups'/(backup_id+'.json')).read_bytes()
   snapshot=request(base,'/api/action','POST',{'action':'backup'})
   assert snapshot['config']['query_log_enabled'] is True,snapshot['config']['query_log_enabled']
   export_journal='/api/export?kind=journal'
@@ -466,7 +469,19 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/journal','POST',{'enabled':False,'clear':True});request(base,'/api/cache','POST',{})
   assert request(base,export_journal)==[]
   request(base,'/api/action','POST',{'action':'engine','command':'stop'});assert request(base,'/api/status')['dns_running'] is False
-  request(base,'/api/action','POST',{'action':'engine','command':'start'});assert request(base,'/api/status')['dns_ok']
+  entered=d/'started-operation';release=d/'resume-operation'
+  original_init=init.read_text()
+  init.write_text(original_init.replace('start) ', 'start) touch '+shlex.quote(str(entered))+'; for i in 1 2 3 4 5; do [ -f '+shlex.quote(str(release))+' ] && break; sleep 1; done; ',1))
+  with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+   action=pool.submit(request,base,'/api/action','POST',{'action':'engine','command':'start'})
+   for _ in range(100):
+    if entered.exists():break
+    time.sleep(.05)
+   assert entered.exists()
+   assert request(base,'/api/config') and not action.done()
+   release.touch();action.result()
+  init.write_text(original_init)
+  assert request(base,'/api/status')['dns_ok']
   assert request(base,'/api/runtime?summary=1')['logging'] is False
   with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(lambda _:request(base,'/api/records'),range(12)))
   panel.terminate();assert panel.wait(timeout=20)==0
@@ -519,6 +534,18 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    else:raise AssertionError('IPv6 panel not ready')
    assert request(f'http://127.0.0.1:{v6_port}','/api/status')['version']==VERSION
    request(v6_base,'/api/cache','POST',{},headers={'Origin':v6_base,'Sec-Fetch-Site':'same-origin'})
+  panel.terminate();assert panel.wait(timeout=20)==0
+  journal=data/'transaction.json'
+  journal.write_bytes(b'{')
+  panel=launch('serve','--data',data,'--dns-config',conf,'--dns-init',init,'--listen',f'127.0.0.1:{web_port}')
+  for _ in range(100):
+   try:
+    if request(base,'/api/status')['read_only']:break
+   except OSError:pass
+   time.sleep(.05)
+  else:raise AssertionError('read-only recovery panel not ready')
+  request(base,'/api/cache','POST',{},expected=503)
+  assert journal.read_bytes()==b'{'
   print('C11 panel: assets, subscriptions, groups, IPv4/IPv6, diagnostics, snapshots, rollback guards, service controls, restart and independent DNS passed',flush=True)
  finally:
   for child in children:

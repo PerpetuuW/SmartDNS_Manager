@@ -469,8 +469,14 @@ int m_recover(struct manager *m) {
   if (access(path, F_OK))
     return 0;
   J *s = m_json_file(path);
-  if (!s)
-    return m_error(m, "Повреждён журнал незавершённой операции");
+  if (!s || !json_object_is_type(m_get(s, "config"), json_type_object) ||
+      !json_object_is_type(m_get(s, "sources"), json_type_object) ||
+      !json_object_is_type(m_get(s, "hosts"), json_type_string) ||
+      !json_object_is_type(m_get(s, "engine"), json_type_string)) {
+    json_object_put(s);
+    m_error(m, "Не удалось прочитать transaction.json");
+    return M_RECOVERY_UNREADABLE;
+  }
   if (m->packed_state) {
     J *state = m_state_snapshot(m);
     if (!state) {
@@ -728,7 +734,10 @@ int m_update(struct manager *m, bool force, const char *id, bool apply) {
                          (char *)id,   "--force",         force ? "1" : "0",
                          "--apply",    apply ? "1" : "0", NULL};
     struct buffer output = {0};
+    pthread_mutex_unlock(&m->lock);
     int result = m_exec(executable, arguments, &output, 300);
+    pthread_mutex_lock(&m->lock);
+    m->error[0] = 0;
     char path[4096];
     m_path(m, path, "state.json");
     J *state = m_json_file(path);

@@ -50,6 +50,7 @@ struct hedge_plan {
     size_t size;
     uint64_t deadline;
     struct ai_hedge *pending;
+    bool queue_short;
 };
 
 static void start_hedge(void *arg) {
@@ -62,6 +63,7 @@ static void start_hedge(void *arg) {
     h->config.shared=shared_config(c);
     h->config.attempts=c->attempts ? json_object_new_array() : NULL;
     h->config.ai_attempted=false;
+    h->config.queue_short=plan->queue_short;
     h->query=plan->query; h->size=plan->size; h->url=plan->url;
     h->deadline=plan->deadline; h->length=0;
     pthread_attr_t attr;
@@ -78,6 +80,12 @@ static void start_hedge(void *arg) {
 static void free_hedge(struct ai_hedge *h) {
     json_object_put(h->config.attempts);
     free(h);
+}
+static uint64_t hedge_deadline(uint64_t start,uint64_t deadline,unsigned count) {
+    uint64_t left=deadline-start,share=left/(count-1);
+    if (share<AI_COLD_MIN_MS && left>=AI_COLD_MIN_MS+(count-2)*AI_WARM_MIN_MS)
+        share=AI_COLD_MIN_MS;
+    return start+share;
 }
 
 /* A service verdict changes ordering and caps latency; only DNS exchanges
@@ -155,7 +163,7 @@ static int ai_exchange(struct configuration *c,unsigned profile,const struct dns
         pthread_mutex_unlock(&cache_lock);
     }
     bool skipped=!count;
-    bool refused=false;
+    bool refused=false,queue_only=true;
     uint64_t claim=deadline;
     struct ai_hedge *pending=NULL;
     for (unsigned pos=0;pos<count;pos++) {
@@ -164,17 +172,19 @@ static int ai_exchange(struct configuration *c,unsigned profile,const struct dns
         unsigned slot=order[pos];
         const char *url=slot ? reserve[slot-1] : primary;
         uint64_t attempt=ai_attempt_deadline(now,deadline,pos,count);
+        uint64_t cap=UINT64_MAX;
         if (!pos && count>1) {
             /* Warm routes need no handshake. Preserve room for cold standbys. */
             bool ready=ai_route_ready(url);
-            uint64_t cap=ready ? AI_COLD_MIN_MS : AI_COLD_MIN_MS+100;
-            if (attempt>now+cap) attempt=now+cap;
+            cap=now+(ready ? AI_COLD_MIN_MS : AI_COLD_MIN_MS+100);
+            if (attempt>cap) attempt=cap;
         }
         int result;
         if (pending) {
             struct configuration *leg=&pending->config;
             result=pending->result;
             c->attempt_short=leg->attempt_short;
+            c->queue_timeout=leg->queue_timeout;
             c->attempt_timeout=leg->attempt_timeout;
             c->ai_attempted|=leg->ai_attempted;
             if (leg->attempts && json_object_array_length(leg->attempts))
@@ -190,14 +200,19 @@ static int ai_exchange(struct configuration *c,unsigned profile,const struct dns
             free_hedge(pending);
             pending=NULL;
         } else {
+            c->queue_short=false;
+            if (c->dominant_queue_ms) {
+                uint64_t full=ai_attempt_deadline(now,deadline+c->dominant_queue_ms,pos,count);
+                if (full>cap) full=cap;
+                c->queue_short=2*(attempt-now)<=full-now;
+            }
             struct hedge_plan plan={0};
             if (!pos && count>1 && resume_at && attempt>now+AI_HEDGE_MS && order[1]) {
                 uint64_t start=now+AI_HEDGE_MS;
-                uint64_t until=start+(deadline-start)/(count-1);
-                if (count==2) until=deadline;
-                if (count>2 && until<start+AI_COLD_MIN_MS && deadline-start>=
-                    AI_COLD_MIN_MS+(count-2)*AI_WARM_MIN_MS) until=start+AI_COLD_MIN_MS;
-                plan=(struct hedge_plan){c,reserve[order[1]-1],query,size,until,NULL};
+                uint64_t until=hedge_deadline(start,deadline,count);
+                bool shortened=c->dominant_queue_ms && 2*(until-start)<=
+                    hedge_deadline(start,deadline+c->dominant_queue_ms,count)-start;
+                plan=(struct hedge_plan){c,reserve[order[1]-1],query,size,until,NULL,shortened};
                 dns_on_wait(start,start_hedge,&plan);
             }
             result=route_exchange(c,url,query,size,answer,length,true,attempt,resume_at,recovering,owner);
@@ -224,6 +239,9 @@ static int ai_exchange(struct configuration *c,unsigned profile,const struct dns
             continue;
         }
         int code=result ? -1 : answer[3]&15;
+        queue_only=queue_only && c->queue_timeout;
+        if (queue_only) c->ai_note="queue_timeout";
+        else c->ai_note=NULL;
         bool ok=code==0 || code==3;
         bool protected_failure=code==2 && dns_classify_servfail(answer,*length)!=DNS_FAILURE_TEMPORARY;
         pthread_mutex_lock(&cache_lock);
@@ -241,11 +259,12 @@ static int ai_exchange(struct configuration *c,unsigned profile,const struct dns
                 else live->retry_at=0;
             } else if (protected_failure) stats->protected_dns++;
             else {
-                if (result) stats->transport++;
-                if (result && c->attempt_timeout) stats->timeouts++;
+                if (result && !c->queue_timeout) stats->transport++;
+                if (result && c->attempt_timeout && !c->queue_timeout) stats->timeouts++;
                 if (code==5) stats->refused++;
                 if (code==2) stats->servfail++;
-                if (!c->attempt_short) ai_outcome(circuit,false,dns_now_ms());
+                /* NOTIMP describes this question, not endpoint availability. */
+                if (!c->attempt_short && code!=4) ai_outcome(circuit,false,dns_now_ms());
             }
             if (!slot && !c->attempt_short && (ok || result || code==5 || (code==2 && !protected_failure))) {
                 /* Don't blame an endpoint for a budget lost in the local queue. */
@@ -261,7 +280,8 @@ static int ai_exchange(struct configuration *c,unsigned profile,const struct dns
         pthread_mutex_unlock(&cache_lock);
         /* Fail over this question independently of the persistent circuit.
          * A signed or ambiguous SERVFAIL must never be bypassed. */
-        if (ok || !current || protected_failure || (!result && code!=5 && code!=2 && code!=1)) {
+        if (ok || !current || protected_failure || (!result && code!=5 && code!=2 && code!=1 &&
+            !dns_retry_notimp(query,code))) {
             if (pending) free_hedge(pending);
             return result;
         }
@@ -338,7 +358,7 @@ static size_t private_negative(const struct dns_question *q,const uint8_t *query
 }
 int resolve(struct configuration *c, struct host_table *hosts,
                    uint8_t *query, size_t size, uint8_t *answer, size_t capacity, size_t *length,
-                   uint64_t started,uint64_t *resume_at,bool trace,struct dns_flight **waiting) {
+                   uint64_t started,uint64_t queue_ms,uint64_t *resume_at,bool trace,struct dns_flight **waiting) {
     const char *rule, *excluded;
     if (c->attempts) json_object_put(c->attempts);
     c->attempts=trace ? json_object_new_array() : NULL;
@@ -352,6 +372,8 @@ int resolve(struct configuration *c, struct host_table *hosts,
     c->ordinary_stale=c->ordinary_error=c->ordinary_wait=false;
     c->ai_request=false;
     c->ai_attempted=false;
+    c->queue_short=c->queue_timeout=false;
+    c->dominant_queue_ms=0;
     c->exclusion_copy[0]=0;
     struct dns_question parsed;
     if (dns_question(query,size,&parsed) || dns_validate(query,size) || (dns_u16(query+2)&0xf800)) return -1;
@@ -388,7 +410,8 @@ int resolve(struct configuration *c, struct host_table *hosts,
             pthread_rwlock_unlock(&hosts_lock);
             c->last_path="ntp";
             for (size_t server=0;server<c->bootstrap_count;server++) {
-                if (!bootstrap_exchange(c->bootstrap_addresses[server],query,size,answer,length)) {
+                if (dns_now_ms()>=c->request_deadline) break;
+                if (!bootstrap_exchange(c->bootstrap_addresses[server],query,size,answer,length,c->request_deadline)) {
                     c->last_upstream=c->bootstrap_addresses[server]; return 0;
                 }
             }
@@ -494,7 +517,11 @@ int resolve(struct configuration *c, struct host_table *hosts,
     pthread_mutex_unlock(&cache_lock);
     struct named_plan named={0};
     bool via_profile=named_id!=NULL;
-    if (!cached && via_profile) plan_named(shared,named_id,parsed.type==12,&named);
+    uint64_t budget=c->request_deadline-started;
+    if (ai_profile) budget=AI_EXCHANGE_MS;
+    else if (group_route && !via_profile && parsed.type!=12) budget=GROUP_CLIENT_TIMEOUT_MS;
+    if (queue_ms>budget/2) c->dominant_queue_ms=queue_ms;
+    if (!cached && via_profile) plan_named(shared,named_id,parsed.type==12,short_queued_ptr(c,parsed.type==12),&named);
     pthread_rwlock_unlock(&hosts_lock);
     if (cached) { c->last_path="cache"; return 0; }
     int result;
@@ -529,7 +556,7 @@ int resolve(struct configuration *c, struct host_table *hosts,
     if (result==GROUP_DEFERRED && !c->ordinary_stale) return result;
     /* Mirror the worker's SERVFAIL only for a real attempted reverse lookup.
      * Queue expiration, profile backoff and diagnostics never seed the cache. */
-    if (result && parsed.type==12 && resume_at && *c->last_upstream) {
+    if (result && parsed.type==12 && resume_at && *c->last_upstream && !c->queue_timeout) {
         memcpy(answer,query,parsed.end);
         dns_put16(answer+2,0x8082|(dns_u16(query+2)&0x0110));
         memset(answer+6,0,6);
@@ -585,8 +612,12 @@ done:
                 c->stale_status=cache_stale_miss(&shared->cache,query,size,now);
             }
         }
+        bool queue_failure=c->ai_note && !strcmp(c->ai_note,"queue_timeout");
+        if (ai_profile && resume_at && result && c->ai_attempted && queue_failure)
+            ai_stats[ai_profile].queue_expired++;
         if (ai_profile && resume_at && generation==shared->generation &&
             circuits[ai_profile].revision==state.revision &&
+            !queue_failure &&
             (result || (answer[3]&15)==5 ||
              ((answer[3]&15)==2 && dns_classify_servfail(answer,*length)==DNS_FAILURE_TEMPORARY)) &&
             (service_failed || ai_blocked(&circuits[ai_profile].primary,dns_now_ms()))) {

@@ -114,7 +114,7 @@ static void applied_hosts_status(struct manager *m, J *out) {
   m_flag(out, "applied_hosts_enabled", m->applied_hosts_mode);
 }
 static J *status(struct manager *m, bool summary) {
-  refresh_counts(m);
+  if (!m->recovery_read_only) refresh_counts(m);
   J *v = json_object_new_object();
   m_text(v, "version", SMARTDNS_VERSION);
   m_text(v, "engine_version", SMARTDNS_VERSION);
@@ -147,6 +147,10 @@ static J *status(struct manager *m, bool summary) {
     m_add(state, key, !strcmp(key, "sources") ? m_copy(value) : json_object_get(value));
   }
   json_object_put(snapshot);
+  if (m->recovery_read_only) {
+    m_flag(v, "read_only", true);
+    m_text(state, "last_error", "Не удалось прочитать transaction.json. Доступен только просмотр.");
+  }
   m_add(v, "state", state);
   m_num(v, "domains", m->domains);
   m_num(v, "wildcards", m->wildcards);

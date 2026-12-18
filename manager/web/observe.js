@@ -219,10 +219,6 @@ document.addEventListener('click', async (e) => {
   }
 });
 document.addEventListener('change', async (e) => {
-  if (e.target.matches('.profile-assignments select[name=dns_mode]')) {
-    try { await assignProfile(e.target); } catch (err) { observeError(err.message); }
-    return;
-  }
   if (e.target.closest('#dns-catalog-filters')) {
     try {
       await renderCatalogAddresses();
@@ -307,7 +303,7 @@ document.addEventListener('submit', async (e) => {
       logSearch = v.q;
       logPath = v.path;
       logOffset = 0;
-      return await journalPage();
+      return await journalPage('filter');
     }
     if (f.id === 'hosts-mode-form') {
       const previous = cfg.hosts_enabled;
@@ -389,7 +385,7 @@ setInterval(async () => {
     else if (page === 'diagnostics') await refreshDiagnosticStatistics();
     else if (page === 'dns') await refreshUpstreamStatus();
     else if (page === 'groups') await refreshAiGroups();
-    else await journalPage(true);
+    else await journalPage('refresh');
   } catch (err) {
     if (page === 'logs' && $('#journal-live'))
       $('#journal-live').innerHTML = `<p class="error-text">${esc(err.message)}</p>`;

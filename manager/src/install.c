@@ -206,7 +206,7 @@ static int uninstall_owned(struct installation *i, bool yes) {
     return -1;
   }
   if (validate_files(i, true))
-    return -1;
+    return recover_changed_files(i);
   if (restore_original_dns(i, false))
     return -1;
   if (finish_uninstall(i))
@@ -408,7 +408,7 @@ static int initial_config(struct installation *i) {
       m_printf(&conf, "fallback %s\n", sdm_default_fallbacks[n]);
   }
   bootstrap_config(i, &conf);
-  m_printf(&conf, "cache_size 4096\nmin_ttl 60\nmax_ttl 86400\nlog info\n");
+  m_printf(&conf, "cache_size 4096\nmax_ttl 86400\nlog info\n");
   int saved = m_write(i->m.conf, conf.data, conf.size);
   free(conf.data);
   if (saved)
@@ -595,8 +595,20 @@ int m_install_main(int argc, char **argv) {
     }
     goto done;
   }
-  if (!access(journal, F_OK) && upgrade_rollback(i, journal)) {
-    m_error(&i->m, "Не удалось восстановить предыдущую версию после прерванного обновления");
+  bool recovering = !strcmp(argv[1], "recover-upgrade");
+  if (!access(journal, F_OK)) {
+    i->owner = m_json_file(journal);
+    if (!owner_valid(i) || !m_bool(i->owner, "committed") || upgrade_rollback(i, journal)) {
+      m_error(&i->m, "Не удалось восстановить предыдущую версию после прерванного обновления");
+      goto done;
+    }
+    if (recovering) {
+      result = 0;
+      goto done;
+    }
+    json_object_put(i->owner);
+  } else if (recovering) {
+    m_error(&i->m, "Журнал прерванного обновления не найден");
     goto done;
   }
   i->owner = m_json_file(i->owner_path);

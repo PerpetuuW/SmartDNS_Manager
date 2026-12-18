@@ -12,7 +12,7 @@ uint64_t attempt_budget(const struct upstream *s,unsigned latency,uint64_t left,
     bool warm=s->tls || s->quic;
     uint64_t fair=left/count;
     uint64_t target=latency ? (uint64_t)latency*3+(warm ? 40 : 160) : fair;
-    uint64_t floor=warm ? 120 : 250;
+    uint64_t floor=warm ? 120 : PROFILE_COLD_FLOOR_MS;
     if (probing) {
         if (!latency) target=warm ? 350 : 600;
         if (target>750) target=750;
@@ -169,7 +169,7 @@ bool recovery_step(struct configuration *c,uint8_t *answer) {
                 named_sample(root,index,true);
             } else {
                 watchdog_sample(h,ok,dns_now_ms());
-                observe_network(server,slot<root->upstream_count,false);
+                observe_network(server,false);
             }
         }
         if (ok) {

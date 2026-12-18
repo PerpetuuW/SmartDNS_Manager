@@ -88,9 +88,9 @@ function groupState(group,changes){
  if(!group.enabled)return 'Отключена';
  if(status.dns_running===false)return 'DNS-служба остановлена';
  if(group.ai_dns)return 'Проверяем маршрут DNS-AI';
- if(group.dns_profile_id)return profileTitle(group);
+ if(group.dns_profile_id)return '';
  if(group.dns)return 'Настроен отдельный DNS';
- return status.dns_profile==='gateway'?'Основной DNS · Cloudflare Gateway':'Основной DNS';
+ return status.dns_profile==='gateway'?'Cloudflare Gateway':'';
 }
 function groupMark(id){
  const brand=Object.hasOwn(aiGroupPresets,id) ? id.slice(3) : '';
@@ -126,13 +126,14 @@ async function groupsPage(){
   const {count,preview}=summaries.get(g.id)||{count:0,preview:[]};
   return `<section class="panel"><div class="rule-group-summary"><div class="panel-head"><h2 class="group-heading">${groupMark(g.id)}${esc(g.name)}</h2><input type="checkbox" data-group-toggle="${id}" aria-label="Включить группу ${esc(g.name)}" ${g.enabled?'checked':''}></div>
    ${groupCount(count)}
-   <p${g.ai_dns?' data-ai-group="'+id+'" data-group-state="'+esc(state)+'"':''}>${esc(state)}</p></div>
+   ${g.dns_profile_id && namedProfile(g.dns_profile_id)?ob(esc(namedProfile(g.dns_profile_id).name),'profile-edit','data-id="'+esc(g.dns_profile_id)+'"','chip'):groupDnsMode(g)==='default'?btn('Основной DNS','edit-profile','chip'):''}
+   ${state?`<p${g.ai_dns?' data-ai-group="'+id+'" data-group-state="'+esc(state)+'"':''}>${esc(state)}</p>`:''}</div>
    <details data-group-details="${id}"><summary>Подробности</summary>
     <p class="muted">${g.ai_dns?'Умный DNS-AI':esc(g.dns_profile_id?profileTitle(g):g.dns||'Основной DNS')}</p>
     ${g.ai_dns?`<div data-ai-detail="${id}"><div></div></div>`:''}
     <div class="group-domains">${preview.map(d=>`<span class="chip mono">${esc(d)}</span>`).join('')}${count>preview.length?'<span class="muted">и другие</span>':''}</div>
-    ${ob('Удалить','delete-group','data-id="'+id+'"','small danger')}</details>
-   <div class="actions">${ob('Изменить','edit-group','data-id="'+id+'"','small')}</div></section>`;
+    </details>
+   <div class="actions">${ob('Изменить','edit-group','data-id="'+id+'"','small')} ${ob('Удалить','delete-group','data-id="'+id+'"','small danger')}</div></section>`;
  }).join('');
  $('#content').innerHTML=`<section class="panel group-presets"><div class="panel-head"><h2>Готовые группы</h2>${applyButton()}</div>
   <div class="actions">${presets}</div></section>${hostsModeForm()}

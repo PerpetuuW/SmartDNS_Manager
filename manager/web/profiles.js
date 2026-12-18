@@ -5,7 +5,7 @@ const profileUsers=id=>(cfg.groups||[]).filter(g=>g.dns_profile_id===id);
 const profileTitle=g=>'Профиль · '+(namedProfile(g.dns_profile_id)?.name||'не найден');
 function profileTabs(){
  const tabs=[['profiles','Профили'],['dns','Состояние серверов'],['dns-catalog','Каталог Smart DNS']];
- return `<div class="profile-bar"><div class="profile-tabs">${tabs.map(([key,label])=>
+ return `<div class="profile-bar"><div class="profile-tabs" role="group" aria-label="Разделы DNS-профилей">${tabs.map(([key,label])=>
   `<a href="#${key}" ${page===key?'aria-current="page"':''}>${label}</a>`).join('')}</div>
   ${ob('＋ Создать профиль','profile-new','','primary')}</div>`;
 }
@@ -17,52 +17,30 @@ function mainProfile(p){
 }
 function profileCard(p,main=false){
  const gateway=p.mode==='gateway',attr=main?'':'data-id="'+esc(p.id)+'"';
- const users=main?[]:profileUsers(p.id);
+ const users=main?(cfg.groups||[]).filter(g=>groupDnsMode(g)==='default'):profileUsers(p.id);
  const statusLink='#dns?profile='+encodeURIComponent(main?'main':'profile:'+p.id);
- const count=(n,label)=>`<a href="${statusLink}" title="Состояние серверов"><strong>${n}</strong> ${label}</a>`;
+ const count=(n,label)=>`<span><strong>${n}</strong>${label}</span>`;
  return `<section class="panel named-profile${main?' main-profile':''}">
   <div class="panel-head"><h2 class="group-heading">${icon(main?'globe':'layers')}${main?'Основной DNS':esc(p.name)}</h2>
    ${main?'<span class="chip">По умолчанию</span>':''}</div>
-  <div class="profile-counts">${count(p.upstreams.length,'Основные')}${count(p.fallbacks.length,'Резервные')}</div>
+  <a class="profile-counts" href="${statusLink}" aria-label="Состояние серверов: ${main?'Основной DNS':esc(p.name)}, основных ${p.upstreams.length}, резервных ${p.fallbacks.length}">${count(p.upstreams.length,'Основные')}${count(p.fallbacks.length,'Резервные')}<span class="counts-arrow" aria-hidden="true">→</span></a>
   <div class="profile-server"><b>${gateway?'Cloudflare Gateway':esc(p.upstreams[0]||'Нет серверов')}</b>
    <span class="muted">${p.server_selection==='fastest'?'Авто по задержке':'По порядку'}</span></div>
-  <div class="profile-users">${main?'Для всех доменов без отдельного DNS':users.map(g=>ob(esc(g.name),'edit-group','data-id="'+esc(g.id)+'"','chip')).join('')||'Пока не назначен'}</div>
+  <div class="profile-users">${main?'Для всех доменов без отдельного DNS':''}${users.map(g=>ob(esc(g.name),'edit-group','data-id="'+esc(g.id)+'"','chip')).join('')||(main?'':'Пока не назначен')}</div>
   <div class="actions">${main?btn('Изменить','edit-profile','small'):ob('Изменить','profile-edit',attr,'small')}
    ${gateway?'':ob('Копировать',main?'copy-main':'profile-copy',attr,'small')}
    ${main?'':ob('Удалить','profile-delete',attr+(users.length?' disabled title="Сначала переназначьте группы"':''),'small danger')}</div>
  </section>`;
 }
-function profileAssignments(){
- const rows=(cfg.groups||[]).map(g=>{
-  const p=namedProfile(g.dns_profile_id);
-  const hint=g.ai_dns?'Автоподбор для сервиса':p?p.upstreams[0]:g.dns||'Как для всей сети';
-  return `<div class="profile-assignment">
-   ${ob(groupMark(g.id)+esc(g.name)+(g.enabled?'':' · выкл.'),'edit-group','data-id="'+esc(g.id)+'"','group-heading')}
-   ${groupDnsSelect(g)}<span class="muted">${esc(hint)}</span></div>`;
- }).join('');
- return `<section class="panel profile-assignments"><div class="panel-head"><h2>DNS для групп</h2>${applyButton()}</div>
- <p class="muted">Выберите источник, сохраните группу и примените изменения.</p>
- ${rows||'<a href="#groups">Создать группу правил</a>'}</section>`;
-}
 function renderProfiles(){
  $('#content').innerHTML=profileTabs()+'<div class="profile-grid">'+
-  profileCard(mainProfile(dnsDraft),true)+namedProfiles().map(p=>profileCard(p)).join('')+'</div>'+profileAssignments();
+  profileCard(mainProfile(dnsDraft),true)+namedProfiles().map(p=>profileCard(p)).join('')+'</div>';
 }
 async function profilesPage(){
  const p=await api('dns-profile');
  if(page!=='profiles')return;
  dnsDraft=p;
  renderProfiles();
-}
-function assignProfile(input){
- const g=cfg.groups.find(item=>item.id===input.dataset.group);
- const mode=input.value;
- input.value=groupDnsMode(g);
- groupForm(g.id);
- const form=$('#group-form');
- form.elements.dns_mode.value=mode;
- syncGroupDns(form);
- if(mode==='manual')form.elements.dns.focus();
 }
 function profileForm(id,copy=false,source){
  const p=source||namedProfile(id)||{name:'',server_selection:'ordered',upstreams:[],fallbacks:[]};

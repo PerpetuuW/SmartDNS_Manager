@@ -3,19 +3,26 @@ let logRecording=false,journalRequest=0,logPaused=false,logSearch='',logPath='',
 function aiJournalNote(r){
  const note={coalesced:'Объединён с таким же запросом',profile_pause:'Пауза маршрута группы',endpoint_pause:'Сервер на паузе или занят восстановлением',queue_timeout:'Истёк срок ожидания в очереди',stale:'Последний успешный ответ из кэша'}[r.ai_note];
  const last=r.attempts?.[r.attempts.length-1];
- const reason={timeout:'Тайм-аут',certificate:'Ошибка сертификата',transport:'Ошибка соединения'}[last?.failure];
+ const reason={timeout:'Тайм-аут',queue_timeout:'Время на обмен сократилось из-за очереди',certificate:'Ошибка сертификата',transport:'Ошибка соединения'}[last?.failure];
  const ptr={stored:'Ошибка PTR сохранена до 5 с',already_stored:'Ошибка PTR уже в кэше',
   no_memory:'Не хватило памяти для кэширования PTR',ineligible:'Ответ PTR не подходит для кэширования',
   disabled:'Кэш отключён',cd:'PTR с флагом CD без кэша',protected:'Защищённый отказ без кэша',skipped:'Ошибка PTR не сохранена'}[r.ptr_cache];
- const timing=(r.attempts||[]).filter(a=>a.exchange_ms!=null);
- const details=timing.length?`<details class="muted"><summary>Время обмена</summary>${timing.map(a=>`<div>${esc(a.server)} · ${a.reused?'повторное соединение':'новое соединение'}<br>${a.socket_wait_ms!=null?`Ожидание соединения ${ms(a.socket_wait_ms)} · `: ''}Подключение ${ms(a.connect_ms)} · обмен ${ms(a.exchange_ms)}</div>`).join('')}</details>`:'';
+ const timing=(r.attempts||[]).filter(a=>a.exchange_ms!=null || a.address_attempts);
+ const details=timing.length?`<details class="muted"><summary>Время обмена</summary>${timing.map(a=>{
+  if (a.address_attempts) {
+   const addresses=a.address_attempts.map(t=>`<div>${esc(t.family)} · <span class="mono">${esc(t.ip)}</span> · ${t.already_open?'соединение было открыто':'новое соединение'}${t.cancelled?' · отменено':''}<br>Бюджет ${ms(t.timeout_ms)} · TCP ${ms(t.tcp_ms)} · ${/^(quic|h3):/.test(a.server)?'QUIC/TLS':'TLS'} ${ms(t.tls_ms)} · обмен ${ms(t.exchange_ms)}</div>`).join('');
+   return `<div>${esc(a.server)} · бюджет ${ms(a.timeout_ms)}${a.failure==="queue_timeout"?" · время ушло на очередь":""}${addresses || '<br>До подключения к IP дело не дошло'}</div>`;
+  }
+  return `<div>${esc(a.server)} · ${a.state==='error'?'':a.reused?'повторное соединение':'новое соединение'}<br>${a.socket_wait_ms!=null?`Ожидание соединения ${ms(a.socket_wait_ms)} · `: ''}Подключение ${ms(a.connect_ms)} · обмен ${ms(a.exchange_ms)}</div>`;
+ }).join('')}</details>`:'';
  const miss={missing:'нет записи',disabled:'кэш выключен',type:'только A и AAAA',expired:'истекли 60 с после TTL',ineligible:'ответ не подходит',not_timeout:'нет подтверждения общего тайм-аута',unusable:'запись нельзя использовать'}[r.stale_status];
  const label=[r.rd===false && 'Клиент запросил ответ без рекурсии (RD=0)',miss && ('Аварийный кэш — '+miss),r.normal_note==='recovery_timeout' && 'Не дождались восстановления DNS',note || (r.rcode==='SERVFAIL' && reason),r.deferred_ms>0 && ((r.waited_for_reply?'Ожидание общего ответа ':'Ожидание повтора ')+num(r.deferred_ms)+' мс'),r.queue_ms>0 && ('Очередь '+num(r.queue_ms)+' мс'),ptr].filter(Boolean).join(' · ');
  return (label?`<div class="muted">${esc(label)}</div>`:'')+details;
 }
 function queryRows(rows,compact=false){return rows.map(r=>`<tr><td class="mono">${new Date(r.time).toLocaleTimeString('ru-RU',{hour12:false})}${r.diagnostic?'<div class="muted">Проверка из панели</div>':''}</td><td><strong class="mono">${esc(r.domain)}</strong><div class="muted">${esc(r.type)}${!compact?' · '+esc(r.peer||'Локальная проверка'):''}</div></td><td>${pathBadge(r.path,r.origin)}${aiJournalNote(r)}<div class="muted mono">${esc(r.rule||r.upstream||r.exclusion||'')}</div>${r.group?`<div class="muted">${esc(groupName(r.group))}</div>`:''}</td><td class="mono">${esc((r.answers||[]).join(', ')||r.rcode)}${r.error?`<div class="error-text">${esc(r.error)}</div>`:''}</td><td class="mono">${ms(r.milliseconds)}</td><td>${ob('Разобрать','explain',`data-domain="${esc(r.domain)}" data-type="${esc(r.type)}"`,'small')}</td></tr>`).join('')}
 let journalLoading=false;
-async function journalPage(refresh=false){
+async function journalPage(mode='open'){
+ const refresh=mode==='refresh';
  if(refresh&&(journalLoading||!$('#journal-live')))return;
  const request=++journalRequest;
  journalLoading=true;
@@ -35,7 +42,7 @@ async function journalPage(refresh=false){
  if(refresh&&(logPaused||document.activeElement?.closest('#journal-filters')))return;
  if(reset)logOffset=0;
  logRecording=data.logging;
- if(refresh){updateJournal(data);return}
+ if(refresh||mode==='filter'){updateJournal(data);return}
  const toggle=(action,label,checked,hint)=>`<div class="journal-toggle">
   ${ob('<span class="switch-track" aria-hidden="true"></span>'+label,action,`role="switch" aria-checked="${checked}" aria-describedby="${action}-hint"`)}
   <button type="button" class="journal-help" aria-label="Справка — ${label}" aria-describedby="${action}-hint">?</button>
@@ -60,13 +67,28 @@ async function journalPage(refresh=false){
  }
  const input=$('#journal-filters input[name=q]');
  const clear=$('.journal-search button');
- function syncClear(){clear.hidden=!input.value&&!logSearch}
+ let searchTimer;
+ function syncClear(){clear.hidden=!input.value}
+ function scheduleSearch(){
+  syncClear();
+  clearTimeout(searchTimer);
+  ++journalRequest;
+  journalLoading=false;
+  searchTimer=setTimeout(()=>{
+   if(page==='logs'&&input.isConnected)input.form.requestSubmit();
+  },200);
+ }
  function clearSearch(){
   input.value='';
+  syncClear();
+  input.focus();
   input.form.requestSubmit();
  }
  syncClear();
- input.addEventListener('input',syncClear);
+ input.addEventListener('input',e=>{if(!e.isComposing)scheduleSearch()});
+ input.addEventListener('compositionend',scheduleSearch);
+ input.form.addEventListener('submit',()=>clearTimeout(searchTimer));
+ input.form.elements.path.addEventListener('change',()=>input.form.requestSubmit());
  clear.addEventListener('click',clearSearch);
  input.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&!e.isComposing&&!clear.hidden){e.preventDefault();clearSearch()}

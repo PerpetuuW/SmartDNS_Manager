@@ -38,7 +38,7 @@ static struct {
     uint64_t skipped,stale;
     struct { char host[256]; uint64_t at; unsigned protocol; bool private_host;
              struct evidence sample; } recent[RECENT];
-    uint64_t incidents, active_until, last_doq, prefer_dot_until, dot_first;
+    uint64_t incidents, active_until, reserve_first, dot_first;
     time_t last_incident;
 } network;
 
@@ -113,13 +113,8 @@ void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_
     }
     pthread_mutex_unlock(&health_lock);
 }
-void observe_network(const struct upstream *s,bool primary,bool private_host) {
+void observe_network(const struct upstream *s,bool private_host) {
     uint64_t now=dns_now_ms();
-    if (primary && s->protocol==DNS_DOQ && s->health.timed_out) {
-        if (network.last_doq && now-network.last_doq<=10000)
-            network.prefer_dot_until=now+15000;
-        network.last_doq=now;
-    }
     if (!s->health.failed) {
         if (network.recent[0].at) memset(network.recent,0,sizeof(network.recent));
         struct incident *e=current_incident();
@@ -350,17 +345,39 @@ void log_probe(const struct upstream *server,const char *pool,size_t index) {
             tls_failure_text(&server->health.tls_error,text,sizeof(text)));
 }
 
-/* Called under health_lock. Do not override mixed primary lists or Gateway. */
-bool prefer_tls_reserve(const struct configuration *root) {
-    if (root->gateway_mode || network.prefer_dot_until<=dns_now_ms()) return false;
+/* Caller holds health_lock. A successful primary probe restores normal order.
+ * Expire old timeouts even when periodic probes are disabled. */
+bool recent_primary_timeout(const struct upstream_health *h,time_t now) {
+    double age=difftime(now,h->last_failure);
+    return h->failed && h->timed_out && age>=0 && age<=15;
+}
+bool recent_reserve_success(const struct upstream_health *h,time_t now) {
+    double age=difftime(now,h->last_success);
+    return !h->failed && h->last_success && age>=0 && age<=60;
+}
+size_t recent_reserve(const struct configuration *root,time_t now) {
+    if (root->gateway_mode || !root->upstream_count) return 0;
+    for (size_t i=0;i<root->upstream_count;i++) {
+        const struct upstream_health *h=&root->upstreams[i].health;
+        if (!recent_primary_timeout(h,now)) return 0;
+    }
+    size_t preferred=root->prefer_fast ? root->choices[1].index : 0;
+    if (preferred>=root->fallback_count) preferred=0;
+    for (size_t k=0;k<root->fallback_count;k++) {
+        size_t i=!k ? preferred : k<=preferred ? k-1 : k;
+        const struct upstream_health *h=&root->fallbacks[i].health;
+        if (recent_reserve_success(h,now)) return i+1;
+    }
+    return 0;
+}
+
+void count_reserve_first(const struct configuration *root,const struct upstream *reserve) {
+    network.reserve_first++;
+    /* Keep the legacy telemetry field specific to its original protocol pair. */
+    if (reserve->protocol!=DNS_DOT) return;
     for (size_t i=0;i<root->upstream_count;i++)
-        if (root->upstreams[i].protocol!=DNS_DOQ) return false;
-    for (size_t i=0;i<root->fallback_count;i++)
-        if (root->fallbacks[i].protocol==DNS_DOT && !root->fallbacks[i].health.failed) {
-            network.dot_first++;
-            return true;
-        }
-    return false;
+        if (root->upstreams[i].protocol!=DNS_DOQ) return;
+    network.dot_first++;
 }
 
 void network_snapshot(struct json_object *result) {
@@ -368,7 +385,7 @@ void network_snapshot(struct json_object *result) {
     pthread_mutex_lock(&health_lock);
     unsigned stored=network.stored;
     uint64_t incidents=network.incidents, skipped=network.skipped, stale=network.stale;
-    uint64_t dot_first=network.dot_first, now=dns_now_ms();
+    uint64_t reserve_first=network.reserve_first, dot_first=network.dot_first, now=dns_now_ms();
     bool active=network.active_until>now;
     time_t last=network.last_incident;
     for (unsigned i=0;i<stored;i++) entries[i]=network.history[(network.cursor+HISTORY-i)%HISTORY];
@@ -422,6 +439,7 @@ void network_snapshot(struct json_object *result) {
         json_object_array_add(history,row);
     }
     json_object_object_add(result,"network_history",history);
+    json_number(result,"reserve_priority_queries",reserve_first);
     json_number(result,"dot_priority_queries",dot_first);
     json_object_object_add(result,"network_incident_active",json_object_new_boolean(active));
     if (last) json_timestamp(result,"last_network_incident",last);

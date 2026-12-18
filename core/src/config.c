@@ -118,6 +118,7 @@ int config_read(const char *path, struct configuration *c) {
             char *end;
             unsigned long ttl=strtoul(value,&end,10);
             if (*end || ttl>1000000) goto done;
+            /* Older installations contain min_ttl. Never extend authoritative TTLs. */
             if (!strcmp(key,"max_ttl")) c->max_ttl=(uint32_t)ttl;
         } else if (!strcmp(key,"ntp_bootstrap")) {
             if (!strcmp(value,"off")) c->ntp_count=0;

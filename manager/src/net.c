@@ -288,8 +288,19 @@ static SSL *tls_open(struct manager *m, const char *host, const char *port,
       }
     }
   *fd = -1;
-  for (struct addrinfo *a = addresses; a; a = a->ai_next) {
-    uint64_t attempt = connect_limit_ms ? dns_now_ms() + connect_limit_ms : end;
+  /* Preserve resolver preference, but try the other family after one failure. */
+  struct addrinfo *next[2] = {addresses, addresses};
+  int family[2] = {addresses->ai_family,
+                   addresses->ai_family == AF_INET6 ? AF_INET : AF_INET6};
+  for (unsigned turn = 0; next[0] || next[1]; turn ^= 1) {
+    struct addrinfo *a = next[turn];
+    while (a && a->ai_family != family[turn])
+      a = a->ai_next;
+    next[turn] = a ? a->ai_next : NULL;
+    if (!a) continue;
+    uint64_t now = dns_now_ms();
+    if (now >= end) break;
+    uint64_t attempt = connect_limit_ms ? now + connect_limit_ms : end;
     if (attempt > end)
       attempt = end;
     *fd = connect_addr(a->ai_addr, a->ai_addrlen, SOCK_STREAM, attempt, probe_error ? pinned : NULL);
@@ -770,11 +781,15 @@ int m_service(struct manager *m, const char *action) {
   return r;
 }
 J *m_check_ip(struct manager *m, const char *domain, const char *ip) {
+  return m_check_ip_until(m, domain, ip, dns_now_ms() + 5000);
+}
+J *m_check_ip_until(struct manager *m, const char *domain, const char *ip, uint64_t deadline) {
   J *r = json_object_new_object();
   m_text(r, "ip", ip);
   m_text(r, "status", "Неизвестно");
   json_timestamp(r, "time", time(NULL));
   uint64_t start = dns_now_ms();
+  if (deadline > start + 5000) deadline = start + 5000;
   m_flag(r, "tcp", false);
   m_flag(r, "tls", false);
   m_flag(r, "service", false);
@@ -782,7 +797,7 @@ J *m_check_ip(struct manager *m, const char *domain, const char *ip) {
   int fd = -1;
   bool connected = false;
   SSL *ssl = tls_open(m, domain, "443", ip, m_bool(m->config, "allow_special"),
-                      &fd, start + 5000, &connected, 2500, NULL);
+                      &fd, deadline, &connected, 2500, NULL);
   m_flag(r, "tcp", connected);
   if (!ssl) {
     m_text(r, "status",
@@ -816,8 +831,8 @@ J *m_check_ip(struct manager *m, const char *domain, const char *ip) {
                "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path,
                domain);
       int code = 0;
-      if (!io(fd, ssl, request.data, request.size, true, start + 5000) &&
-          !http_receive(fd, ssl, start + 5000, &body, NULL, &code, 8U << 20, HTTP_FULL)) {
+      if (!io(fd, ssl, request.data, request.size, true, deadline) &&
+          !http_receive(fd, ssl, deadline, &body, NULL, &code, 8U << 20, HTTP_FULL)) {
         m_num(r, "http", code);
         if (code == 204) {
           m_flag(r, "service", true);

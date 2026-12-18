@@ -123,19 +123,25 @@ async function load() {
   if (page === 'statistics') page = 'diagnostics';
   let navPage = page === 'dns' || page === 'dns-catalog' ? 'profiles' : page;
   if (!Object.hasOwn(titles, navPage)) navPage = page = 'home';
+  document.title = (page === 'dns' ? 'Состояние серверов' : page === 'dns-catalog' ? 'Каталог Smart DNS' : titles[navPage]) + ' · SmartDNS Manager';
   $('#title').textContent = titles[navPage];
   $('#subtitle').textContent = subtitles[navPage];
   $('#home-uptime').hidden = true;
   $('#section-icon use').setAttribute('href', '#i-' + sectionIcons[navPage]);
   setNav(false);
-  document
-    .querySelectorAll('nav a')
-    .forEach(
-      (a) => (
-        a.classList.toggle('active', a.hash === '#' + navPage),
-        a.setAttribute('aria-current', a.hash === '#' + navPage ? 'page' : 'false')
-      ),
-    );
+  const nav = $('#sidebar nav');
+  for (const link of nav.querySelectorAll('a')) {
+    const active = link.hash === '#' + navPage;
+    link.classList.toggle('active', active);
+    if (active && link.getAttribute('aria-current') !== 'page' && nav.scrollWidth > nav.clientWidth) {
+      const item = link.getBoundingClientRect();
+      const bounds = nav.getBoundingClientRect();
+      if (item.left < bounds.left) nav.scrollLeft += item.left - bounds.left;
+      if (item.right > bounds.right) nav.scrollLeft += item.right - bounds.right;
+    }
+    if (active) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
   const requested = page;
   try {
     const values = await Promise.all([
@@ -316,6 +322,8 @@ async function settings() {
     <section class="panel"><h2>Интерфейс</h2>
   <label class="toggle"><input id="simple-view" type="checkbox" ${document.documentElement.hasAttribute('data-simple') ? 'checked' : ''}>Упрощённое оформление</label>
   <p class="muted">Отключает анимацию, размытие и свечение в этом браузере. Удобно для удалённого рабочего стола.</p>
+  <label class="toggle"><input id="winter-view" type="checkbox" ${document.documentElement.hasAttribute('data-winter-off') ? '' : 'checked'}>Новогоднее оформление</label>
+  <p class="muted">С 20 декабря по 10 января включительно, по времени этого браузера.</p>
  <h3 class="panel-access-title">Доступ к панели</h3>${toggle('reverse_proxy', 'Разрешить доступ через обратный прокси', cfg.reverse_proxy === true)}<p class="muted">Для доступа по внешнему адресу настройте HTTPS и авторизацию на прокси. У панели собственного пароля нет.</p></section>
     ${managerUpdatePanel(cfg.manager_update)}
   </div>
@@ -379,7 +387,14 @@ document.addEventListener('click', async (e) => {
   const [a, ...parts] = b.dataset.action.split(':');
   const id = decodeURIComponent(parts.join(':'));
   try {
-    if (a === 'edit-profile') return editProfile();
+    if (a === 'edit-profile') {
+      if(page==='groups'){
+        const profile=await api('dns-profile');
+        if(!b.isConnected||page!=='groups')return;
+        dnsDraft=profile;
+      }
+      return editProfile();
+    }
     if (a === 'apply-rules') return await preview(true);
     if (['check', 'update', 'force'].includes(a)) {
       await act('update', { force: a === 'force', apply: false });

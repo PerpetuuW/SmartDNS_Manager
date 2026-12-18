@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "manager.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -107,7 +110,7 @@ int m_printf(struct buffer *b, const char *format, ...) {
   return 0;
 }
 char *m_read(const char *path, size_t limit, size_t *length) {
-  FILE *f = fopen(path, "rb");
+  FILE *f = fopen(path, "rbe");
   if (!f)
     return NULL;
   struct buffer b = {0};
@@ -145,30 +148,18 @@ static int parents(const char *path) {
     }
   return 0;
 }
-int m_write(const char *path, const void *data, size_t n) {
-  if (parents(path))
+static int atomic_open(const char *path, char tmp[4128]) {
+  if (strlen(path) >= 4096 || parents(path))
     return -1;
-  char tmp[4128];
-  if (snprintf(tmp, sizeof(tmp), "%s.new.XXXXXX", path) >= (int)sizeof(tmp))
+  if (snprintf(tmp, 4128, "%s.new.XXXXXX", path) >= (int)4128)
     return -1;
-  int fd = mkstemp(tmp);
+  int fd = mkostemp(tmp, O_CLOEXEC);
   if (fd < 0)
     return -1;
   fchmod(fd, 0600);
-  const char *p = data;
-  size_t left = n;
-  int r = 0;
-  while (left) {
-    ssize_t k = write(fd, p, left);
-    if (k < 0 && errno == EINTR)
-      continue;
-    if (k <= 0) {
-      r = -1;
-      break;
-    }
-    p += k;
-    left -= (size_t)k;
-  }
+  return fd;
+}
+static int atomic_finish(int fd, const char *tmp, const char *path, int r) {
   if (!r && fsync(fd))
     r = -1;
   if (close(fd))
@@ -183,7 +174,7 @@ int m_write(const char *path, const void *data, size_t n) {
     char *slash = strrchr(dir, '/');
     if (slash) {
       *slash = 0;
-      int d = open(*dir ? dir : "/", O_RDONLY | O_DIRECTORY);
+      int d = open(*dir ? dir : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
       if (d >= 0) {
         fsync(d);
         close(d);
@@ -192,9 +183,86 @@ int m_write(const char *path, const void *data, size_t n) {
   }
   return r;
 }
+int m_write(const char *path, const void *data, size_t n) {
+  char tmp[4128];
+  int fd = atomic_open(path, tmp);
+  if (fd < 0) return -1;
+  const char *p = data;
+  size_t left = n;
+  int r = 0;
+  while (left) {
+    ssize_t k = write(fd, p, left);
+    if (k < 0 && errno == EINTR)
+      continue;
+    if (k <= 0) {
+      r = -1;
+      break;
+    }
+    p += k;
+    left -= (size_t)k;
+  }
+  return atomic_finish(fd, tmp, path, r);
+}
 /* Persist only JSON that the same binary can read back during recovery. */
 #define MANAGER_JSON_LIMIT (32U << 20)
+/* Local rollback and backup files may contain several individually valid HOSTS blobs. */
+#define SNAPSHOT_LIMIT (128U << 20)
+static bool snapshot_path(const char *path) {
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  if (!strcmp(base, "transaction.json")) return true;
+  size_t digits = strspn(base, "0123456789");
+  return digits && !strcmp(base + digits, ".json") && base - path >= 8 &&
+         !memcmp(base - 8, "backups/", 8);
+}
+static int snapshot_bytes(FILE *file, const char *s, size_t size, size_t *left) {
+  if (size > *left || fwrite(s, 1, size, file) != size) return -1;
+  *left -= size;
+  return 0;
+}
+static int snapshot_value(FILE *file, J *v, size_t *left) {
+  if (json_object_is_type(v, json_type_object)) {
+    if (snapshot_bytes(file, "{", 1, left)) return -1;
+    bool first = true;
+    json_object_object_foreach(v, key, value) {
+      J *name = json_object_new_string(key);
+      if (!name) return -1;
+      int failed = (!first && snapshot_bytes(file, ",", 1, left)) ||
+                   snapshot_value(file, name, left);
+      json_object_put(name);
+      if (failed || snapshot_bytes(file, ":", 1, left) || snapshot_value(file, value, left))
+        return -1;
+      first = false;
+    }
+    return snapshot_bytes(file, "}", 1, left);
+  }
+  /* Base64 needs no JSON escapes. Write the existing string without another copy. */
+  if (json_object_is_type(v, json_type_string) && json_object_get_string_len(v) >= 65536) {
+    const char *text = json_object_get_string(v);
+    size_t size = (size_t)json_object_get_string_len(v);
+    if (strspn(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == size)
+      return snapshot_bytes(file, "\"", 1, left) || snapshot_bytes(file, text, size, left) ||
+             snapshot_bytes(file, "\"", 1, left);
+  }
+  size_t size = 0;
+  const char *json = json_object_to_json_string_length(v, JSON_C_TO_STRING_PLAIN, &size);
+  return json ? snapshot_bytes(file, json, size, left) : -1;
+}
+static int save_snapshot_file(const char *path, J *v) {
+  char tmp[4128];
+  int fd = atomic_open(path, tmp);
+  if (fd < 0) return -1;
+  int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  FILE *file = copy < 0 ? NULL : fdopen(copy, "w");
+  size_t left = SNAPSHOT_LIMIT;
+  int failed = !file || snapshot_value(file, v, &left);
+  if (file) {
+    if (fclose(file)) failed = 1;
+  } else if (copy >= 0) close(copy);
+  return atomic_finish(fd, tmp, path, failed ? -1 : 0);
+}
 int m_json_save(const char *p, J *v) {
+  if (snapshot_path(p)) return save_snapshot_file(p, v);
   size_t size = 0;
   const char *s = json_object_to_json_string_length(v, JSON_C_TO_STRING_PRETTY, &size);
   return s && size <= MANAGER_JSON_LIMIT ? m_write(p, s, size) : -1;
@@ -213,7 +281,51 @@ J *m_json_parse(const char *s) {
   json_tokener_free(t);
   return v;
 }
+static J *read_snapshot_file(const char *path) {
+  FILE *file = fopen(path, "rbe");
+  if (!file) return NULL;
+  struct stat st;
+  struct json_tokener *parser = NULL;
+  J *value = NULL;
+  if (fstat(fileno(file), &st) || !S_ISREG(st.st_mode) || st.st_size > SNAPSHOT_LIMIT ||
+      !(parser = json_tokener_new())) goto done;
+  json_tokener_set_flags(parser, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+  enum { BLOCK = 8192 };
+  char chunk[BLOCK + 3];
+  size_t n, total = 0;
+  while ((n = fread(chunk, 1, BLOCK, file))) {
+    /* json-c validates UTF-8 per call. Keep a split code point in one call. */
+    if (n == BLOCK && (unsigned char)chunk[n - 1] >= 0x80) {
+      size_t lead = n - 1;
+      while (lead > n - 4 && ((unsigned char)chunk[lead] & 0xc0) == 0x80) lead--;
+      unsigned byte = (unsigned char)chunk[lead];
+      unsigned width = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+      size_t have = n - lead;
+      if (width > have) n += fread(chunk + n, 1, width - have, file);
+    }
+    total += n;
+    if (total > SNAPSHOT_LIMIT || memchr(chunk, 0, n)) goto invalid;
+    if (value) {
+      for (size_t i = 0; i < n; i++)
+        if (!strchr(" \t\n\r", chunk[i])) goto invalid;
+      continue;
+    }
+    value = json_tokener_parse_ex(parser, chunk, (int)n);
+    enum json_tokener_error error = json_tokener_get_error(parser);
+    if (error == json_tokener_success && !json_object_is_type(value, json_type_object)) goto invalid;
+    if (error != json_tokener_continue && error != json_tokener_success) goto invalid;
+  }
+  if (!ferror(file) && json_object_is_type(value, json_type_object)) goto done;
+invalid:
+  json_object_put(value);
+  value = NULL;
+done:
+  if (parser) json_tokener_free(parser);
+  fclose(file);
+  return value;
+}
 J *m_json_file(const char *p) {
+  if (snapshot_path(p)) return read_snapshot_file(p);
   size_t n;
   char *s = m_read(p, MANAGER_JSON_LIMIT, &n);
   if (!s || memchr(s, 0, n)) {
@@ -582,10 +694,8 @@ char **m_keys(J *o, size_t *n) {
 static int exec_capture(const char *path, char *const argv[], char *const envp[],
                         struct buffer *out, unsigned seconds, bool merge_errors) {
   int pipefd[2];
-  if (pipe(pipefd))
+  if (pipe2(pipefd, O_CLOEXEC))
     return -1;
-  fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
-  fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
   pid_t pid = fork();
   if (pid < 0) {
     close(pipefd[0]);

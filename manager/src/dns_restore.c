@@ -57,7 +57,7 @@ J *m_recovery_endpoints(const char *target, const struct ifaddrs *addresses) {
             endpoint_add(list, endpoint);
         }
     snprintf(endpoint, sizeof(endpoint), "%s:53", host);
-    endpoint_add(list, endpoint);
+    if (lan || !addresses) endpoint_add(list, endpoint);
   }
   endpoint_add(list, "127.0.0.1:53");
   endpoint_add(list, "[::1]:53");

@@ -26,7 +26,7 @@ struct manager {
   _Atomic bool stop;
   uint64_t started;
   int lockfd;
-  bool resident;
+  bool resident, recovery_read_only;
   char error[512];
   ino_t applied_hosts_inode;
   bool applied_hosts_mode;
@@ -130,6 +130,7 @@ J *m_snapshot(struct manager *);
 int m_backup(struct manager *, J *);
 J *m_backups(struct manager *);
 int m_restore(struct manager *, J *, bool);
+enum { M_RECOVERY_UNREADABLE = -2 };
 int m_recover(struct manager *);
 void m_event(struct manager *, const char *, const char *, const char *, J *);
 J *m_ipc(struct manager *, const char *, const char *, J *);
@@ -152,6 +153,7 @@ enum probe_failure_kind { PROBE_TCP=-2, PROBE_TLS_RETRY=-3, PROBE_CERT=-4, PROBE
 int m_https_probe(struct manager *, const char *, const char *, uint64_t,
                   struct buffer *, int *, bool *, size_t);
 J *m_check_ip(struct manager *, const char *, const char *);
+J *m_check_ip_until(struct manager *, const char *, const char *, uint64_t);
 J *m_diagnose(struct manager *, const char *, const char *);
 int m_select_ips(struct manager *);
 void m_route(struct manager *, const char *, const char *, const char *,

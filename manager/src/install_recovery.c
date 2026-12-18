@@ -112,15 +112,14 @@ int verify_original_dns(struct installation *i) {
   if (addresses)
     freeifaddrs(addresses);
   const char *saved = m_str(i->owner, "recovery_endpoint");
-  if (*saved) {
+  if (*saved && m_contains(endpoints, saved) && resolver_answers(saved)) {
     json_object_put(endpoints);
-    endpoints = json_object_new_array();
-    json_object_array_add(endpoints, json_object_new_string(saved));
+    return 0;
   }
   for (size_t n = 0; n < json_object_array_length(endpoints); n++) {
     const char *endpoint =
         json_object_get_string(json_object_array_get_idx(endpoints, n));
-    if (resolver_answers(endpoint)) {
+    if (strcmp(saved, endpoint) && resolver_answers(endpoint)) {
       m_text(i->owner, "recovery_endpoint", endpoint);
       json_object_put(endpoints);
       return 0;
@@ -151,28 +150,43 @@ protect:
       "Восстановление исходного DNS не подтверждено; SmartDNS и файлы сохранены" :
       "Не удалось восстановить настройки штатного DNS; SmartDNS и файлы сохранены");
 }
+static bool owned_file_matches(struct installation *i, const char *path) {
+  struct stat st;
+  if (lstat(path, &st) || !S_ISREG(st.st_mode)) return false;
+  const char *expected = m_str(m_get(i->owner, "files"), path);
+  if (strlen(expected) != 64) return false;
+  size_t size;
+  char *data = m_read(path, 32 << 20, &size);
+  if (!data) return false;
+  char hash[65];
+  m_hash(data, size, hash);
+  free(data);
+  return !strcmp(hash, expected);
+}
+/* Only stock Keenetic commands are needed to detach a plain or home route. */
+int recover_changed_files(struct installation *i) {
+  if (i->keenetic && !m_bool(i->owner, "priority") && m_bool(i->owner, "dns_touched")) {
+    if (route_dns(i, false)) return -1;
+    return m_error(&i->m, "Маршрут SmartDNS снят. Файлы изменены и сохранены для восстановления.");
+  }
+  if (m_bool(i->owner, "dns_touched") && owned_file_matches(i, i->bin) &&
+      owned_file_matches(i, i->m.init)) {
+    if (restore_original_dns(i, true)) return -1;
+    return m_error(&i->m, "Маршрут SmartDNS снят. Изменённые файлы панели сохранены.");
+  }
+  return m_error(&i->m, "Файлы установки изменены. Восстановите службы из проверенного пакета.");
+}
 int recover_install(struct installation *i) {
   if (!owner_valid(i))
     return m_error(&i->m, "Неверный журнал прерванной установки");
   const char *paths[] = {i->bin, i->m.init, i->panel};
-  J *files = m_get(i->owner, "files");
   for (size_t n = 0; n < 3; n++) {
     struct stat st;
     if (lstat(paths[n], &st)) {
-      if (errno == ENOENT)
-        continue;
+      if (errno == ENOENT) continue;
       return -1;
     }
-    const char *wanted = m_str(files, paths[n]);
-    size_t size;
-    char *data = m_read(paths[n], 24 << 20, &size);
-    char hash[65];
-    if (data)
-      m_hash(data, size, hash);
-    bool valid = data && strlen(wanted) == 64 && !strcmp(wanted, hash);
-    free(data);
-    if (!valid)
-      return m_error(&i->m, "Файл прерванной установки изменён: %s", paths[n]);
+    if (!owned_file_matches(i, paths[n])) return recover_changed_files(i);
   }
   if (m_bool(i->owner, "dns_touched") && restore_original_dns(i, true))
     return -1;

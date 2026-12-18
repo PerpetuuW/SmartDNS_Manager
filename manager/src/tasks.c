@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "manager.h"
+#include <sys/statvfs.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +66,14 @@ int m_remote_task(struct manager *m, const char *method, const char *target,
   int fd = mkstemp(path);
   if (fd < 0)
     return m_error(m, "Не удалось подготовить операцию");
+  struct statvfs space;
+  size_t bytes = strlen(method) + strlen(target) + (body ? strlen(body) : 0) + 2;
+  if (!fstatvfs(fd, &space) && space.f_frsize &&
+      (bytes + space.f_frsize - 1) / space.f_frsize > space.f_bavail) {
+    close(fd);
+    unlink(path);
+    return m_error(m, "Недостаточно места в /tmp для операции");
+  }
   FILE *request = fdopen(fd, "w");
   if (!request) {
     close(fd);
@@ -84,7 +93,10 @@ int m_remote_task(struct manager *m, const char *method, const char *target,
                        "--dns-config", m->conf,    "--dns-init", m->init,
                        "--request",    path,       NULL};
   struct buffer output = {0};
+  pthread_mutex_unlock(&m->lock);
   int code = m_exec(executable, arguments, &output, 300);
+  pthread_mutex_lock(&m->lock);
+  m->error[0] = 0;
   unlink(path);
   char *newline = output.data ? strchr(output.data, '\n') : NULL;
   J *header = NULL;

@@ -60,6 +60,7 @@ Keenetic: ARM64, MIPS LE/BE; OpenWrt: ARM64, ARMv7, MIPS LE/BE, amd64.
 Резервные серверы DoT и DoQ (при обновлении ваш список сохраняется):
 tls://one.one.one.one
 tls://dns.google
+https://dns.google/dns-query
 quic://p0.freedns.controld.com
 quic://dns.nextdns.io
 quic://dns.comss.one

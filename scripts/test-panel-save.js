@@ -71,7 +71,7 @@ async function test() {
   for (const count of [151,150,3,0]) {
     filtered=count;
     offsets.length=0;
-    await vm.runInContext('logOffset=150; journalPage(true)',context);
+    await vm.runInContext("logOffset=150; journalPage('refresh')",context);
     assert.deepEqual(offsets,count>0 && count<=150?[150,0]:[150]);
     assert.equal(vm.runInContext('logOffset',context),count>150?150:0);
     assert.equal(context.shown,count?1:0);

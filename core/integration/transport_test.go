@@ -185,6 +185,42 @@ func testNativeEncryptedDNS(t *testing.T, host string) {
 					}
 				}()
 			}
+			if host == "127.0.0.1" {
+				for _, primary := range []string{"tls", "https", "quic", "h3"} {
+					t.Run("timeout-"+primary+"-to-"+protocol, func(t *testing.T) {
+						var socket string
+						if primary == "quic" || primary == "h3" {
+							sink, err := net.ListenPacket("udp4", "127.0.0.1:0")
+							if err != nil {
+								t.Fatal(err)
+							}
+							defer sink.Close()
+							socket = sink.LocalAddr().String()
+						} else {
+							sink, err := net.Listen("tcp4", "127.0.0.1:0")
+							if err != nil {
+								t.Fatal(err)
+							}
+							defer sink.Close()
+							socket = sink.Addr().String()
+						}
+						if primary == "https" || primary == "h3" {
+							socket += "/dns-query"
+						}
+						addr, control := testResolver(t, "192.0.2.1 local.test\n",
+							"upstream "+primary+"://"+socket+"\nfallback "+endpoint+"\nca_file "+ca+"\n")
+						for _, name := range []string{"first.test.", "second.test."} {
+							r, _, err := (&dns.Client{Timeout: 4 * time.Second}).Exchange(new(dns.Msg).SetQuestion(name, dns.TypeA), addr)
+							if err != nil || len(r.Answer) != 1 || r.Answer[0].String() != name+"\t60\tIN\tA\t203.0.113.5" {
+								t.Fatalf("%s: %v %v", name, r, err)
+							}
+						}
+						if count := readNetwork(t, control)["reserve_priority_queries"]; count != float64(1) {
+							t.Fatalf("expected second request to start at reserve, got %v", count)
+						}
+					})
+				}
+			}
 			probe, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
 			if err != nil {
 				t.Fatal(err)

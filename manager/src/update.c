@@ -68,31 +68,46 @@ static bool supported(const struct update_platform *p, const char *data) {
   return yes;
 }
 
-static bool parse_version(const char *text, unsigned output[3]) {
-  const char *p = text;
-  for (size_t i = 0; i < 3; i++) {
-    unsigned value = 0;
-    const char *start = p;
-    while (*p >= '0' && *p <= '9' && p - start < 6)
-      value = value * 10 + (unsigned)(*p++ - '0');
-    if (p == start || (p - start > 1 && *start == '0') ||
-        *p != (i == 2 ? '\0' : '.'))
-      return false;
-    output[i] = value;
-    if (i != 2)
-      p++;
-  }
+struct version {
+  unsigned base[3], test;
+};
+
+static bool version_number(const char **cursor, unsigned *out) {
+  const char *start = *cursor, *p = start;
+  unsigned n = 0;
+  while (*p >= '0' && *p <= '9' && p - start < 6)
+    n = n * 10 + (unsigned)(*p++ - '0');
+  if (p == start || (p - start > 1 && *start == '0')) return false;
+  *out = n;
+  *cursor = p;
   return true;
 }
 
+static bool parse_version(const char *p, struct version *out) {
+  for (size_t i = 0; i < 3; i++) {
+    if (!version_number(&p, &out->base[i])) return false;
+    if (i < 2 && *p++ != '.') return false;
+  }
+  out->test = 0;
+  if (!*p) return true;
+  if (strncmp(p, "-test.", 6)) return false;
+  p += 6;
+  return version_number(&p, &out->test) && out->test && !*p;
+}
+
+static bool stable_version(const char *text) {
+  struct version v;
+  return parse_version(text, &v) && !v.test;
+}
+
 static bool newer(const char *version, const char *current) {
-  unsigned candidate[3], installed[3];
-  if (!parse_version(version, candidate) || !parse_version(current, installed))
+  struct version candidate, installed;
+  if (!parse_version(version, &candidate) || !parse_version(current, &installed))
     return false;
   for (size_t i = 0; i < 3; i++)
-    if (candidate[i] != installed[i])
-      return candidate[i] > installed[i];
-  return false;
+    if (candidate.base[i] != installed.base[i])
+      return candidate.base[i] > installed.base[i];
+  return installed.test && (!candidate.test || candidate.test > installed.test);
 }
 
 /* The SD gzip extra field contains an Ed25519 signature of the SHA-256
@@ -227,9 +242,8 @@ static J *check_release(const struct update_platform *p) {
   J *release = body ? m_json_parse(body) : NULL;
   free(body);
   const char *tag = m_str(release, "tag_name");
-  unsigned parts[3];
   J *out = NULL;
-  if (*tag == 'v' && parse_version(tag + 1, parts) && !m_bool(release, "draft") &&
+  if (*tag == 'v' && stable_version(tag + 1) && !m_bool(release, "draft") &&
       !m_bool(release, "prerelease")) {
     const char *version = tag + 1;
     if (!newer(version, SMARTDNS_VERSION)) {
@@ -262,9 +276,10 @@ static void remove_work(const char *path) {
 
 static int run_update(const struct update_platform *p, const char *work,
                       const char *target) {
-  char archive[256], extracted[256], path[512], discovered[32] = "";
+  char archive[256], extracted[256], path[512], discovered[40] = "";
   const char *message;
-  bool ok = false;
+  char recovery_message[512];
+  bool keep_work = false, ok = false;
   snprintf(archive, sizeof(archive), "%s/package.tar.gz", work);
   snprintf(extracted, sizeof(extracted), "%s/package", work);
   if (*target) {
@@ -299,7 +314,7 @@ static int run_update(const struct update_platform *p, const char *work,
     goto done;
   }
   snprintf(path, sizeof(path), "%s/version.txt", extracted);
-  actual = m_read(path, 31, &size);
+  actual = m_read(path, sizeof(discovered) - 1, &size);
   if (actual && size > 1 && actual[size - 1] == '\n' && !memchr(actual, 0, size - 1))
     memcpy(discovered, actual, size - 1);
   free(actual);
@@ -330,9 +345,24 @@ static int run_update(const struct update_platform *p, const char *work,
     "Установка не прошла проверку. Предыдущая версия восстановлена." :
     "Установка не завершена. Проверьте состояние службы или повторите обновление через SSH.";
   free(output.data);
+  if (!ok) {
+    char journal[512];
+    const char *slash = strrchr(p->owner, '/');
+    snprintf(journal, sizeof(journal), "%.*s/upgrade/owner.json", (int)(slash - p->owner), p->owner);
+    if (!access(journal, F_OK)) {
+      char *recover[] = {path, "recover-upgrade", "--platform", (char *)p->name, NULL};
+      if (!m_exec(path, recover, NULL, 240))
+        message = "Установка прервана. Предыдущая версия восстановлена.";
+      else {
+        keep_work = true;
+        snprintf(recovery_message, sizeof(recovery_message), "Откат не завершён. Проверенный пакет сохранён в %s", work);
+        message = recovery_message;
+      }
+    }
+  }
 done:
   write_state(p->data, ok ? "done" : "failed", *discovered ? discovered : target, message);
-  remove_work(work);
+  if (!keep_work) remove_work(work);
   return ok ? 0 : 1;
 }
 
@@ -397,10 +427,9 @@ int m_update_main(int argc, char **argv) {
     return 2;
   const char prefix[] = "/tmp/smartdns-update.";
   const char *work = argv[3], *target = argv[4];
-  unsigned parts[3];
   if (strncmp(work, prefix, sizeof(prefix) - 1) ||
       strlen(work) != sizeof(prefix) - 1 + 6 || strchr(work + sizeof(prefix) - 1, '/') ||
-      (*target && !parse_version(target, parts)) || inherited_fd(argv[5]) < 0 ||
+      (*target && !stable_version(target)) || inherited_fd(argv[5]) < 0 ||
       !supported(&p, argv[2]))
     return 2;
   return run_update(&p, work, target);
@@ -410,7 +439,7 @@ static bool read_body(int fd, const char *prefix, size_t received, size_t length
   if (received > length || fwrite(prefix, 1, received, file) != received)
     return false;
   uint64_t deadline = dns_now_ms() + 30000;
-  while (received < length && dns_now_ms() < deadline) {
+  while (received < length && !m_manager_stopping() && dns_now_ms() < deadline) {
     char buffer[8192];
     size_t remaining = length - received;
     ssize_t n = recv(fd, buffer, remaining < sizeof(buffer) ? remaining : sizeof(buffer), 0);
@@ -684,7 +713,7 @@ void m_update_http(struct manager *m, const char *method, const char *target,
     } else if (online) {
       size_t size;
       char *text = m_read(path, sizeof(version) - 1, &size);
-      if (!text || size != length || memchr(text, 0, size) || !newer(text, SMARTDNS_VERSION))
+      if (!text || size != length || memchr(text, 0, size) || !stable_version(text) || !newer(text, SMARTDNS_VERSION))
         error = "Указана неверная или уже установленная версия.";
       else
         memcpy(version, text, size);

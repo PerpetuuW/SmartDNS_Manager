@@ -95,7 +95,7 @@ aside{overflow:hidden}aside>.brand,aside>.nav-label,aside>.side-note{flex-shrink
 
 .resource-processes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0}.resource-process{min-width:0;border:1px solid var(--line);border-radius:10px;padding:12px}.resource-process .status-row{font-size:var(--type-sub);gap:8px}.resource-process .status-row span{font-size:var(--type-sub)}.resource-process strong{font-size:var(--type-sub);white-space:nowrap}.resource-panel>progress{margin-bottom:12px}.resource-panel>.muted{margin-top:10px}.resource-panel>.status-row strong{font-size:var(--type-sub)}
 
-.service-actions button{display:flex;align-items:center;justify-content:center;gap:6px}.service-actions .svg-icon{width:14px;height:14px;flex:none}.service-actions .dns-stop{background:#9b2643;color:#fff;border-color:#b73853}.service-actions .dns-start{background:#08715f;color:#fff;border-color:#188776}.service-actions .dns-restart{background:#3156af;color:#fff;border-color:#4568c0}.service-actions button:hover{filter:brightness(1.15)}
+.service-actions button{display:flex;align-items:center;justify-content:center;gap:6px}.service-actions .svg-icon{width:18px;height:18px;flex:none}.service-actions .dns-stop{background:#9b2643;color:#fff;border-color:#b73853}.service-actions .dns-start{background:#08715f;color:#fff;border-color:#188776}.service-actions .dns-restart{background:#3156af;color:#fff;border-color:#4568c0}.service-actions button:hover{filter:brightness(1.15)}
 
 .settings-grid>.panel{display:flex;flex-direction:column}.settings-grid .status-row{margin-bottom:12px;flex-wrap:wrap}.settings-grid .settings-actions{margin-top:auto;padding-top:10px;margin-bottom:0}
 

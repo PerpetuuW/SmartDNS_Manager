@@ -14,6 +14,26 @@ extra_command() { :; }
 . "$root/init"
 run() ( set +eu; isolation "$1" )
 state() { run details | head -1; }
+# Simulate an interrupted old release and a concurrent owner of the new lock.
+active_test=$root/var/run/smartdns-dns-isolated
+mkdir "$active_test.lock"
+mkfifo "$root/hold"
+(
+ iso_detect() {
+   read -r owner rest < /proc/self/stat
+   echo "$owner" > "$root/owner"
+   read -r ignored < "$root/hold"
+ }
+ run on
+) &
+holder=$!
+for n in 1 2 3 4 5; do [ ! -s "$root/owner" ] || break; sleep 1; done
+test -s "$root/owner"
+if run sync; then exit 1; fi
+if run off; then exit 1; fi
+kill -KILL "$(cat "$root/owner")"
+wait "$holder" || :
+run sync
 ip link set lo up
 for family in 4 6; do
  ip "-$family" rule add fwmark 0xffffaaa lookup 82

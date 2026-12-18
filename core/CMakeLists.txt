@@ -1,10 +1,15 @@
 cmake_minimum_required(VERSION 3.16)
-project(smartdns_core VERSION 0.10.1 LANGUAGES C)
+set(SMARTDNS_VERSION "0.10.2")
+string(REGEX MATCH "^([0-9]+[.][0-9]+[.][0-9]+)(-test[.][1-9][0-9]*)?$" valid_version "${SMARTDNS_VERSION}")
+if(NOT valid_version)
+    message(FATAL_ERROR "Invalid SmartDNS version: ${SMARTDNS_VERSION}")
+endif()
+project(smartdns_core VERSION ${CMAKE_MATCH_1} LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 add_compile_definitions(_POSIX_C_SOURCE=200809L)
-add_compile_definitions(SMARTDNS_VERSION="${PROJECT_VERSION}")
+add_compile_definitions(SMARTDNS_VERSION="${SMARTDNS_VERSION}")
 add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/builtin_hosts.c
@@ -56,7 +61,7 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dns_ai_catalog.c
     DEPENDS ../manager/dns-ai/seed.json ../scripts/embed-certs.py)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/embed-assets.py
-            ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c ${PROJECT_VERSION}
+            ${CMAKE_CURRENT_BINARY_DIR}/panel_assets.c ${SMARTDNS_VERSION}
     DEPENDS ${MANAGER_ASSET_INPUTS} ../manager/default.json ../scripts/embed-assets.py)
 target_sources(smartdns-core PRIVATE ../manager/src/util.c ../manager/src/rules.c
     ../manager/src/net.c ../manager/src/operations.c ../manager/src/api.c
@@ -101,7 +106,7 @@ target_compile_options(test_ai_dns PRIVATE -UNDEBUG -ffunction-sections -fdata-s
 target_link_options(test_ai_dns PRIVATE -Wl,--gc-sections)
 target_link_libraries(test_ai_dns PRIVATE smartdns_transport smartdns_telemetry Threads::Threads)
 add_test(NAME ai_dns COMMAND test_ai_dns)
-foreach(test IN ITEMS manager_http source_cache dot_relay)
+foreach(test IN ITEMS manager_http source_cache dot_relay update_version)
     add_executable(test_${test} tests/test_${test}.c ../manager/src/util.c)
     target_include_directories(test_${test} PRIVATE ../manager/include)
     target_compile_options(test_${test} PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
@@ -117,3 +122,12 @@ target_link_options(test_selection PRIVATE -Wl,--gc-sections)
 target_compile_options(test_selection PRIVATE -UNDEBUG)
 target_link_libraries(test_selection PRIVATE smartdns_transport smartdns_telemetry Threads::Threads)
 add_test(NAME selection COMMAND test_selection)
+
+
+add_library(quic_random_fixture OBJECT src/quic.c src/http3.c)
+target_compile_definitions(quic_random_fixture PRIVATE RAND_bytes=fixture_rand_bytes)
+target_link_libraries(quic_random_fixture PRIVATE smartdns_transport)
+add_executable(test_quic_random tests/test_quic_random.c $<TARGET_OBJECTS:quic_random_fixture>)
+target_compile_options(test_quic_random PRIVATE -UNDEBUG)
+target_link_libraries(test_quic_random PRIVATE smartdns_transport Threads::Threads)
+add_test(NAME quic_random COMMAND test_quic_random)

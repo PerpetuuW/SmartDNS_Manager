@@ -31,7 +31,7 @@ struct quic_state {
     size_t pending;
     uint64_t started;
     unsigned connect_ms;
-    bool http_bound, stateless_reset;
+    bool http_bound, stateless_reset, random_failed;
 };
 /* Stateless resets also enter DRAINING without a CONNECTION_CLOSE code. */
 static int on_reset(ngtcp2_conn *conn,const ngtcp2_pkt_stateless_reset2 *packet,void *user) {
@@ -45,8 +45,13 @@ static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *reference) {
     return state->conn;
 }
 static void random_bytes(uint8_t *data,size_t size,const ngtcp2_rand_ctx *ctx) {
-    (void)ctx;
-    if (RAND_bytes(data,(int)size)!=1) abort();
+    struct quic_state *state=ctx->native_handle;
+    if (RAND_bytes(data,(int)size)!=1) {
+        /* The callback cannot return an error. Discard its caller's result
+         * before exposing the connection or sending a packet. */
+        memset(data,0,size);
+        state->random_failed=true;
+    }
 }
 static int connection_id(ngtcp2_conn *conn,ngtcp2_cid *cid,uint8_t *token,size_t size,void *user) {
     (void)conn; (void)user;
@@ -115,8 +120,8 @@ static int stream_reset(ngtcp2_conn *conn,int64_t id,uint64_t final_size,uint64_
     (void)conn; (void)final_size; (void)error;
     struct quic_state *state=user;
     struct stream_request *request=stream_user;
-    if (request) request->closed=true;
-    return nghttp3_conn_shutdown_stream_read(state->http,id) ? NGTCP2_ERR_CALLBACK_FAILURE : 0;
+    if (request) request->rejected=true;
+    return state->http && nghttp3_conn_shutdown_stream_read(state->http,id) ? NGTCP2_ERR_CALLBACK_FAILURE : 0;
 }
 static int handshake_completed(ngtcp2_conn *conn,void *user) {
     (void)conn;
@@ -212,10 +217,10 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     callbacks.delete_crypto_cipher_ctx=ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
     callbacks.get_path_challenge_data=ngtcp2_crypto_get_path_challenge_data_cb;
     callbacks.version_negotiation=ngtcp2_crypto_version_negotiation_cb;
+    callbacks.stream_reset=stream_reset;
     if (http) {
         callbacks.acked_stream_data_offset=stream_acked;
         callbacks.extend_max_stream_data=stream_unblocked;
-        callbacks.stream_reset=stream_reset;
     }
     ngtcp2_cid destination={0},source={0};
     destination.datalen=NGTCP2_MIN_INITIAL_DCIDLEN; source.datalen=8;
@@ -224,6 +229,7 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     ngtcp2_settings settings;
     ngtcp2_settings_default(&settings);
     settings.initial_ts=timestamp();
+    settings.rand_ctx.native_handle=state;
     callbacks.handshake_completed=handshake_completed;
     settings.handshake_timeout=2*NGTCP2_SECONDS;
     ngtcp2_transport_params params;
@@ -239,7 +245,7 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     params.max_idle_timeout=30*NGTCP2_SECONDS;
     params.active_connection_id_limit=2;
     if (ngtcp2_conn_client_new(&state->conn,&destination,&source,&path,NGTCP2_PROTO_VER_V1,
-                              &callbacks,&settings,&params,NULL,state)) goto failed;
+                              &callbacks,&settings,&params,NULL,state) || state->random_failed) goto failed;
     ngtcp2_conn_set_tls_native_handle(state->conn,state->crypto);
     if (http && http3_init(&state->http,state->conn)) goto failed;
     if (!server->short_idle) ngtcp2_conn_set_keep_alive_timeout(state->conn,10*NGTCP2_SECONDS);
@@ -250,6 +256,7 @@ failed:
     quic_close(state); return NULL;
 }
 static int write_packets(struct quic_state *state,uint64_t deadline) {
+    bool flow_blocked=false;
     for (unsigned i=0;i<64;i++) {
         ngtcp2_path_storage path;
         ngtcp2_path_storage_zero(&path);
@@ -268,7 +275,7 @@ static int write_packets(struct quic_state *state,uint64_t deadline) {
             count=(size_t)n;
             for (size_t j=0;j<count;j++) data[j]=(ngtcp2_vec){values[j].base,values[j].len};
             if (fin) flags=NGTCP2_WRITE_STREAM_FLAG_FIN;
-        } else if (!state->http && request && request->id>=0 && request->sent<request->tx_size) {
+        } else if (!state->http && !flow_blocked && request && request->id>=0 && request->sent<request->tx_size) {
             data[0]=(ngtcp2_vec){request->tx+request->sent,request->tx_size-request->sent};
             count=1;
             id=request->id; flags=NGTCP2_WRITE_STREAM_FLAG_FIN;
@@ -276,12 +283,15 @@ static int write_packets(struct quic_state *state,uint64_t deadline) {
         ngtcp2_ssize consumed=-1;
         ngtcp2_ssize size=ngtcp2_conn_writev_stream(state->conn,&path.path,&info,
             packet,sizeof(packet),&consumed,flags,id,data,count,timestamp());
-        if (state->http && size==NGTCP2_ERR_STREAM_DATA_BLOCKED) {
-            nghttp3_conn_block_stream(state->http,id);
+        if (state->random_failed) return -1;
+        if (size==NGTCP2_ERR_STREAM_DATA_BLOCKED && id>=0) {
+            if (state->http) nghttp3_conn_block_stream(state->http,id);
+            else flow_blocked=true; /* Flush control packets, then wait for peer credit. */
             continue;
         }
-        if (state->http && size==NGTCP2_ERR_STREAM_SHUT_WR) {
-            nghttp3_conn_shutdown_stream_write(state->http,id);
+        if (size==NGTCP2_ERR_STREAM_SHUT_WR && id>=0) {
+            if (state->http) nghttp3_conn_shutdown_stream_write(state->http,id);
+            else { request->rejected=true; return 0; }
             continue;
         }
         if (size<0) return -1;
@@ -314,6 +324,7 @@ static int read_packets(struct quic_state *state) {
         ngtcp2_pkt_info info={0};
         ERR_clear_error();
         int rc=ngtcp2_conn_read_pkt(state->conn,&path,&info,packet,(size_t)size,timestamp());
+        if (state->random_failed) return -1;
         if (rc==NGTCP2_ERR_DRAINING && !state->stateless_reset && ngtcp2_conn_get_handshake_completed2(state->conn)) {
             const ngtcp2_ccerr *e=ngtcp2_conn_get_ccerr2(state->conn);
             if ((e->type==NGTCP2_CCERR_TYPE_TRANSPORT && e->error_code==NGTCP2_NO_ERROR) ||
@@ -340,6 +351,7 @@ void quic_maintain(struct upstream *server) {
 int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,size_t length,
                  uint8_t *answer,size_t *answer_length,uint64_t deadline) {
     ERR_clear_error();
+    server->health.connect_ms=server->health.exchange_ms=0;
     struct quic_state *state=server->quic;
     if (state && (state->pending>=64 || ngtcp2_conn_get_expiry(state->conn)<=timestamp())) {
         if (state->pending>=64 || ngtcp2_conn_handle_expiry(state->conn,timestamp())) {
@@ -366,7 +378,7 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
     request->next=state->requests; state->requests=request;
     state->pending++; state->active=request;
     bool peer_closed=false;
-    while (!request->complete && !request->closed && dns_now_ms()<deadline && !dns_cancelled()) {
+    while (!request->complete && !request->rejected && !request->closed && dns_now_ms()<deadline && !dns_cancelled()) {
         if (state->http && !state->http_bound && ngtcp2_conn_get_streams_uni_left2(state->conn)>=3) {
             if (http3_bind(state->http,state->conn)) goto failed;
             state->http_bound=true;
@@ -395,7 +407,7 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
             int rc=read_packets(state);
             if (rc==UPSTREAM_PEER_CLOSED) {
                 peer_closed=true;
-                if (!request->complete) {
+                if (!request->complete && !request->rejected && !request->closed) {
                     if (request->status>=400) goto failed;
                     quic_close(state);
                     server->quic=NULL;
@@ -407,27 +419,34 @@ int quic_exchange(struct upstream *server,const char *ip,const uint8_t *query,si
         }
         collect_requests(state);
     }
-    if (!request->complete || request->rx_size<12+frame ||
-        (frame && dns_u16(request->rx)!=request->rx_size-frame) ||
-        (!frame && (request->status!=200 || !request->dns_content)) ||
-        dns_u16(request->rx+frame)!=0) goto failed;
+    if (!request->complete && !request->rejected && !request->closed) goto failed;
+    int result=0;
+    if (!request->complete || (!frame && request->status>=300)) {
+        result=UPSTREAM_STREAM_REJECTED;
+        *answer_length=0;
+    } else {
+        if (request->rx_size<12+frame ||
+            (frame && dns_u16(request->rx)!=request->rx_size-frame) ||
+            (!frame && (request->status!=200 || !request->dns_content)) ||
+            dns_u16(request->rx+frame)!=0) goto failed;
+        *answer_length=request->rx_size-frame;
+        memcpy(answer,request->rx+frame,*answer_length);
+        dns_put16(answer,dns_u16(query));
+    }
     if (handshaking) server->health.connect_ms=state->connect_ms;
     unsigned duration=(unsigned)(dns_now_ms()-began);
     server->health.exchange_ms=duration>server->health.connect_ms ? duration-server->health.connect_ms : 0;
-    *answer_length=request->rx_size-frame;
-    memcpy(answer,request->rx+frame,*answer_length);
-    dns_put16(answer,dns_u16(query));
     request->released=true; state->active=NULL;
-    /* A complete reply may be followed by CONNECTION_CLOSE in the same batch. */
-    if (peer_closed) {
-        quic_close(state);
-        server->quic=NULL;
-        return 0;
+    if (!peer_closed) {
+        if (!write_packets(state,deadline)) {
+            collect_requests(state);
+            return result;
+        }
     }
-    /* Flush the FIN acknowledgement before the connection becomes idle. */
-    if (write_packets(state,deadline)) goto failed;
-    collect_requests(state);
-    return 0;
+    /* A failed final ACK invalidates the connection, not the completed reply. */
+    quic_close(state);
+    server->quic=NULL;
+    return result;
 failed:
     {
         unsigned elapsed=(unsigned)(dns_now_ms()-began);
