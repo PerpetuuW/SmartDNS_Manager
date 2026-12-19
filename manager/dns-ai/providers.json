@@ -170,7 +170,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -357,7 +358,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
@@ -479,7 +481,8 @@
             "grok",
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "protocol": "dot",
@@ -488,7 +491,8 @@
           "services": [
             "openrouter"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         },
         {
           "url": "https://dns.bezmezhau.com/dns-query",
@@ -561,7 +565,8 @@
             "chatgpt",
             "grok"
           ],
-          "local_transport_ok": true
+          "local_transport_ok": true,
+          "reachability": "reachable"
         }
       ]
     },
