@@ -3,6 +3,7 @@ https://dns.dns-ai.ru/dns-query
 https://cf.dns-ai.ru/dns-query
 https://eu.geohide.ru/dns-query
 https://free.pereval.top/dns-query
+https://pereval.portbuddy.tech/dns-query
 https://dns.magicdns.ru/dns-query
 https://api.magicinfo.art/dns-query
 https://dns.magicdns.ru:8443/dns-query

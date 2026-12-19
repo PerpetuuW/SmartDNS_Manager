@@ -147,6 +147,17 @@
             "openrouter"
           ],
           "local_transport_ok": true
+        },
+        {
+          "protocol": "doh",
+          "url": "https://pereval.portbuddy.tech/dns-query",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -305,6 +316,18 @@
             "openrouter"
           ],
           "local_transport_ok": true
+        },
+        {
+          "protocol": "doq",
+          "url": "quic://lunemi.ru:853",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "gemini",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -408,6 +431,26 @@
             "grok"
           ],
           "local_transport_ok": true
+        },
+        {
+          "protocol": "doq",
+          "url": "quic://dns.bezmezhau.com:853",
+          "status": "confirmed",
+          "services": [
+            "chatgpt",
+            "grok",
+            "openrouter"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.bezmezhau.com",
+          "status": "confirmed",
+          "services": [
+            "openrouter"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
@@ -456,6 +499,16 @@
           "protocol": "doh",
           "url": "https://dns.weavevpn.com/dns-query",
           "status": "experimental",
+          "services": [
+            "chatgpt",
+            "grok"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.weavevpn.com",
+          "status": "confirmed",
           "services": [
             "chatgpt",
             "grok"

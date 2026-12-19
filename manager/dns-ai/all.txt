@@ -3,6 +3,7 @@ https://dns.dns-ai.ru/dns-query
 https://cf.dns-ai.ru/dns-query
 https://eu.geohide.ru/dns-query
 https://free.pereval.top/dns-query
+https://pereval.portbuddy.tech/dns-query
 https://dns.magicdns.ru/dns-query
 https://api.magicinfo.art/dns-query
 https://dns.magicdns.ru:8443/dns-query
@@ -32,6 +33,8 @@ h3://dns.geohide.ru/dns-query
 h3://dns.meoww.cfd/dns-query
 quic://dns.dns-ai.ru:853
 quic://dagami.best:853
+quic://lunemi.ru:853
+quic://dns.bezmezhau.com:853
 quic://dns2.xrock.cc
 tls://dns.dns-ai.ru
 tls://free.pereval.top
@@ -45,5 +48,7 @@ tls://dagami.best:853
 tls://lunemi.ru
 tls://dns.wlrus.cfd
 tls://dns.geodema.love
+tls://dns.bezmezhau.com
 tls://dns2.xrock.cc
+tls://dns.weavevpn.com
 tls://d.webshiftvpn.ru
