@@ -162,6 +162,18 @@ static uint64_t profile_deadline(struct profile_request *plan,struct configurati
         budget*2<=profile_budget(plan,server,latency,left+c->dominant_queue_ms);
     return now+budget;
 }
+/* Count completed upstream exchanges once, regardless of tracing or final reply. */
+static void count_attempt_timeout(struct configuration *c,const struct upstream *server,
+                                  int result,const uint8_t *query) {
+    if (!c->count_client_attempts || !result || result==UPSTREAM_DNS_ERROR ||
+        c->queue_timeout || !server->health.timed_out || server->health.certificate_error) return;
+    struct telemetry *t=shared_config(c)->telemetry;
+    pthread_mutex_lock(&telemetry_lock);
+    t->attempt_timeouts++;
+    if (!(query[2]&1)) t->rd0_attempt_timeouts++;
+    pthread_mutex_unlock(&telemetry_lock);
+}
+
 /* Identical DNSSEC and trace handling for the default and named profiles. */
 static int profile_attempt(struct profile_request *pending,struct configuration *c,
                            struct upstream *server,const char *url,bool named,
@@ -200,6 +212,7 @@ static int profile_attempt(struct profile_request *pending,struct configuration 
                      server->health.timed_out && !server->health.certificate_error;
     pending->queue_timeout|=c->queue_timeout;
     if (result==GROUP_DEFERRED) return -1;
+    count_attempt_timeout(c,server,result,query);
     bool unverified=false;
     if (!result && pending->packet) {
         unsigned reply=dns_u16(answer+2), code=reply&15;
@@ -680,6 +693,7 @@ int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query
         if (public_only) return_route(server);
         return result;
     }
+    count_attempt_timeout(c,server,result,query);
     if (c->attempts) {
         struct json_object *attempt = json_object_new_object();
         json_string(attempt, "server", server->url);

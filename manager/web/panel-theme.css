@@ -34,20 +34,20 @@ button,.button,select,input:not([type=checkbox]):not([type=radio]),textarea {bor
 .resource-process {border-radius:14px;background:var(--surface2)}
 .group-count {letter-spacing:-.04em}
 .group-count small {letter-spacing:normal}
-input[data-group-toggle],input[data-imported-group] {
+:is(input[data-profile-toggle],input[data-group-toggle]),input[data-imported-group] {
   appearance:none;box-sizing:border-box;width:42px;height:26px;min-height:0;
   flex:0 0 42px;margin:0;padding:0;border:1px solid var(--muted);border-radius:99px;
   background:var(--surface2);cursor:pointer;position:relative;
 }
-input[data-group-toggle]::before,input[data-imported-group]::before {
+:is(input[data-profile-toggle],input[data-group-toggle])::before,input[data-imported-group]::before {
   content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;
   border-radius:50%;background:var(--muted);
 }
-input[data-group-toggle]:checked,input[data-imported-group]:checked {background:#6956df;border-color:#6956df}
-input[data-group-toggle]:checked::before,input[data-imported-group]:checked::before {left:19px;background:white}
+:is(input[data-profile-toggle],input[data-group-toggle]):checked,input[data-imported-group]:checked {background:#6956df;border-color:#6956df}
+:is(input[data-profile-toggle],input[data-group-toggle]):checked::before,input[data-imported-group]:checked::before {left:19px;background:white}
 @media (forced-colors:active) {
-  input[data-group-toggle],input[data-imported-group] {appearance:auto}
-  input[data-group-toggle]::before,input[data-imported-group]::before {display:none}
+  :is(input[data-profile-toggle],input[data-group-toggle]),input[data-imported-group] {appearance:auto}
+  :is(input[data-profile-toggle],input[data-group-toggle])::before,input[data-imported-group]::before {display:none}
 }
 body[data-dashboard=ready] .overview-metrics {
   display:grid;grid-template-columns:1.55fr repeat(3,minmax(0,1fr));

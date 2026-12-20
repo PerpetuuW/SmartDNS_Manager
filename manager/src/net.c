@@ -20,7 +20,10 @@ static int connect_addr(const struct sockaddr *a, socklen_t n, int type,
   int fd = socket(a->sa_family, type, 0);
   if (fd < 0)
     return -1;
-  if (probe_ip) dns_mark_upstream(fd,probe_ip);
+  if (probe_ip && dns_mark_upstream(fd,probe_ip,NULL)) {
+    close(fd);
+    return -1;
+  }
   fcntl(fd, F_SETFD, FD_CLOEXEC);
   fcntl(fd, F_SETFL, O_NONBLOCK);
   if (connect(fd, a, n) && errno != EINPROGRESS) {
@@ -467,7 +470,7 @@ int m_https(struct manager *m, const char *url, const char *pinned, bool allow,
 }
 int m_https_probe(struct manager *m, const char *url, const char *ip,
                   uint64_t end, struct buffer *body, int *status,
-                  bool *challenge, size_t prefix_limit) {
+                  bool *challenge, size_t prefix_limit,const char *form) {
   struct upstream server;
   if (m_source_url(url, &server))
     return -1;
@@ -482,8 +485,12 @@ int m_https_probe(struct manager *m, const char *url, const char *ip,
   J *meta = NULL;
   int failed = m_printf(&request, "%s %s HTTP/1.1\r\nHost: %s\r\n"
                                   "User-Agent: SmartDNS-Manager/" SMARTDNS_VERSION "\r\n"
-                                  "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                        body ? "GET" : "HEAD", server.path, server.host) ||
+                                  "Accept-Encoding: identity\r\nConnection: close\r\n",
+                        form ? "POST" : body ? "GET" : "HEAD", server.path, server.host) ||
+               (form && m_printf(&request,"Content-Type: application/x-www-form-urlencoded;charset=UTF-8\r\n"
+                                           "Content-Length: %zu\r\n",strlen(form))) ||
+               m_buffer(&request,"\r\n",2) ||
+               (form && m_buffer(&request,form,strlen(form))) ||
                io(fd, ssl, request.data, request.size, true, end) ||
                http_receive(fd, ssl, end, body, challenge ? &meta : NULL, status,
                             prefix_limit ? prefix_limit : 64U << 10,
@@ -571,8 +578,9 @@ int m_ipc_raw(struct manager *m, const char *method, const char *target,
       method, target, strlen(body), body);
   uint64_t end = dns_now_ms() + 12000;
   int code = 0;
+  size_t limit=!strcmp(target,"/journal") && !strcmp(method,"GET") ? (64U << 20)-32768 : 8U << 20;
   int error = io(fd, NULL, request.data, request.size, true, end) ||
-              http_receive(fd, NULL, end, response, NULL, &code, 8U << 20, HTTP_FULL);
+              http_receive(fd, NULL, end, response, NULL, &code, limit, HTTP_FULL);
   close(fd);
   free(request.data);
   if (error || code != 200 || !response->data) {

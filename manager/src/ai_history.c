@@ -100,6 +100,7 @@ uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
   if (dns_ai_services(profile) & DNS_AI_GEMINI) {
     static const char *const quality[] = {"unknown", "poor", "good"};
     m_text(row, "gemini_aaaa", quality[gemini_quality(probe)]);
+    if (*probe->gemini_region) m_text(row,"gemini_region",probe->gemini_region);
   }
   m_flag(row, "encrypted_dns_ok", probe->dns_ok != 0);
   m_flag(row, "service_tls_ok", probe->https_tls_ok || probe->tls_ok);
@@ -195,6 +196,8 @@ static int64_t proof_until(J *proof, unsigned profile, time_t now) {
   if (m_int(proof,"first_exchange_ms")>AI_EXCHANGE_MS ||
       !fresh_probe(proof, now) || !m_bool(proof, "encrypted_dns_ok") ||
       !m_bool(proof, "service_tls_ok") || m_int(proof, "until") > now) return 0;
+  if ((dns_ai_services(profile)&DNS_AI_GEMINI) &&
+      !gemini_region_supported(m_str(proof,"gemini_region"))) return 0;
   for (unsigned i=0; i<DNS_AI_SERVICE_COUNT; i++) {
     if (!(dns_ai_services(profile) & (1U<<i))) continue;
     const char *status=m_str(m_get(proof,"services"),ai_service_id(i));

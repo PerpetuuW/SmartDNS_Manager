@@ -179,7 +179,7 @@ async function saveDnsSubscriptions(next){
  dnsCatalogSubscription=null;await refreshCatalogPanel();
 }
 async function catalogPage(){
- const p=await api('dns-profile');
+ const p=await pageRead('dns-profile');
  if(page!=='dns-catalog')return;
  dnsDraft=p;
  $('#content').innerHTML=profileTabs()+dnsCatalogPanel();
@@ -237,7 +237,7 @@ function editProfile(){
 }
 async function dnsPage(){
  const hash=location.hash;
- const [p,live]=await Promise.all([api('dns-profile'),api('upstreams').catch(e=>({error:e.message}))]);
+ const [p,live]=await Promise.all([pageRead('dns-profile'),pageRead('upstreams').catch(e=>({error:e.message}))]);
  if(page!=='dns'||location.hash!==hash)return;
  dnsDraft=p;
  $('#content').innerHTML=profileTabs()+`<section class="panel"><div class="panel-head"><h2>Состояние серверов</h2>

@@ -142,6 +142,8 @@ J *m_snapshot(struct manager *m) {
   J *config = m_json_file(path);
   if (!config)
     config = m_copy(m->config);
+  if (!config) return NULL;
+  m_journal_preferences(config,m->config);
   m_path(m, path, "active-sources.json");
   J *sources = m_json_file(path);
   if (!sources)
@@ -412,8 +414,11 @@ static int restore_files(struct manager *m, J *snapshot, bool settings) {
   free(engine);
   if (restart ? (m_service(m, "restart") || m_verify(m, NULL)) : m_reload(m))
     return -1;
+  if (save_named(m, "active-config.json", cfg) ||
+      save_named(m, "active-sources.json", m_get(snapshot, "sources"))) return -1;
   if (settings) {
     J *preference = json_object_new_object();
+    m_num(preference,"capacity",m_get(cfg,"query_log_capacity") ? m_int(cfg,"query_log_capacity") : DNS_JOURNAL_CAPACITY);
     m_flag(preference, "enabled", m_bool(cfg, "query_log_enabled"));
     J *answer = m_ipc(m, "POST", "/journal", preference);
     json_object_put(preference);
@@ -421,11 +426,7 @@ static int restore_files(struct manager *m, J *snapshot, bool settings) {
       return -1;
     json_object_put(answer);
   }
-  return save_named(m, "active-config.json", cfg) ||
-                 save_named(m, "active-sources.json",
-                            m_get(snapshot, "sources"))
-             ? -1
-             : 0;
+  return 0;
 invalid:
   free(hosts);
   free(engine);
@@ -499,6 +500,23 @@ int m_recover(struct manager *m) {
   m_pack_state(m);
   return r;
 }
+/* A metadata-only edit can leave the generated HOSTS byte-for-byte identical. */
+bool m_rule_config_changed(J *active,J *desired,bool copy_changes) {
+  const char *fields[] = {"groups", "dns_profiles", "rule_groups", "hosts_enabled",
+                          "manual", "disabled", "exclusions", "selected", "pinned",
+                          "disabled_imported_groups"};
+  bool changed=false;
+  for (size_t i=0;i<sizeof(fields)/sizeof(*fields);i++) {
+    const char *key=fields[i];
+    J *value=m_get(desired,key);
+    if (json_object_equal(m_get(active,key),value)) continue;
+    changed=true;
+    if (!copy_changes) break;
+    if (value) m_add(active,key,json_object_get(value));
+    else json_object_object_del(active,key);
+  }
+  return changed;
+}
 int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
   if (confirmed && *confirmed && strcmp(confirmed, p->hash))
     return m_error(m, "Снимок изменился. Проверьте изменения ещё раз");
@@ -522,17 +540,7 @@ int m_apply(struct manager *m, struct preview *p, const char *confirmed) {
     bool changed = !active;
     if (!active) active = m_copy(m->config);
     if (!active) return m_error(m, "Не хватает памяти для снимка групп");
-    const char *fields[] = {"groups", "dns_profiles", "rule_groups", "hosts_enabled",
-                            "manual", "disabled", "exclusions", "selected", "pinned",
-                            "disabled_imported_groups"};
-    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
-      const char *key = fields[i];
-      J *value = m_get(m->config, key);
-      if (json_object_equal(m_get(active, key), value)) continue;
-      if (value) m_add(active, key, json_object_get(value));
-      else json_object_object_del(active, key);
-      changed = true;
-    }
+    if (!changed) changed=m_rule_config_changed(active,m->config,true);
     int result = changed ? save_named(m, "active-config.json", active) : 0;
     json_object_put(active);
     if (result) return -1;

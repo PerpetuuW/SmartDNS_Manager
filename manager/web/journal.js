@@ -45,8 +45,7 @@ async function journalPage(mode='open'){
  if(refresh||mode==='filter'){updateJournal(data);return}
  const toggle=(action,label,checked,hint)=>`<div class="journal-toggle">
   ${ob('<span class="switch-track" aria-hidden="true"></span>'+label,action,`role="switch" aria-checked="${checked}" aria-describedby="${action}-hint"`)}
-  <button type="button" class="journal-help" aria-label="Справка — ${label}" aria-describedby="${action}-hint">?</button>
-  <span class="journal-tip" role="tooltip" id="${action}-hint">${esc(hint)}</span>
+  ${helpTip(action+"-hint",label,hint)}
  </div>`;
  $('#content').innerHTML=`<section class="panel journal-panel">
  <div class="journal-toolbar">
@@ -55,16 +54,30 @@ async function journalPage(mode='open'){
    ${ob('←','log-prev','aria-label="Предыдущая страница"')}${ob('→','log-next','aria-label="Следующая страница"')}
   </div>
   ${toggle('pause-log','Автообновление',!logPaused,'Обновлять журнал каждые 5 секунд. Пауза не останавливает запись.')}
-  ${toggle('toggle-log','Запись',!!data.logging,`В памяти хранятся последние ${data.capacity} записи. При перезапуске DNS журнал очищается. Видны только запросы, дошедшие до SmartDNS. Если их пересылает роутер, отправителем может быть он сам.`)}
+  ${toggle('toggle-log','Запись',!!data.logging,`Запросы хранятся в оперативной памяти. При перезапуске DNS журнал очищается. Видны только запросы, дошедшие до SmartDNS. Если их пересылает роутер, отправителем может быть он сам.`)}
+  <label class="journal-capacity">Лимит записей<select id="journal-capacity">${[1024,2048,4096].map(n=>`<option value="${n}">${n}</option>`).join('')}</select></label>
   <div class="journal-files">${link('Скачать журнал','journal')}${ob('Очистить журнал','clear-log','','danger')}</div>
  </div>
  <form id="journal-filters" class="filters"><div class="journal-search"><input name="q" aria-label="Поиск в журнале" placeholder="Домен, маска, отправитель, IP или CNAME…" value="${esc(logSearch)}"><button type="button" aria-label="Очистить поиск" title="Очистить поиск (Esc)">×</button></div><select name="path" aria-label="Способ обработки"><option value="">Все способы обработки</option>${Object.entries(pathNames).map(([k,v])=>`<option value="${k}" ${logPath===k?'selected':''}>${v}</option>`).join('')}</select><button>Найти</button></form>
  <div id="journal-live"></div></section>`;
- for(const help of document.querySelectorAll('.journal-help')){
-  help.onclick=()=>help.focus();
-  help.onmouseleave=()=>help.classList.remove('dismissed');
-  help.onkeydown=e=>{if(e.key==='Escape'){help.classList.add('dismissed');help.blur()}};
- }
+ bindHelpTips($('#content'));
+ const capacity=$('#journal-capacity');
+ capacity.onchange=async()=>{
+  const size=Number(capacity.value);
+  if(size<Number(capacity.dataset.retained)&&!confirm('Оставить последние '+size+' записей и удалить более старые?')){
+   capacity.value=capacity.dataset.current;
+   return;
+  }
+  capacity.disabled=true;
+  try{
+   await api('journal',{method:'POST',body:JSON.stringify({capacity:size})});
+   cfg.query_log_capacity=size;
+   if(page==='logs')await journalPage();
+  }catch(err){
+   capacity.value=capacity.dataset.current;
+   observeError(err.message);
+  }finally{capacity.disabled=false}
+ };
  const input=$('#journal-filters input[name=q]');
  const clear=$('.journal-search button');
  let searchTimer;
@@ -96,6 +109,12 @@ async function journalPage(mode='open'){
  updateJournal(data);
 }
 function updateJournal(data){const el=$('#journal-live');if(!el)return;
+ const capacity=$('#journal-capacity');
+ if(capacity&&!capacity.disabled){
+  capacity.dataset.current=String(data.capacity);
+  capacity.dataset.retained=String(data.retained);
+  capacity.value=capacity.dataset.current;
+ }
  const recording=document.querySelector('[data-observe="toggle-log"]');
  if(recording)recording.setAttribute('aria-checked',String(!!data.logging));
  const rows=data.rows||[],template=document.createElement('template');

@@ -67,7 +67,10 @@ static inline unsigned upstream_idle_ms(const struct upstream *s, bool extra_slo
 #define SDM_ISOLATION_V4 SDM_ISOLATION_ACTIVE ".4"
 #define SDM_ISOLATION_V6 SDM_ISOLATION_ACTIVE ".6"
 unsigned dns_isolation_mark(bool v6);
-unsigned dns_mark_upstream(int fd, const char *ip);
+int dns_mark_upstream(int fd, const char *ip, unsigned *applied_mark);
+bool dns_answer_addresses(const uint8_t *wire,size_t size,
+                          char found[16][INET6_ADDRSTRLEN],size_t *count,uint32_t *ttl,
+                          bool public_only);
 struct pool_choice {
     size_t index;
     uint64_t switched_ms;

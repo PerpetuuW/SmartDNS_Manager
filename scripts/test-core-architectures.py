@@ -35,6 +35,10 @@ def test_architecture(arch, harness, log_dir):
             wrapper.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
             wrapper.chmod(0o755)
             env = dict(os.environ, SMARTDNS_C11_BINARY=str(wrapper))
+            if emulator:
+                env['SDM_TEST_QEMU_USER_MODE'] = '1'
+            else:
+                env.pop('SDM_TEST_QEMU_USER_MODE', None)
             subprocess.run([harness, "-test.v"], env=env, stdout=output,
                            stderr=subprocess.STDOUT, timeout=240, check=True)
 

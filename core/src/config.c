@@ -189,6 +189,9 @@ int config_read(const char *path, struct configuration *c) {
             struct json_object *enabled=NULL;
             if (saved && json_object_object_get_ex(saved,"query_log_enabled",&enabled) &&
                 json_object_is_type(enabled,json_type_boolean)) c->telemetry->logging=json_object_get_boolean(enabled);
+            struct json_object *capacity=json_object_object_get(saved,"query_log_capacity");
+            if (json_object_is_type(capacity,json_type_int) && json_object_get_int64(capacity)==8192) telemetry_resize(c->telemetry,4096);
+            else if (telemetry_valid_capacity(capacity)) telemetry_resize(c->telemetry,json_object_get_int(capacity));
             if (saved) json_object_put(saved);
         }
     }

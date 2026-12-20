@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <locale.h>
+uint64_t clock_us(clockid_t clock);
 
 struct named_pool {
     size_t index[64],count;
@@ -79,6 +80,7 @@ struct configuration {
     struct telemetry *telemetry; /* Owned by the root configuration. */
     const char *ai_note;
     const char *ptr_cache;
+    bool count_client_attempts;
     bool ai_request,ai_attempted,attempt_timeout,attempt_short;
     uint64_t dominant_queue_ms; /* Ready-queue wait, when it consumed most of this route's deadline. */
     bool queue_short,queue_timeout;
@@ -89,6 +91,7 @@ struct configuration {
     char ntp[32][DNS_MAX_NAME];
     size_t ntp_count;
     struct json_object *attempts;
+    bool shared_reply;
     const char *last_origin;
     uint64_t request_deadline;
     char upstream_copy[2048];
@@ -157,6 +160,7 @@ struct dns_job {
     bool tcp,probe,share_ptr;
     unsigned pool,tcp_queries,ai_profile;
     size_t index,size;
+    uint64_t received_us,prequeue_us,socket_us;
     uint64_t group_revision,tcp_deadline,started,resume_at,queued_at,queue_ms,deferred_ms;
     uint8_t *query;
     struct sockaddr_storage peer;
@@ -177,7 +181,8 @@ struct worker_pool {
     unsigned active_normal,active_ptr,active_ai,normal_limit;
     unsigned live,peak,expansions,max_ready,resource_limit;
     uint64_t wait_total,dispatched,max_wait,rejected,next_check,shrink_at,resource_at;
-    uint64_t cpu_ticks,idle_ticks;
+    uint64_t received[2],timestamped[2];
+    uint64_t cpu_ticks,idle_ticks,last_growth_us,max_growth_us,max_prequeue_us,max_socket_us,prequeue_samples;
     bool reserve_ai;
     struct configuration *seed;
     struct dns_worker *workers;
@@ -204,7 +209,7 @@ struct tcp_peer {
 };
 struct tcp_input {
     struct tcp_peer peer;
-    uint64_t expires,started;
+    uint64_t expires,started,received_us,socket_us;
     size_t size,used;
     uint8_t header[2],*data;
     bool writing;
@@ -273,7 +278,8 @@ static inline bool shared_dot(const struct configuration *c,const struct upstrea
 }
 void take_reserve_dot(struct upstream *server);
 void park_reserve_dot(struct upstream *server);
-void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_t deferred);
+void network_pool_growth(uint64_t at,uint64_t elapsed_us);
+void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_t deferred,uint64_t started,const struct dns_job *job);
 void plan_named(struct configuration *root,const char *id,bool ptr,bool single,struct named_plan *plan);
 int named_exchange(struct named_plan *plan,struct configuration *c,uint8_t *query,
                           size_t size,uint8_t *answer,size_t *length,uint64_t *resume_at);

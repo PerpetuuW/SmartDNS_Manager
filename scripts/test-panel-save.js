@@ -12,6 +12,8 @@ const context = vm.createContext({
     addEventListener(type, cb) { (events[type] ||= []).push(cb); },
   },
   window: el, setInterval() {}, clearTimeout() {}, setTimeout() {}, confirm: () => true,
+  ResizeObserver: class {},
+  AbortController,
   FormData: class { constructor(f) { return Object.entries(f.values || {}); } },
   fetch: async (url, opts) => {
     assert.equal(url, '/api/config');
@@ -19,13 +21,17 @@ const context = vm.createContext({
     return {ok: false, json: async () => ({error:'rejected'})};
   },
 });
-for (const name of ['app','observe','journal','diagnostics']) {
+for (const name of ['app','observe','journal','diagnostics','dashboard']) {
   const src = fs.readFileSync(__dirname + '/../manager/web/' + name + '.js', 'utf8');
   vm.runInContext(src.replace(/^load\(\);$/m, ''), context);
 }
 const original = {groups:[{id:'one'}],rule_groups:{'example.org':'one'},sources:[{id:'one'}],
   manual:{'example.org':['1.1.1.1']},selected:{},pinned:{},exclusions:[],disabled:[]};
 async function test() {
+  const cacheCard=vm.runInContext("status={}; statCards({total:100,paths:{cache:48},ready_cache:19,shared_replies:35,cache_entries:214})",context);
+  assert.match(cacheCard,/Ответов из кэша<\/div><div class="value">48%/);
+  assert.match(cacheCard,/48 \(19 сразу\) · 35 общих всего · 214 записей/);
+  assert.match(vm.runInContext("statCards({total:0,paths:{cache:0},ready_cache:0})",context),/Ответов из кэша<\/div><div class="value">—/);
   const timing=vm.runInContext("aiJournalNote({queue_ms:7,deferred_ms:50,attempts:[{server:'tls://resolver.test',reused:true,exchange_ms:38,connect_ms:0,socket_wait_ms:0}]})",context);
   for (const part of ['Очередь','Ожидание повтора','resolver.test','повторное соединение','38']) assert.ok(timing.includes(part),part);
   const history=vm.runInContext("diagnosticStatistics({total:1,retained:0,network_incidents:1,network_history:[{at:'2026-12-15T20:25:00Z',hosts:['resolver.test'],reason:'mixed_timeout',skipped:5,stale:3,duration_ms:400,active_probes:2,oldest_probe_ms:375}]})",context);

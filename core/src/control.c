@@ -35,6 +35,22 @@ int control_listen(const char *config, char path[108]) {
     }
     return fd;
 }
+/* Control requests are serialized by the core IPC loop. */
+static struct { uint64_t count,wait_us,hold_us; } journal_locks[3];
+
+static struct journal_view *pin_journal(struct telemetry *t,int kind,size_t offset,size_t limit) {
+    uint64_t before=clock_us(CLOCK_MONOTONIC);
+    pthread_mutex_lock(&telemetry_lock);
+    uint64_t acquired=clock_us(CLOCK_MONOTONIC);
+    struct journal_view *v=telemetry_pin(t,offset,limit);
+    uint64_t held=clock_us(CLOCK_MONOTONIC)-acquired;
+    pthread_mutex_unlock(&telemetry_lock);
+    journal_locks[kind].count++;
+    if (held>journal_locks[kind].hold_us) journal_locks[kind].hold_us=held;
+    if (acquired-before>journal_locks[kind].wait_us) journal_locks[kind].wait_us=acquired-before;
+    return v;
+}
+
 static size_t query_parameter(const char *url,const char *name,char *out,size_t capacity) {
     const char *start=strchr(url,'?');
     out[0]=0;
@@ -227,10 +243,10 @@ static void handle_control(struct worker_pool *pool,int listener,struct configur
         json_string(result,"state",state);
         json_object_object_add(result,"stock_allowed",json_object_new_boolean(!c->gateway_mode || c->gateway_fallback));
     } else if (journal_export) {
-        pthread_mutex_lock(&telemetry_lock);
-        journal_body=telemetry_journal_export(c->telemetry);
-        pthread_mutex_unlock(&telemetry_lock);
-    } else if (!strcmp(method,"GET") && (!strncmp(target,"/runtime?",9) || !strcmp(target,"/runtime") ||
+        struct journal_view *v=pin_journal(c->telemetry,2,0,SIZE_MAX);
+        if (v) journal_body=telemetry_export_view(v);
+        telemetry_unpin(v);
+    } else if (!strcmp(method,"GET") && (!strncmp(target,"/journal-page?",14) || !strncmp(target,"/runtime?",9) || !strcmp(target,"/runtime") ||
                                  !strncmp(target,"/snapshot?",10) || !strcmp(target,"/snapshot"))) {
         char limit[16],offset_text[16],search[256],path[64],summary[8];
         query_parameter(target,"limit",limit,sizeof(limit));
@@ -242,22 +258,40 @@ static void handle_control(struct worker_pool *pool,int listener,struct configur
         if (count<=0 || count>100) count=50;
         if (!strcmp(summary,"1")) count=0;
         int skip=atoi(offset_text); if (skip<0) skip=0;
-        pthread_mutex_lock(&telemetry_lock);
-        result=telemetry_snapshot(c->telemetry,count,skip,search,path);
-        pthread_mutex_unlock(&telemetry_lock);
-        json_string(result,"profile",c->gateway_mode ? "gateway" : "normal");
-        json_object_object_add(result,"gateway_local",json_object_new_boolean(c->gateway_local));
-        json_object_object_add(result,"gateway_fallback",json_object_new_boolean(c->gateway_fallback));
-        json_timestamp(result,"now",time(NULL));
-        struct json_object *resources=process_resources();
-        json_number(result,"rss_kib",json_object_get_int64(json_object_object_get(resources,"rss_kib")));
-        json_object_object_add(result,"dns_resources",resources);
-        pthread_mutex_lock(&cache_lock);
-        json_number(result,"cache_entries",c->cache.used);
-        pthread_mutex_unlock(&cache_lock);
-        pool_snapshot(pool,result);
-        network_snapshot(result);
-        add_upstreams(result,c);
+        if (!strncmp(target,"/journal-page?",14)) {
+            bool filtered=*search || *path;
+            struct journal_view *v=pin_journal(c->telemetry,filtered ? 1 : 0,
+                                               filtered ? 0 : (size_t)skip,filtered ? SIZE_MAX : (size_t)count);
+            if (v) journal_body=telemetry_journal_page(v,count,skip,search,path);
+            telemetry_unpin(v);
+        } else {
+            pthread_mutex_lock(&telemetry_lock);
+            result=telemetry_snapshot(c->telemetry,count,skip,search,path);
+            pthread_mutex_unlock(&telemetry_lock);
+            json_string(result,"profile",c->gateway_mode ? "gateway" : "normal");
+            json_object_object_add(result,"gateway_local",json_object_new_boolean(c->gateway_local));
+            json_object_object_add(result,"gateway_fallback",json_object_new_boolean(c->gateway_fallback));
+            json_timestamp(result,"now",time(NULL));
+            struct json_object *resources=process_resources();
+            json_number(result,"rss_kib",json_object_get_int64(json_object_object_get(resources,"rss_kib")));
+            json_object_object_add(result,"dns_resources",resources);
+            pthread_mutex_lock(&cache_lock);
+            json_number(result,"cache_entries",c->cache.used);
+            pthread_mutex_unlock(&cache_lock);
+            J *locks=json_object_new_object();
+            const char *names[]={"page","search","export"};
+            for (int i=0;i<3;i++) {
+                J *row=json_object_new_object();
+                json_number(row,"count",journal_locks[i].count);
+                json_number(row,"max_wait_us",journal_locks[i].wait_us);
+                json_number(row,"max_hold_us",journal_locks[i].hold_us);
+                json_object_object_add(locks,names[i],row);
+            }
+            json_object_object_add(result,"journal_locks",locks);
+            pool_snapshot(pool,result);
+            network_snapshot(result);
+            add_upstreams(result,c);
+        }
     } else if (!strcmp(method,"GET") && !strcmp(target,"/upstreams")) {
         result=json_object_new_object();
         add_upstreams(result,c);
@@ -408,11 +442,13 @@ static void handle_control(struct worker_pool *pool,int listener,struct configur
         pthread_mutex_lock(&telemetry_lock);
         if (!payload || !json_object_is_type(payload,json_type_object)) status=400;
         else {
-            struct json_object *enabled=NULL;
-            if (json_object_object_get_ex(payload,"enabled",&enabled)) {
-                if (!json_object_is_type(enabled,json_type_boolean)) status=400;
-                else c->telemetry->logging=json_object_get_boolean(enabled);
-            }
+            struct json_object *enabled=NULL,*capacity=NULL;
+            bool set_enabled=json_object_object_get_ex(payload,"enabled",&enabled);
+            bool resize=json_object_object_get_ex(payload,"capacity",&capacity);
+            if ((set_enabled && !json_object_is_type(enabled,json_type_boolean)) ||
+                (resize && !telemetry_valid_capacity(capacity))) status=400;
+            else if (resize && !telemetry_resize(c->telemetry,json_object_get_int(capacity))) status=500;
+            else if (set_enabled) c->telemetry->logging=json_object_get_boolean(enabled);
             if (status==200 && json_object_get_boolean(json_object_object_get(payload,"clear")))
                 telemetry_clear(c->telemetry);
         }

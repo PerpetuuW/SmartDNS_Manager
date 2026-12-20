@@ -46,6 +46,13 @@ int m_interval_minutes(J *settings) {
     return 0;
   }
 }
+/* Live preferences are owned by /api/journal, not by an unrelated draft. */
+void m_journal_preferences(J *to, J *from) {
+  m_num(to,"query_log_capacity",m_get(from,"query_log_capacity") ?
+        m_int(from,"query_log_capacity") : DNS_JOURNAL_CAPACITY);
+  m_flag(to,"query_log_enabled",m_bool(from,"query_log_enabled"));
+}
+
 J *m_named_profile(J *config, const char *id) {
   J *profiles = m_get(config, "dns_profiles");
   if (!*id || !json_object_is_type(profiles, json_type_array)) return NULL;
@@ -64,6 +71,8 @@ static int validate_profiles(struct manager *m, J *profiles) {
     J *p = json_object_array_get_idx(profiles, i);
     const char *name = m_str(p, "name"), *id = m_str(p, "id");
     const char *mode = m_str(p, "server_selection");
+    if (m_get(p,"enabled") && !json_object_is_type(m_get(p,"enabled"),json_type_boolean))
+      return m_error(m, "Проверьте переключатель DNS-профиля");
     if (!m_id(id) || !*name || strlen(name) > 256 || !name[strspn(name, " \r\n\t")] ||
         (strcmp(mode,"ordered") && strcmp(mode,"fastest")))
       return m_error(m, "Проверьте название и способ выбора сервера DNS-профиля");
@@ -117,6 +126,12 @@ int m_validate(struct manager *m, J *c) {
     return m_error(m, "Неподдерживаемый формат настроек");
   if (m_get(c, "manager_update") && !m_valid_schedule(m_get(c, "manager_update")))
     return m_error(m, "Некорректное расписание обновления менеджера");
+  J *legacy=m_get(c,"query_log_capacity");
+  if (json_object_is_type(legacy,json_type_int) && json_object_get_int64(legacy)==8192)
+    m_num(c,"query_log_capacity",4096);
+  J *capacity=NULL;
+  if (json_object_object_get_ex(c,"query_log_capacity",&capacity) && !telemetry_valid_capacity(capacity))
+    return m_error(m,"Допустимая ёмкость журнала: 1024, 2048 или 4096 записи");
   const char *integer_fields[] = {"schema", "keep_backups",
                                   "diagnostic_retries",
                                   "diagnostic_interval_seconds"};
@@ -630,6 +645,7 @@ static int append_profiles(struct manager *m, struct preview *p, J *groups) {
     if (!*ref || !m_bool(g,"enabled") || !m_get(assigned_groups,id)) continue;
     J *profile=m_named_profile(m->config,ref);
     if (!profile) { profile_error=-1; break; }
+    if (m_get(profile,"enabled") && !m_bool(profile,"enabled")) continue;
     profile_error=m_printf(&p->hosts,"# smartdns-group-profile %s %s\n",id,ref);
     if (profile_error || m_get(emitted,ref)) continue;
     m_flag(emitted,ref,true);
@@ -928,6 +944,8 @@ static int build_rules(struct manager *m, struct preview *p, bool listing) {
   }
   J *old =
       m_parse_hosts(m, old_data ? old_data : "", old_size, true, NULL, NULL);
+  char old_hash[65]="";
+  if (old_data) m_hash(old_data,old_size,old_hash);
   free(old_data);
   if (!old)
     goto done;
@@ -940,6 +958,7 @@ static int build_rules(struct manager *m, struct preview *p, bool listing) {
   p->diff = m_compare(old, p->entries);
   json_object_put(old);
   if (!p->diff) goto buffer_error;
+  m_flag(p->diff,"pending_rules",strcmp(old_hash,p->hash)!=0);
   m_flag(p->diff, "hosts_enabled", !local_disabled);
   result = 0;
   goto done;

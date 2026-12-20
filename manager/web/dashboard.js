@@ -27,6 +27,12 @@ function fitActivityCharts(data){
 function activityChart(data,minutes=chartMinutes){
  return `<div class="chart-legend"><span class="cyan">● Все запросы</span><span class="violet">● Кэш</span><span class="green">● HOSTS</span><span class="error-text">● Ошибки</span></div><div class="chart-canvas" data-minutes="${minutes}"><svg class="activity-chart" viewBox="0 0 800 230" role="img" aria-label="Реальные DNS-запросы по минутам"></svg></div><p class="chart-caption muted">${data.total?'Показаны запросы, дошедшие до нашего движка.':'Запросов пока нет. График заполнится по мере работы DNS.'} Системный кэш роутера здесь не учитывается.</p>`
 }
+// Positions are decorative points on the land silhouette, in percent of the map.
+const worldMapPoints=[[78.61,23],[33.61,52.67],[15.83,30],[85.69,72.33],[52.5,15.67],[49.72,51.33],
+ [56.53,19.67],[36.81,11.67],[91.25,80.67],[81.81,37],[87.92,13.33],[19.03,27.67],
+ [27.08,4],[93.33,14],[76.11,36],[86.94,59.33],[58.61,72],[57.92,62],[64.72,17.67],
+ [34.58,65.67],[72.22,28],[65.42,40.67]]
+ .map(([x,y],i)=>`<i style="--x:${x}%;--y:${y}%;--period:${(3.1+(i*37%47)/10).toFixed(1)}s;--delay:-${(i*19%67)/10}s"></i>`).join('');
 function statCards(data){const count=data.paths||{},minute=Math.floor(new Date(data.now).getTime()/60000),current=(data.buckets||[]).find(b=>b.minute===minute)?.total||0;
  const errors=data.error_counts;
  const errorSummary=errors?`<span class="error-counts">
@@ -34,8 +40,10 @@ function statCards(data){const count=data.paths||{},minute=Math.floor(new Date(d
   <span>DNS ${num(errors.other)}</span>
   <span>DNS-AI ${num(errors.dns_ai)}</span>
  </span>`:'SERVFAIL, REFUSED и FORMERR';
- const cards=[['В текущую минуту',num(current),'Запросов к DNS-движку','activity','cyan'],['Всего запросов',num(data.total),'С запуска DNS-процесса','globe','blue'],['Ответов из кэша',data.total?msNumber(100*(count.cache||0)/data.total)+'%':'—',num(count.cache)+' ответов · '+num(data.cache_entries)+' записей','database','violet'],['Средний ответ',data.total?ms(data.mean_ms):'—','HOSTS, кэш и внешние DNS','activity','green'],['Ошибки DNS',num(data.errors),errorSummary,'shield','rose'],['Локальные правила',num(status.domains),num(status.wildcards)+' масок · '+num(count.hosts)+' ответов HOSTS','layers','amber']];
- return `<div class="cards overview-metrics">${cards.map(([label,value,sub,i,tone])=>`<div class="card"><div><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${sub}</div></div><span class="metric-icon ${tone}">${icon(i)}</span></div>`).join('')}</div>`}
+ const cacheTotal=count.cache??data.ready_cache??0;
+ const readyCache=data.ready_cache??cacheTotal;
+ const cards=[['В текущую минуту',num(current),'Запросов к DNS-движку','activity','cyan'],['Всего запросов',num(data.total),'С запуска DNS-процесса','globe','blue'],['Ответов из кэша',data.total?msNumber(100*cacheTotal/data.total)+'%':'—',num(cacheTotal)+' ('+num(readyCache)+' сразу) · '+num(data.shared_replies)+' общих всего · '+num(data.cache_entries)+' записей','database','violet'],['Средний ответ',data.total?ms(data.mean_ms):'—','HOSTS, кэш и внешние DNS','activity','green'],['Ошибки DNS',num(data.errors),errorSummary,'shield','rose'],['Локальные правила',num(status.domains),num(status.wildcards)+' масок · '+num(count.hosts)+' ответов HOSTS','layers','amber']];
+ return `<div class="cards overview-metrics">${cards.map(([label,value,sub,i,tone])=>`<div class="card"><div><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${sub}</div></div><span class="metric-icon ${tone}">${icon(i)}</span>${i==='globe'?`<span class="winter-tree" aria-hidden="true"></span><span class="world-map" aria-hidden="true">${worldMapPoints}</span>`:''}</div>`).join('')}</div>`}
 function dashboardHosts(data){
  const enabled=status.applied_hosts_enabled;
  if(typeof enabled!=='boolean')return 'HOSTS · состояние неизвестно';

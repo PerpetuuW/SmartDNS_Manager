@@ -16,6 +16,7 @@ static int wait_for_reply(struct configuration *c,struct dns_flight *f,uint8_t *
     c->last_path=f->path;
     c->last_origin=f->origin;
     if (!f->reply) return -1;
+    c->shared_reply=true;
     memcpy(answer,f->reply,f->length);
     dns_put16(answer,dns_u16(query));
     *length=f->length;
@@ -337,7 +338,10 @@ static bool allow_hosts(const struct configuration *c,bool marker) {
 static bool private_reverse(const struct dns_question *q) {
     if (q->type!=12 || q->class_id!=1) return false;
     static const char *const zones[]={
-        "10.in-addr.arpa","168.192.in-addr.arpa","c.f.ip6.arpa","d.f.ip6.arpa",
+        "10.in-addr.arpa","168.192.in-addr.arpa","127.in-addr.arpa","254.169.in-addr.arpa",
+        "c.f.ip6.arpa","d.f.ip6.arpa","8.e.f.ip6.arpa","9.e.f.ip6.arpa",
+        "a.e.f.ip6.arpa","b.e.f.ip6.arpa",
+        "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa",
         "16.172.in-addr.arpa","17.172.in-addr.arpa","18.172.in-addr.arpa","19.172.in-addr.arpa",
         "20.172.in-addr.arpa","21.172.in-addr.arpa","22.172.in-addr.arpa","23.172.in-addr.arpa",
         "24.172.in-addr.arpa","25.172.in-addr.arpa","26.172.in-addr.arpa","27.172.in-addr.arpa",
@@ -350,9 +354,9 @@ static bool private_reverse(const struct dns_question *q) {
     }
     return false;
 }
-static size_t private_negative(const struct dns_question *q,const uint8_t *query,uint8_t *answer) {
+static size_t local_rcode(const struct dns_question *q,const uint8_t *query,uint8_t *answer,unsigned code) {
     memcpy(answer,query,q->end);
-    dns_put16(answer+2,0x8083|(dns_u16(query+2)&0x0110));
+    dns_put16(answer+2,0x8080|code|(dns_u16(query+2)&0x0110));
     memset(answer+6,0,6);
     return q->end;
 }
@@ -366,6 +370,7 @@ int resolve(struct configuration *c, struct host_table *hosts,
     c->last_path=c->gateway_mode ? "gateway" : "upstream";
     c->last_rule=c->last_source=c->last_group=c->last_upstream="";
     c->last_origin="";
+    c->shared_reply=false;
     c->ai_note=NULL;
     c->ptr_cache=NULL;
     c->stale_status=NULL;
@@ -388,6 +393,7 @@ int resolve(struct configuration *c, struct host_table *hosts,
     bool service_failed = false;
     pthread_rwlock_rdlock(&hosts_lock);
     bool marker = dns_service_marker(parsed.name);
+    c->count_client_attempts=resume_at && !marker;
     if (allow_hosts(c,marker)) {
         int local=hosts_answer(hosts,query,size,answer,capacity,length,&rule,&excluded);
         if (excluded)
@@ -439,7 +445,7 @@ int resolve(struct configuration *c, struct host_table *hosts,
     if (!group_route && private_reverse(&parsed)) {
         pthread_rwlock_unlock(&hosts_lock);
         if (parsed.end>capacity) return -1;
-        *length=private_negative(&parsed,query,answer);
+        *length=local_rcode(&parsed,query,answer,3);
         c->last_path="private_ptr";
         return 0;
     }
@@ -665,7 +671,8 @@ size_t expire_ai(struct configuration *root,struct host_table *hosts,struct dns_
     struct dns_flight *f=job->waiting;
     bool joined=profile && f && f->profile==profile && f->generation==root->generation;
     if (joined && f->done) note="coalesced";
-    if (joined && f->done && f->reply) {
+    bool shared_reply=joined && f->done && f->reply;
+    if (shared_reply) {
         length=f->length;
         memcpy(answer,f->reply,length);
         dns_put16(answer,dns_u16(query));
@@ -687,6 +694,8 @@ size_t expire_ai(struct configuration *root,struct host_table *hosts,struct dns_
     J *event=logging ? telemetry_event(query,job->size,answer,length,path,"","",group ? group : "",
                                       server,peer,false,elapsed) : NULL;
     if (event) {
+        if (!shared_reply && !strcmp(path,"cache")) m_flag(event,"expired_cache",true);
+        if (shared_reply) m_flag(event,"waited_for_reply",true);
         json_string(event,"origin",origin);
         json_string(event,"ai_note",note);
         json_number(event,"queue_ms",job->queue_ms);
@@ -699,7 +708,8 @@ size_t expire_ai(struct configuration *root,struct host_table *hosts,struct dns_
     pthread_rwlock_unlock(&hosts_lock);
     pthread_mutex_lock(&telemetry_lock);
     if (logging) telemetry_record(root->telemetry,event);
-    else telemetry_count_reply(root->telemetry,&q,path,dns_u16(answer+2)&15,elapsed,true,note);
+    else telemetry_count_reply(root->telemetry,&q,path,dns_u16(answer+2)&15,(query[2]&1)!=0,
+                               elapsed,true,note,shared_reply,true);
     if (event) json_object_put(event);
     pthread_mutex_unlock(&telemetry_lock);
     dns_put16(answer+2,dns_u16(answer+2)|0x0080);
@@ -712,7 +722,9 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
     size_t size=job->size;
     job->priority=JOB_NORMAL;
     struct dns_question q;
-    if (dns_question(query,size,&q) || dns_validate(query,size) || (dns_u16(query+2)&0xf800)) return false;
+    if (dns_question(query,size,&q) || (dns_u16(query+2)&0xf800)) return false;
+    bool truncated=(query[2]&2)!=0;
+    if (!truncated && dns_validate(query,size)) return false;
     const char *rule=NULL,*exclusion=NULL;
     size_t length=0;
     struct json_object *event=NULL;
@@ -723,17 +735,34 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
     bool marker=dns_service_marker(q.name);
     pthread_rwlock_rdlock(&hosts_lock);
     int local=0;
-    if (allow_hosts(config,marker))
-        local=hosts_answer(hosts,query,size,answer,DNS_MAX_PACKET,&length,&rule,&exclusion);
     const char *local_path="hosts",*route_group=NULL;
+    if (truncated) {
+        /* Missing sections can affect routing or DNSSEC. Do not resolve a
+         * partial query, even when its question alone matches local data. */
+        local=1;
+        local_path="truncated_query";
+        length=local_rcode(&q,query,answer,1);
+        if (!dns_u16(query+6) && !dns_u16(query+8) && dns_u16(query+10)==1 &&
+            size-q.end>=11 && !query[q.end] && dns_u16(query+q.end+1)==41 &&
+            size-q.end-11==dns_u16(query+q.end+9)) {
+            uint8_t *opt=answer+length;
+            memset(opt,0,11);
+            dns_put16(opt+1,41);
+            dns_put16(opt+3,1232);
+            opt[7]=query[q.end+7]&0x80;
+            dns_put16(answer+10,1);
+            length+=11;
+        }
+    } else if (allow_hosts(config,marker))
+        local=hosts_answer(hosts,query,size,answer,DNS_MAX_PACKET,&length,&rule,&exclusion);
     if (!local && private_reverse(&q) && !hosts_route(hosts,q.name,&route_group)) {
         local=1;
         local_path="private_ptr";
-        length=private_negative(&q,query,answer);
-        if (logging) event=telemetry_event(query,size,answer,length,local_path,"","","","",peer_text,false,0);
-    } else if (local==1 && logging) {
-        event=telemetry_event(query,size,answer,length,"hosts",rule,hosts_metadata(hosts,rule,'o'),
-                              hosts_metadata(hosts,rule,'g'),"",peer_text,false,0);
+        length=local_rcode(&q,query,answer,3);
+    }
+    if (local==1 && logging) {
+        event=telemetry_event(query,size,answer,length,local_path,rule,rule ? hosts_metadata(hosts,rule,'o') : "",
+                              rule ? hosts_metadata(hosts,rule,'g') : "","",peer_text,false,0);
     }
     if (local!=1) {
         pthread_mutex_lock(&cache_lock);
@@ -777,7 +806,7 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
     }
     pthread_mutex_lock(&telemetry_lock);
     if (logging) telemetry_record(config->telemetry,event);
-    else telemetry_count_reply(config->telemetry,&q,local==1 ? local_path : "cache",dns_u16(answer+2)&15,0,false,NULL);
+    else telemetry_count_reply(config->telemetry,&q,local==1 ? local_path : "cache",dns_u16(answer+2)&15,(query[2]&1)!=0,0,false,NULL,false,false);
     if (event) json_object_put(event);
     pthread_mutex_unlock(&telemetry_lock);
     dns_put16(answer+2,dns_u16(answer+2)|0x0080);

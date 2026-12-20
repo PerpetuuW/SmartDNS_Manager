@@ -80,8 +80,8 @@ finally:
     child.terminate()
     child.wait(timeout=10)
 print('SSH: offline, live panel, validation, saved time and unchanged DNS settings passed')
-def check(enabled,offset,stage):
-    now=datetime.datetime.now()
+def check(enabled,offset,stage,zone=0):
+    now=datetime.datetime.now(datetime.timezone(datetime.timedelta(minutes=zone)))
     minute=(now.hour*60+now.minute+offset)%1440
     config.write_text(json.dumps(dict(original,manager_update=dict(enabled=enabled,minute=minute))))
     child=subprocess.Popen([binary,'serve','--data',data,'--dns-config',conf,'--listen','127.0.0.1:8092'])
@@ -111,8 +111,62 @@ check(True,0,'failed')
 assert 'Подпись' in json.loads(state.read_text())['message']
 assert len(log.read_text().splitlines())==3
 print('Schedule: disabled, outside window, current, restart deduplication and unsigned package rejection passed')
+# Router TZ is authoritative even when the static process inherited UTC.
+tz=pathlib.Path('/etc/TZ')
+tz.write_text('MSK-3\n')
+state.unlink()
+meta.write_text('{"tag_name":"v0.0.1"}')
+if datetime.datetime.now().second >= 48:
+    time.sleep(61-datetime.datetime.now().second)
+check(True,0,'current',180)
+check(True,0,None,180)
+assert len(log.read_text().splitlines())==4
+
+def verify_clock(url,offset):
+    before=datetime.datetime.now(datetime.timezone(datetime.timedelta(minutes=offset))).strftime('%H:%M')
+    with opener.open(url+'/api/manager-update/status',timeout=3) as reply:
+        info=json.load(reply)
+    after=datetime.datetime.now(datetime.timezone(datetime.timedelta(minutes=offset))).strftime('%H:%M')
+    assert info['router_time'] in (before,after), (info,before,after)
+
+state.unlink()
+config.write_text(json.dumps(dict(original,manager_update=dict(enabled=False,minute=240))))
+child=subprocess.Popen([binary,'serve','--data',data,'--dns-config',conf])
+try:
+    for i in range(60):
+        try:
+            if current():break
+        except OSError:time.sleep(.1)
+    verify_clock('http://127.0.0.1:8092',180)
+    tz.write_text('NPT-5:45\n')
+    verify_clock('http://127.0.0.1:8092',345)
+    if datetime.datetime.now().second>=45:
+        time.sleep(61-datetime.datetime.now().second)
+    local_now=datetime.datetime.now(datetime.timezone(datetime.timedelta(minutes=345))).strftime('%H:%M')
+    assert local_now in cli('on',local_now)
+    for i in range(150):
+        if state.exists() and json.loads(state.read_text())['stage']=='current':break
+        time.sleep(.1)
+    assert json.loads(state.read_text())['stage']=='current'
+    assert len(log.read_text().splitlines())==5
+finally:
+    child.terminate()
+    child.wait(timeout=10)
+print('Router time: Moscow, live switch to Nepal and scheduled checks passed')
+# Verify daylight saving rules using a fixed UTC instant in each season.
+clock_binary=pathlib.Path(binary).with_name('test_update_version')
+if not clock_binary.is_file():
+    clock_binary=pathlib.Path(binary).parent/'cmake/test_update_version'
+if clock_binary.is_file():
+    tz.write_text('CET-1CEST,M3.5.0/2,M10.5.0/3\n')
+    for month,expected in ((1,'2026-01-15 13:00 +0100'),(7,'2026-07-15 14:00 +0200')):
+        stamp=int(datetime.datetime(2026,month,15,12,tzinfo=datetime.timezone.utc).timestamp())
+        actual=subprocess.check_output([clock_binary,'--router-clock',str(stamp)],text=True).strip()
+        assert actual==expected,(actual,expected)
+    print('Router time: seasonal UTC offsets passed')
 # Switch only the private namespace to Keenetic paths and a custom port.
 pathlib.Path('/etc/openwrt_release').unlink()
+tz.write_text('MSK-3\n')
 keen=pathlib.Path('/opt/etc/smartdns-manager')
 keen.mkdir(parents=True)
 subprocess.run([binary,'init','--data',keen,'--listen','127.0.0.1:18092'],check=True)
@@ -128,6 +182,7 @@ try:
     with opener.open(url,timeout=2) as reply:
         assert json.load(reply)['manager_update']=={'minute':1095,'enabled':True}
     assert '18:15' in cli('off')
+    verify_clock('http://127.0.0.1:18092',180)
 finally:
     child.terminate()
     child.wait(timeout=10)

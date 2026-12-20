@@ -21,9 +21,10 @@ struct incident {
     struct probe_sample probes;
     time_t at;
     uint64_t begin,end;
-    unsigned skipped,stale,count;
+    unsigned skipped,stale,count,queue_samples;
     unsigned misses,miss_reason[MISS_REASONS];
-    uint64_t max_queue,max_defer;
+    uint64_t received[2],timestamped[2];
+    uint64_t max_queue,max_defer,max_prequeue_us,max_socket_us,prequeue_samples,growth_at,growth_us;
     struct evidence transport[TRANSPORTS];
     const char *tcp[2], *dns;
     bool checked;
@@ -34,6 +35,7 @@ static struct {
     struct incident history[HISTORY];
     uint64_t probe_start[WORKER_COUNT];
     struct probe_sample last_timeout;
+    uint64_t growth_at,growth_us;
     unsigned cursor,stored;
     uint64_t skipped,stale;
     struct { char host[256]; uint64_t at; unsigned protocol; bool private_host;
@@ -59,6 +61,14 @@ static struct incident *current_incident(void) {
     struct incident *e=&network.history[network.cursor];
     return network.stored && !e->end ? e : NULL;
 }
+void network_pool_growth(uint64_t at,uint64_t elapsed_us) {
+    pthread_mutex_lock(&health_lock);
+    network.growth_at=at;
+    network.growth_us=elapsed_us;
+    struct incident *e=current_incident();
+    if (e) { e->growth_at=at; e->growth_us=elapsed_us; }
+    pthread_mutex_unlock(&health_lock);
+}
 static void incident_host(struct incident *e,const char *host) {
     for (unsigned i=0;i<e->count;i++) if (!strcmp(e->hosts[i],host)) return;
     if (e->count<HOSTS_PER_EVENT)
@@ -71,6 +81,10 @@ static struct incident *incident_start(const char *reason,uint64_t now) {
     if (network.stored<HISTORY) network.stored++;
     e=&network.history[network.cursor];
     *e=(struct incident){.at=time(NULL),.begin=now,.reason=reason};
+    if (network.growth_at && now>=network.growth_at && now-network.growth_at<=10000) {
+        e->growth_at=network.growth_at;
+        e->growth_us=network.growth_us;
+    }
     if (network.last_timeout.at && now-network.last_timeout.at<=10000) e->probes=network.last_timeout;
     return e;
 }
@@ -94,7 +108,8 @@ void network_pause(const struct configuration *root) {
     for (size_t i=0;i<root->upstream_count;i++) incident_server(e,&root->upstreams[i]);
     for (size_t i=0;i<root->fallback_count;i++) incident_server(e,&root->fallbacks[i]);
 }
-void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_t deferred) {
+void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_t deferred,uint64_t started,const struct dns_job *job) {
+    uint64_t finished=dns_now_ms();
     bool stale=status && !strcmp(status,"hit");
     pthread_mutex_lock(&health_lock);
     struct incident *e=current_incident();
@@ -107,6 +122,21 @@ void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_
             e->misses++;
             for (unsigned i=0;i<MISS_REASONS;i++)
                 if (!strcmp(status,miss_reasons[i])) { e->miss_reason[i]++; break; }
+        }
+    }
+    /* A recovering exchange can close an incident before its worker reports.
+     * Include dispatched requests whose lifetime overlapped the episode. */
+    for (unsigned i=0;i<network.stored;i++) {
+        e=&network.history[(network.cursor+HISTORY-i)%HISTORY];
+        if (e->end && started>e->end) break;
+        if (e->begin>finished) continue;
+        e->queue_samples++;
+        if (job) e->received[!!job->tcp]++;
+        if (job && job->received_us) {
+            e->prequeue_samples++;
+            e->timestamped[!!job->tcp]++;
+            if (job->socket_us>e->max_socket_us) e->max_socket_us=job->socket_us;
+            if (job->prequeue_us>e->max_prequeue_us) e->max_prequeue_us=job->prequeue_us;
         }
         if (queued>e->max_queue) e->max_queue=queued;
         if (deferred>e->max_defer) e->max_defer=deferred;
@@ -413,6 +443,20 @@ void network_snapshot(struct json_object *result) {
             json_number(row,"oldest_probe_ms",e->probes.oldest_ms);
         }
         json_number(row,"max_queue_ms",e->max_queue);
+        json_number(row,"udp_received",e->received[0]);
+        json_number(row,"udp_timestamped",e->timestamped[0]);
+        json_number(row,"tcp_received",e->received[1]);
+        json_number(row,"tcp_timestamped",e->timestamped[1]);
+        json_number(row,"prequeue_samples",e->prequeue_samples);
+        if (e->prequeue_samples) {
+            json_number(row,"max_prequeue_us",e->max_prequeue_us);
+            json_number(row,"max_socket_us",e->max_socket_us);
+        }
+        if (e->growth_at) {
+            json_number(row,"growth_us",e->growth_us);
+            json_number(row,"growth_offset_ms",(int64_t)e->growth_at-(int64_t)e->begin);
+        }
+        json_number(row,"queue_samples",e->queue_samples);
         json_number(row,"max_deferred_ms",e->max_defer);
         struct json_object *details=json_object_new_object();
         for (unsigned j=0;j<TRANSPORTS;j++) {

@@ -22,6 +22,67 @@
 #define LOCK_FILE "manager-update.lock"
 #define REMOVE_CONFIRMATION "УДАЛИТЬ"
 
+/* Keenetic and OpenWrt store the router's POSIX timezone in /etc/TZ.
+ * The static musl binary does not read that file automatically. */
+static pthread_mutex_t router_clock_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct stat clock_zone_stat;
+static bool clock_initialized,clock_seen,clock_present,clock_valid;
+static char clock_fallback[256];
+
+static bool refresh_router_zone(void) {
+  if (!clock_initialized) {
+    const char *inherited=getenv("TZ");
+    snprintf(clock_fallback,sizeof(clock_fallback),"%s",
+             inherited && strlen(inherited)<sizeof(clock_fallback) ? inherited : ":/etc/localtime");
+    /* Establish the environment entry before the service starts its threads. */
+    if (!inherited && setenv("TZ",clock_fallback,0)) return false;
+    clock_initialized=true;
+  }
+  struct stat st;
+  bool present=!stat("/etc/TZ",&st);
+  if (!present && errno!=ENOENT && errno!=ENOTDIR) return false;
+  if (clock_seen && present==clock_present &&
+      (!present || (st.st_dev==clock_zone_stat.st_dev && st.st_ino==clock_zone_stat.st_ino &&
+       st.st_size==clock_zone_stat.st_size && st.st_mtim.tv_sec==clock_zone_stat.st_mtim.tv_sec &&
+       st.st_mtim.tv_nsec==clock_zone_stat.st_mtim.tv_nsec && st.st_ctim.tv_sec==clock_zone_stat.st_ctim.tv_sec &&
+       st.st_ctim.tv_nsec==clock_zone_stat.st_ctim.tv_nsec))) return clock_valid;
+  clock_seen=true;
+  clock_present=present;
+  if (present) clock_zone_stat=st;
+  clock_valid=false;
+  char *configured=NULL;
+  const char *zone=clock_fallback;
+  if (present) {
+    size_t size=0;
+    if (!S_ISREG(st.st_mode) || st.st_size>255) return false;
+    configured=m_read("/etc/TZ",255,&size);
+    if (!configured) { clock_seen=false; return false; }
+    while (size && (configured[size-1]=='\n' || configured[size-1]=='\r')) configured[--size]=0;
+    bool valid=size!=0;
+    for (size_t i=0;i<size;i++)
+      if ((unsigned char)configured[i]<=32 || (unsigned char)configured[i]>=127) valid=false;
+    if (!valid) { free(configured); return false; }
+    zone=configured;
+  }
+  if (!setenv("TZ",zone,1)) { tzset(); clock_valid=true; }
+  else clock_seen=false;
+  free(configured);
+  return clock_valid;
+}
+
+static bool router_times(time_t now,struct tm *local,time_t last,struct tm *previous) {
+  pthread_mutex_lock(&router_clock_lock);
+  bool ok=refresh_router_zone() && localtime_r(&now,local) &&
+      (!previous || localtime_r(&last,previous));
+  pthread_mutex_unlock(&router_clock_lock);
+  return ok;
+}
+
+void m_router_clock_init(void) {
+  struct tm local;
+  router_times(time(NULL),&local,0,NULL);
+}
+
 extern const unsigned char smartdns_update_public_key[];
 extern const size_t smartdns_update_public_key_size;
 static void respond(struct response *, int, J *);
@@ -217,7 +278,7 @@ static J *update_status(const struct update_platform *p, const char *data) {
   time_t now = time(NULL);
   struct tm local;
   char clock[6];
-  if (localtime_r(&now, &local) && strftime(clock, sizeof(clock), "%H:%M", &local))
+  if (router_times(now,&local,0,NULL) && strftime(clock, sizeof(clock), "%H:%M", &local))
     m_text(out, "router_time", clock);
   m_flag(out, "supported", enabled);
   m_flag(out, "busy", busy);
@@ -584,7 +645,7 @@ void m_update_tick(struct manager *m, time_t now) {
   J *schedule = m_get(m->config, "manager_update");
   struct tm local;
   if (m->stop || !m_bool(schedule, "enabled") || !m_valid_schedule(schedule) ||
-      !localtime_r(&now, &local) || local.tm_year < 125 ||
+      !router_times(now,&local,0,NULL) || local.tm_year < 125 ||
       local.tm_hour * 60 + local.tm_min != m_int(schedule, "minute"))
     return;
   struct update_platform p = platform();
@@ -600,9 +661,10 @@ void m_update_tick(struct manager *m, time_t now) {
     time_t last = m_int(state, "updated_at");
     json_object_put(state);
     struct tm prev;
-    if (!localtime_r(&last, &prev) || prev.tm_year != local.tm_year ||
-        prev.tm_yday != local.tm_yday || prev.tm_hour != local.tm_hour ||
-        prev.tm_min != local.tm_min) {
+    if (router_times(now,&local,last,&prev) && local.tm_year>=125 &&
+        local.tm_hour*60+local.tm_min==m_int(schedule,"minute") &&
+        (prev.tm_year != local.tm_year || prev.tm_yday != local.tm_yday ||
+         prev.tm_hour != local.tm_hour || prev.tm_min != local.tm_min)) {
       snprintf(descriptor, sizeof(descriptor), "%d", lock);
       char *args[] = {"/proc/self/exe", "web-update", m->dir, descriptor, NULL};
       if (!write_state(m->dir, "queued", "", "Проверка обновлений по расписанию…") &&

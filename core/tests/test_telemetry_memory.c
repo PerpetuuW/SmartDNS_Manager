@@ -32,17 +32,21 @@ static int counters_match(void) {
         size_t size = dns_make_question(packet,name,types[i],1);
         struct dns_question q;
         if (dns_question(packet,size,&q)) return 0;
-        dns_put16(packet+2,0x8180|codes[i]);
+        dns_put16(packet+2,(i%2 ? 0x8180 : 0x8080)|codes[i]);
         struct json_object *event = telemetry_event(packet,size,packet,size,paths[i],"","","","","",false,i);
         if (i==7) json_object_object_add(event,"dns_ai",json_object_new_boolean(true));
+        if (i==6 || i==7) json_object_object_add(event,"waited_for_reply",json_object_new_boolean(true));
         telemetry_record(&logged,event);
         json_object_put(event);
-        telemetry_count_reply(&quiet,&q,paths[i],codes[i],i,i==7,NULL);
+        telemetry_count_reply(&quiet,&q,paths[i],codes[i],i%2!=0,i,i==7,NULL,i==6 || i==7,false);
     }
     int ok = quiet.used == 0 && logged.used == 7 && quiet.sequence == logged.sequence &&
-        quiet.total == 7 && quiet.errors == 5 && quiet.duration == logged.duration &&
+        quiet.rd0_replies[0]==1 && quiet.rd0_replies[1]==1 && quiet.rd0_replies[5]==1 && quiet.rd0_replies[2]==1 &&
+        !memcmp(quiet.rd0_replies,logged.rd0_replies,sizeof(quiet.rd0_replies)) && quiet.total == 7 && quiet.errors == 5 && quiet.duration == logged.duration &&
         quiet.ptr_errors==1 && quiet.ai_errors==1 && quiet.cached_ptr_errors==1 &&
         logged.ptr_errors==1 && logged.ai_errors==1 && logged.cached_ptr_errors==1 &&
+        quiet.ready_cache==1 && quiet.shared_replies==2 &&
+        quiet.ready_cache==logged.ready_cache && quiet.shared_replies==logged.shared_replies &&
         quiet.cached == logged.cached && quiet.local == logged.local && quiet.remote == logged.remote &&
         !memcmp(quiet.paths,logged.paths,sizeof(quiet.paths)) && !memcmp(quiet.types,logged.types,sizeof(quiet.types));
     struct json_object *snap=telemetry_snapshot(&quiet,0,0,"","");
@@ -65,6 +69,15 @@ static bool search_match(struct telemetry *t, const char *text, const char *path
         json_object_get_int(json_object_object_get(snapshot,"capacity")) == 1024 &&
         json_object_get_int(json_object_object_get(snapshot,"retained")) == 1024 &&
         (domain ? found && !strcmp(domain,found) : !row);
+    bool filtered=*text || *path;
+    struct journal_view *view=telemetry_pin(t,filtered ? 0 : (size_t)offset,filtered ? SIZE_MAX : 1);
+    char *wire=view ? telemetry_journal_page(view,1,offset,text,path) : NULL;
+    telemetry_unpin(view);
+    struct json_object *compact=wire ? json_tokener_parse(wire) : NULL;
+    ok=ok && compact && json_object_equal(rows,json_object_object_get(compact,"rows")) &&
+       json_object_get_int(json_object_object_get(compact,"filtered"))==count;
+    free(wire);
+    json_object_put(compact);
     json_object_put(snapshot);
     return ok;
 }
@@ -125,7 +138,14 @@ int main(void) {
         if (i == 999) baseline = resident_kib();
     }
     long final = resident_kib();
+    struct journal_view *held=telemetry_pin(&t,0,1);
     telemetry_clear(&t);
+    char *pinned=held ? telemetry_export_view(held) : NULL;
+    telemetry_unpin(held);
+    struct json_object *saved=pinned ? json_tokener_parse(pinned) : NULL;
+    if (!saved || !json_object_equal(special,json_object_array_get_idx(saved,0))) return 10;
+    free(pinned);
+    json_object_put(saved);
     struct json_object *download=json_tokener_parse(exported);
     free(exported);
     if (!download || json_object_array_length(download)!=DNS_JOURNAL_CAPACITY ||

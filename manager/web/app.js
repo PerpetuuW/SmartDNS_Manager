@@ -70,6 +70,17 @@ function link(text, kind, id = '') {
 function toggle(name, text, value) {
   return `<label class="toggle"><input type="checkbox" name="${name}" ${value ? 'checked' : ''}>${esc(text)}</label>`;
 }
+function helpTip(id,label,text){
+  return `<button type="button" class="journal-help" aria-label="Справка — ${esc(label)}" aria-describedby="${id}">?</button>
+    <span class="journal-tip" role="tooltip" id="${id}">${esc(text)}</span>`;
+}
+function bindHelpTips(container){
+  for(const help of container.querySelectorAll('.journal-help')){
+    help.onclick=()=>help.focus();
+    help.onmouseleave=()=>help.classList.remove('dismissed');
+    help.onkeydown=e=>{if(e.key==='Escape'){help.classList.add('dismissed');help.blur()}};
+  }
+}
 function field(name, text, value, type = 'text', extra = '') {
   return `<label>${esc(text)}<input name="${name}" type="${type}" value="${esc(value)}" ${extra}></label>`;
 }
@@ -117,7 +128,21 @@ Object.assign(subtitles, {
   logs: 'Реальные ответы и способы обработки, без записи на флешку.',
 });
 Object.assign(sectionIcons, { profiles: 'globe', groups: 'layers', logs: 'list' });
+let navigation = new AbortController();
+let shownRoute;
+function pageRead(path) {
+  return api(path, {signal: navigation.signal});
+}
+function pageError(error) {
+  const loading = $('#content .section-loading');
+  if (loading) {
+    loading.className = 'panel error-text';
+    loading.textContent = error.message;
+  } else notice(error.message, true);
+}
 async function load() {
+  navigation.abort();
+  const current = navigation = new AbortController();
   page = location.hash.slice(1).split('?')[0] || 'home';
   if (page === 'updates') page = 'settings';
   if (page === 'statistics') page = 'diagnostics';
@@ -143,20 +168,27 @@ async function load() {
     else link.removeAttribute('aria-current');
   }
   const requested = page;
+  if (shownRoute !== location.hash || !cfg) {
+    $('#content').innerHTML = '<section class="panel section-loading" role="status">Загрузка…</section>';
+  }
+  shownRoute = location.hash;
   try {
     const values = await Promise.all([
-      api('config'),
-      api(['sources', 'diagnostics'].includes(requested) ? 'status' : 'status?summary=1'),
+      pageRead('config'),
+      pageRead(['sources', 'diagnostics'].includes(requested) ? 'status' : 'status?summary=1'),
+      (requested==='groups' || requested==='profiles') && !aiDomains ? pageRead('ai-domains') : null,
+      requested==='settings' ? pageRead('backups') : undefined,
     ]);
-    if (page !== requested) return;
+    if (current !== navigation) return;
     [cfg, status] = values;
+    if (values[2]) aiDomains = values[2];
     $('#connection').className = 'badge ' + (status.dns_ok ? 'ok' : 'error');
     $('#connection').textContent = status.dns_ok ? '● DNS работает' : '● DNS требует проверки';
     updateHeader();
-    await render();
-    if (page === requested) animateSection(requested);
+    await render(values[3]);
+    if (current === navigation) animateSection(requested);
   } catch (e) {
-    notice(e.message, true);
+    if (current === navigation) pageError(e);
   }
 }
 let lastAnimatedSection;
@@ -182,7 +214,8 @@ function animateSection(section) {
     );
   }
 }
-async function render() {
+async function render(backups) {
+  const current = navigation;
   const fn = {
     home,
     sources,
@@ -196,10 +229,12 @@ async function render() {
     logs: journalPage,
   }[page];
   try {
-    if((page==='groups'||page==='profiles')&&!aiDomains)aiDomains=await api('ai-domains');
-    await fn();
+    if((page==='groups'||page==='profiles')&&!aiDomains)aiDomains=await pageRead('ai-domains');
+    if (current !== navigation) return;
+    if (page === 'settings') await settings(backups);
+    else await fn();
   } catch (e) {
-    notice(e.message, true);
+    if (current === navigation) pageError(e);
   }
 }
 async function home() {
@@ -316,8 +351,8 @@ async function updateIsolation(input, hint, repair) {
   }
 }
 
-async function settings() {
-  const backups = await api('backups');
+async function settings(backups) {
+  if (!backups) backups = await pageRead('backups');
   $('#content').innerHTML = `<div class="settings-panels">
     <section class="panel"><h2>Интерфейс</h2>
   <label class="toggle"><input id="simple-view" type="checkbox" ${document.documentElement.hasAttribute('data-simple') ? 'checked' : ''}>Упрощённое оформление</label>

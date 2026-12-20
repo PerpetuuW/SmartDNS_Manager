@@ -148,11 +148,27 @@ check_probes() {
 import os, ssl, threading, socket, http.server, subprocess, collections
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        requests[self.headers['Host'].split(':')[0]] += 1
+        host=self.headers['Host'].split(':')[0]
+        requests[host] += 1
+        body=b'{}'
+        if host=='gemini.google.com':
+            body=b'<base href="https://gemini.google.com/"><meta name="application-name" content="Gemini"><link rel="manifest" href="_/BardChatUi/manifest.json"><script>window.WIZ_global_data={};</script>'
         self.send_response(200)
-        self.send_header('Content-Length','2')
+        self.send_header('Content-Length',str(len(body)))
         self.end_headers()
-        self.wfile.write(b'{}')
+        self.wfile.write(body)
+    def do_POST(self):
+        host=self.headers['Host'].split(':')[0]
+        assert host=='gemini.google.com' and 'K4WWud' in self.path
+        assert self.headers['Content-Type']=='application/x-www-form-urlencoded;charset=UTF-8'
+        assert b'K4WWud' in self.rfile.read(int(self.headers['Content-Length']))
+        requests[host]+=1
+        frame=b'[["wrb.fr","K4WWud","[[\\"Germany\\",\\"SWML_DESCRIPTION_FROM_YOUR_INTERNET_ADDRESS\\",false]]"]]'
+        body=b")]}'\n\n"+str(len(frame)+2).encode()+b'\n'+frame+b'\n'
+        self.send_response(200)
+        self.send_header('Content-Length',str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
     def log_message(self,*args): pass
 class V6(http.server.HTTPServer):
     address_family=socket.AF_INET6
@@ -164,10 +180,10 @@ for srv in servers:
     srv.socket=ctx.wrap_socket(srv.socket,server_side=True)
     threading.Thread(target=srv.serve_forever,daemon=True).start()
 subprocess.run([os.getenv('SDM_AI_TEST','work/build/amd64/test_ai_dns'),'--isolation'],timeout=20,check=True)
-assert requests=={'chatgpt.com':5,'claude.ai':4,'gemini.google.com':2,'generativelanguage.googleapis.com':2,'grok.com':4,'openrouter.ai':4},requests
+assert requests=={'chatgpt.com':5,'claude.ai':4,'gemini.google.com':4,'generativelanguage.googleapis.com':2,'grok.com':4,'openrouter.ai':4},requests
 PY
  for fw in iptables ip6tables; do
-   if [ "$fw" = iptables ]; then expected=$1; total=11; else expected=$2; total=10; fi
+  if [ "$fw" = iptables ]; then expected=$1; total=12; else expected=$2; total=11; fi
    counts=$("$fw" -nvxL OUTPUT | awk '$3=="ACCEPT"{print $1}' | xargs)
    echo "$fw HTTPS marked/unmarked: $counts"
    test "$counts" = "$expected $((total-expected))"
@@ -175,7 +191,7 @@ PY
 }
 touch "$active.6.failed"
 test "$(run details | tail -1)" = 'active socket'
-check_probes 10 10
+check_probes 11 11
 test ! -e "$active.6.failed"
 test "$(run details | tail -1)" = 'active active'
 
@@ -246,7 +262,7 @@ for fw in iptables ip6tables; do
  "$fw" -R OUTPUT 1 -p tcp --syn --dport 443 -m mark --mark 0x2000000 -j ACCEPT
  test "$("$fw" -t mangle -S | grep -c sdm-dns-)" = 3
 done
-check_probes 10 10
+check_probes 11 11
 ip -6 rule del fwmark 0x1000000/0x3000000 table 205
 # Simulate a restart with only persistent settings left.
 for fw in iptables ip6tables; do
@@ -255,7 +271,7 @@ for fw in iptables ip6tables; do
 done
 rm "$active.4" "$active.6"
 run sync
-check_probes 10 10
+check_probes 11 11
 # Only bit 24 free for IPv4, only bit 25 free for IPv6.
 iptables -t mangle -A mark_test -j MARK --or-mark 0xfeffffff
 ip6tables -t mangle -A mark_test -j MARK --or-mark 0xfdffffff
@@ -263,22 +279,22 @@ run sync
 test "$(cat "$active.4")" = 0x01000000
 test "$(cat "$active.6")" = 0x02000000
 iptables -R OUTPUT 1 -p tcp --syn --dport 443 -m mark --mark 0x1000000 -j ACCEPT
-check_probes 10 10
+check_probes 11 11
 ip -6 rule add fwmark 0x2000000 lookup 205
 run sync
 test "$(run details | tail -1)" = 'active conflict'
 test ! -e "$active.6"
-check_probes 10 0
+check_probes 11 0
 ip -6 rule del fwmark 0x2000000 lookup 205
 run sync
 grep -q 'IPv6 restored after lost:conflict' "$root/events"
 iptables -t mangle -A mark_test -j MARK --set-mark 0xffffaaa
 run sync
 test "$(run details | tail -1)" = 'conflict active'
-check_probes 0 10
+check_probes 0 11
 iptables -t mangle -D mark_test -j MARK --set-mark 0xffffaaa
 run sync
-check_probes 10 10
+check_probes 11 11
 # Exercise restart without launching a daemon. A busy firewall must not block DNS.
 sed '/^start() {$/a\
  echo started; return 0' "$root/init" > "$root/restart"

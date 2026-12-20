@@ -184,6 +184,8 @@ static void reserve_save(J *result,struct reserve_round *round,const char *key,
 static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalog,
                const struct bootstrap_servers *boot, uint8_t *wire,
                const struct dns_question *sample, enum scan_mode mode) {
+  bool gemini=(dns_ai_services(profile)&DNS_AI_GEMINI)!=0;
+  bool reset_region=gemini && !m_bool(previous,"gemini_region_check");
   struct ai_candidate current = { m_str(previous, "provider"), m_str(previous, "name"),
                                  m_str(previous, "url") };
   struct ai_candidate list[AI_MAX_CANDIDATES];
@@ -196,7 +198,9 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
     if (!strcmp(current.url, list[i].url)) { current = list[i]; current_index = i; break; }
   if ((!strncmp(current.id,"manual:",7) && current_index==count) || !m_ai_route(current.url, profile)) current = (struct ai_candidate){"", "", ""};
   struct ai_candidate selected = current;
-  J *prior_history = m_get(previous, "history");
+  /* The previous verifier's verdicts and timers cannot authorize or delay
+   * the new region check. Keep the active route while finding new proof. */
+  J *prior_history = reset_region ? NULL : m_get(previous, "history");
   J *history = json_object_new_object();
   /* save_probe replaces entire rows; unchanged probe details can be shared. */
   if (json_object_is_type(prior_history, json_type_object)) {
@@ -207,9 +211,9 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
   struct ai_probe probe;
   struct ai_scan scan={0};
   struct ai_sweep sweep = {0};
-  sweep_load(&sweep, previous, catalog, count);
+  sweep_load(&sweep, reset_region ? NULL : previous, catalog, count);
   struct reserve_round round={0};
-  reserve_load(&round,previous,sweep.key,list,count);
+  reserve_load(&round,reset_region ? NULL : previous,sweep.key,list,count);
   struct dns_question incident = {0}, queued = {0};
   const struct dns_question *pending = NULL;
   if (read_question(previous, "incident_name", "incident_type", &incident)) {
@@ -223,14 +227,13 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
   for (size_t i=0;i<count;i++)
     if (round.marks[i]=='s' && m_ai_spare_until(previous,list[i].url,profile,now)<=now)
       round.marks[i]='-';
-  J *last_failure=m_get(previous,"reserve_failure");
+  J *last_failure=reset_region ? NULL : m_get(previous,"reserve_failure");
   const char *lost_url=NULL;
   const char *phase = "unavailable", *reason = "no_confirmed_endpoint";
   int64_t failures = m_int(previous, "failures");
   bool current_ok = false, seek_better_aaaa = false;
   bool current_browser = false, selected_browser = false;
   bool region = false, transport_failed = false;
-  bool gemini = (dns_ai_services(profile) & DNS_AI_GEMINI) != 0;
   /* Leave time for the last candidate and for returning the new cursor to the parent. */
   uint64_t last_start = dns_now_ms() + AI_SCAN_SECONDS * 1000U -
                         candidate_budget(profile) - AI_PROBE_MS - 5000U;
@@ -257,7 +260,7 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
       phase = "retry"; reason = "checking_failure";
     }
   }
-  int64_t next_alternative = m_int(previous, "next_alternative");
+  int64_t next_alternative = reset_region ? 0 : m_int(previous, "next_alternative");
   if (next_alternative > now + AI_ALTERNATIVE_SECONDS) next_alternative = 0;
   bool filling_only=mode==REFILL && next_alternative>now;
   /* Do not wait out the 30-minute timer after the last proof expires. */
@@ -426,6 +429,7 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
     }
   }
   J *result = json_object_new_object();
+  if (gemini) m_flag(result,"gemini_region_check",true);
   if (lost_url) {
     J *issue=json_object_new_object(), *failed=m_get(history,lost_url);
     m_text(issue,"url",lost_url);

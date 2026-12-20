@@ -107,7 +107,7 @@ function alignGroupSummaries(grid){
  for(const summary of summaries)observer.observe(summary);
 }
 async function groupsPage(){
- const groups=cfg.groups||[],assignments=cfg.rule_groups||{},changes=await api('group-changes');
+ const groups=cfg.groups||[],assignments=cfg.rule_groups||{},changes=await pageRead('group-changes');
  if(page!=='groups')return;
  const presets=Object.entries(aiGroupPresets).map(([id,preset])=>{
   const exists=groups.some(g=>g.id===id);
@@ -136,7 +136,7 @@ async function groupsPage(){
    <div class="actions">${ob('Изменить','edit-group','data-id="'+id+'"','small')} ${ob('Удалить','delete-group','data-id="'+id+'"','small danger')}</div></section>`;
  }).join('');
  $('#content').innerHTML=`<section class="panel group-presets"><div class="panel-head"><h2>Готовые группы</h2>${applyButton()}</div>
-  <div class="actions">${presets}</div></section>${hostsModeForm()}
+  <div class="actions">${presets}</div><details><summary>Как выбирается DNS</summary><p class="muted">Сначала применяются включённые записи HOSTS, затем DNS группы. Для остальных доменов используется основной DNS-профиль. В режиме Cloudflare Gateway запросы через отдельный DNS группы обходят фильтрацию Gateway.</p></details></section>
   <div class="panel-head"><h2>Мои группы</h2>${ob('＋ Создать группу','new-group')}</div><div class="group-grid rule-group-grid">${cards}</div>
   <details class="panel" id="imported-group-panel"><summary>Группы из источников</summary><div id="imported-groups" class="group-grid"></div></details>`;
  alignGroupSummaries(document.querySelector('.rule-group-grid'));
@@ -248,15 +248,6 @@ function searchSummary(search){
  const results=counts.filter(([key])=>search[key]).map(([key,label])=>label+' — '+search[key]);
  return [search.complete?'Каталог перебран':'Идёт поиск',`проверено адресов ${checked} из ${search.total}`,...results].join(' · ');
 }
-function hostsModeForm(){
- return `<section class="panel"><h2>Обработка доменов</h2>
-  <form id="hosts-mode-form">
-   ${toggle('hosts_enabled','Применять локальные записи HOSTS',cfg.hosts_enabled!==false)}
-   <p class="muted">Сначала применяются включённые HOSTS, затем отдельный DNS группы. Остальные домены используют общий профиль. В режиме Cloudflare Gateway запросы к DNS группы проходят вне фильтрации Gateway.</p>
-   <button class="primary">Сохранить режим</button>
-  </form>
- </section>`;
-}
 function groupDomainKey(entry){
  const domain=entry.toLowerCase().replace(/[。．｡]/g,'.').replace(/\.$/,'');
  const zone=domain.startsWith('*.')||domain.startsWith('.');
@@ -288,6 +279,16 @@ function groupDomainList(text){
   else unique.set(key,entry);
  }
  return {unique,duplicates,invalid};
+}
+function groupConflictMessage(keys,id){
+ const owners=new Map();
+ for(const [domain,owner] of Object.entries(cfg.rule_groups||{})){
+  if(owner===id)continue;
+  const key=groupDomainKey(domain);
+  if(keys.has(key))owners.set(key,owner);
+ }
+ const names=new Map((cfg.groups||[]).map(g=>[g.id,g.name]));
+ return [...owners].map(([domain,owner])=>domain+' — «'+(names.get(owner)||owner)+'»').join(', ');
 }
 let aiDomains;
 function supportsAi(domains){
@@ -354,7 +355,7 @@ function groupForm(id='', presetId=''){
  const presetNote=preset?`<p class="muted">${id?`Добавлено в список из шаблона: ${additions.length}. `:''}${skipped?`Правил в других группах: ${skipped}. `:''}Точное имя действует на один домен. Маска *.chatgpt.com охватывает поддомены.</p>`:'';
  modal(id?'Изменить группу':'Новая группа',`<form id="group-form" data-id="${esc(id)}"${preset?" data-preset":""}>${field('id','ID группы',g.id,'text',id||preset?'readonly':'required pattern="[a-z0-9](?:[a-z0-9_]|-){0,47}"')}${field('name','Название',g.name,'text','required maxlength="64"')}<label>Домены и маски этой группы<textarea name="domains" rows="8" placeholder="example.com&#10;*.example.com&#10;.ru">${esc(domains.join('\n'))}</textarea><span class="muted">Можно вводить кириллицу, например *.пример.рф. При сохранении домен переводится в Punycode. Для зоны используйте .ru или *.ru. *example.com включает сам домен и поддомены, *.example.com — только поддомены. lord* ищет в начале имени, *lord* — в любой части (латиница, цифры, дефис и точка). Сначала действует точный домен, затем самая конкретная доменная маска, затем самый длинный фрагмент.</span></label>
   <div class="actions"><button type="button" class="small" data-deduplicate>Удалить дубли</button><span class="muted" role="status" data-duplicates></span></div>
-  ${presetNote}${groupDnsFields(g)}${toggle('enabled','Группа включена',g.enabled)}<button class="primary">Сохранить группу</button></form>`);
+  ${presetNote}${groupDnsFields(g)}${toggle('enabled','Группа включена',g.enabled)}<button class="primary">Сохранить и применить</button></form>`);
  const form=$('#group-form'),input=form.elements.domains;
  function updateAi(){
   const allowed=supportsAi([...groupDomainList(input.value).unique.keys()]);
@@ -371,16 +372,17 @@ function groupForm(id='', presetId=''){
  form.elements.dns_mode.onchange=()=>syncGroupDns(form);
  const remove=form.querySelector('[data-deduplicate]'),status=form.querySelector('[data-duplicates]');
  function updateDuplicates(){
-  const {duplicates,invalid}=groupDomainList(input.value);
+  const {unique,duplicates,invalid}=groupDomainList(input.value);
+  const conflicts=groupConflictMessage(unique,id);
+  input.setCustomValidity(conflicts?'Уже в другой группе: '+conflicts:'');
   remove.disabled=!!invalid||duplicates===0;
-  status.textContent=invalid?'Проверьте домен: '+invalid:'Дублей: '+duplicates;
+  status.textContent=invalid?'Проверьте домен: '+invalid:'Дублей: '+duplicates+(conflicts?' · Уже в другой группе: '+conflicts:'');
  }
  input.addEventListener('input',updateDuplicates);
  remove.addEventListener('click',()=>{
   const {unique,duplicates}=groupDomainList(input.value);
   input.value=[...unique.values()].join('\n');
-  remove.disabled=true;
-  status.textContent='Удалено дублей: '+duplicates;
+  updateDuplicates();
  });
  updateDuplicates();
 }

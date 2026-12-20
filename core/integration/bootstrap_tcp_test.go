@@ -45,13 +45,17 @@ func TestBootstrapTCPWhenUDPDoesNotRespond(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer udp.Close()
-	// UDP socket deliberately never responds; TCP serves real bootstrap records.
+	// UDP socket deliberately never responds; TCP serves an out-of-order alias chain.
 	var calls atomic.Int64
 	server := &dns.Server{Listener: listener, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		calls.Add(1)
 		a := new(dns.Msg).SetReply(q)
 		if q.Question[0].Qtype == dns.TypeA {
-			a.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("127.0.0.1")}}
+			a.Answer = []dns.RR{
+				&dns.A{Hdr: dns.RR_Header{Name: "terminal.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("127.0.0.1")},
+				&dns.CNAME{Hdr: dns.RR_Header{Name: "alias.example.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 5}, Target: "terminal.example."},
+				&dns.CNAME{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 30}, Target: "alias.example."},
+			}
 		}
 		w.WriteMsg(a)
 	})}

@@ -38,6 +38,8 @@ static int listen_address(const char *text, int type) {
     int fd=socket(addr->ai_family,type,0);
     if (fd>=0) {
         int enabled=1;
+        /* Optional receive timestamps; older kernels may omit the ancillary data. */
+        setsockopt(fd,SOL_SOCKET,SO_TIMESTAMPNS,&enabled,sizeof(enabled));
         setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&enabled,sizeof(enabled));
         if (bind(fd,addr->ai_addr,addr->ai_addrlen) ||
             (type==SOCK_STREAM && listen(fd,16))) { close(fd); fd=-1; }

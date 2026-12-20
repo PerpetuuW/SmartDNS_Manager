@@ -24,6 +24,7 @@ const pathNames = {
   ntp: 'NTP bootstrap',
   group: 'DNS группы',
   private_ptr: 'Локальный PTR',
+  truncated_query: 'Усечённый запрос клиента (TC=1)',
 };
 const pathTone = {
   hosts: 'green',
@@ -62,7 +63,7 @@ function ownerName(id) {
 async function runtimeRead(limit = 50, offset = logOffset) {
   const journal = page === 'logs';
   return api(
-    `runtime?limit=${limit}&offset=${journal ? offset : 0}&q=${encodeURIComponent(journal ? logSearch : '')}&path=${encodeURIComponent(journal ? logPath : '')}&summary=${page === 'home' ? 1 : 0}`,
+    `${journal ? 'journal-page' : 'runtime'}?limit=${limit}&offset=${journal ? offset : 0}&q=${encodeURIComponent(journal ? logSearch : '')}&path=${encodeURIComponent(journal ? logPath : '')}&summary=${page === 'home' ? 1 : 0}`,
   );
 }
 function patchLiveNode(current, next) {
@@ -231,6 +232,45 @@ document.addEventListener('change', async (e) => {
     chartMinutes = Number(e.target.value);
     return dashboard();
   }
+  if (e.target.id === 'hosts-mode') {
+    const control=e.target, enabled=control.checked;
+    control.checked=!enabled;
+    control.disabled=true;
+    try {
+      let result=await act('set-hosts-mode',{enabled});
+      while (result.confirmation) {
+        let warning=result.other_changes?'Есть другие сохранённые правки. Применить их вместе с переключением HOSTS?':'Подтвердить массовое изменение записей HOSTS?';
+        if (result.guarded) warning+='\nДобавлено: '+result.diff.added.length+', изменено: '+result.diff.changed.length+', удалено: '+result.diff.removed.length+'.';
+        if (!control.isConnected || !confirm(warning)) return;
+        result=await act('set-hosts-mode',{enabled,confirmation:result.confirmation});
+      }
+      if (!result.applied) throw Error('Не удалось подтвердить применение HOSTS');
+      await load();
+      notice(enabled?'Записи HOSTS включены.':'Записи HOSTS выключены.');
+    } catch (err) {
+      await load();
+      observeError(err.message);
+    } finally { control.disabled=false }
+    return;
+  }
+  if (e.target.matches('[data-profile-toggle]')) {
+    const control=e.target, id=control.dataset.profileToggle;
+    control.disabled=true;
+    try {
+      const before=await act('preview');
+      if(before.diff?.pending_rules && !confirm('Применить также другие сохранённые изменения правил?')){
+        control.checked=namedProfile(id)?.enabled!==false;
+        return;
+      }
+      await save({...cfg,dns_profiles:namedProfiles().map(p=>p.id===id?{...p,enabled:control.checked}:p)});
+      if(page==='profiles')renderProfiles();
+      await preview(true);
+    } catch (err) {
+      control.checked=namedProfile(id)?.enabled!==false;
+      observeError(err.message);
+    } finally { control.disabled=false }
+    return;
+  }
   if (e.target.matches('[data-group-toggle]')) {
     const g = cfg.groups.find((g) => g.id === e.target.dataset.groupToggle);
     g.enabled = e.target.checked;
@@ -254,7 +294,6 @@ document.addEventListener('submit', async (e) => {
       'named-profile-form',
       'group-form',
       'group-assignment',
-      'hosts-mode-form',
       'dns-subscription-form',
       'manual-catalog-form',
     ].includes(f.getAttribute('id'))
@@ -305,26 +344,6 @@ document.addEventListener('submit', async (e) => {
       logOffset = 0;
       return await journalPage('filter');
     }
-    if (f.id === 'hosts-mode-form') {
-      const previous = cfg.hosts_enabled;
-      if (
-        previous &&
-        !v.hosts_enabled &&
-        !confirm('Отключить локальные записи HOSTS после применения изменений?')
-      ) {
-        f.elements.hosts_enabled.checked = true;
-        return;
-      }
-      cfg.hosts_enabled = !!v.hosts_enabled;
-      try {
-        await save();
-      } catch (error) {
-        cfg.hosts_enabled = previous;
-        throw error;
-      }
-      notice('Режим HOSTS сохранён. Примените изменения.');
-      return await groupsPage();
-    }
     if (f.id === 'named-profile-form') return await saveProfile(f, v);
     if (f.getAttribute('id') === 'group-form') {
       const id = v.id,
@@ -334,6 +353,8 @@ document.addEventListener('submit', async (e) => {
       if (!old && groups.some((group) => group.id === id)) throw Error('Такой ID группы уже существует');
       const { unique, invalid } = groupDomainList(v.domains);
       if (invalid) throw Error('Проверьте домен: ' + invalid);
+      const conflict=groupConflictMessage(unique,old);
+      if(conflict)throw Error('Уже в другой группе: '+conflict);
       const domains = [...unique.keys()];
       const available = domains.filter(
         (domain) =>
@@ -350,10 +371,13 @@ document.addEventListener('submit', async (e) => {
       for (const [domain, groupId] of Object.entries(assignments))
         if (groupId === id) delete assignments[domain];
       for (const domain of available) assignments[domain] = id;
-      await save({...cfg,groups:nextGroups,rule_groups:assignments});
-      $('#modal').close();
-      notice('Группа сохранена. Просмотрите и примените изменения HOSTS.');
-      return render();
+      f.inert=true;
+      try {
+        await save({...cfg,groups:nextGroups,rule_groups:assignments});
+        $('#modal').close();
+        await preview(true);
+      } finally { f.inert=false }
+      return;
     }
     if (f.getAttribute('id') === 'group-assignment') {
       const prior = JSON.parse(JSON.stringify(cfg));

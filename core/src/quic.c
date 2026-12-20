@@ -176,9 +176,9 @@ static struct quic_state *create_connection(struct upstream *server,const char *
     state->remote_size=address->ai_addrlen;
     memcpy(&state->remote,address->ai_addr,address->ai_addrlen);
     state->fd=socket(address->ai_family,SOCK_DGRAM,0);
-    server->isolation_mark=dns_mark_upstream(state->fd,ip);
     freeaddrinfo(address);
-    if (state->fd<0 || fcntl(state->fd,F_SETFL,O_NONBLOCK) ||
+    if (dns_mark_upstream(state->fd,ip,&server->isolation_mark) ||
+        fcntl(state->fd,F_SETFL,O_NONBLOCK) ||
         connect(state->fd,(struct sockaddr *)&state->remote,state->remote_size)) goto failed;
     state->local_size=sizeof(state->local);
     if (getsockname(state->fd,(struct sockaddr *)&state->local,&state->local_size)) goto failed;

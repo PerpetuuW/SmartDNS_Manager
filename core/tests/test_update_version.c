@@ -2,7 +2,16 @@
 #include <assert.h>
 #include "../../manager/src/update.c"
 
-int main(void) {
+int main(int argc,char **argv) {
+  if (argc==2 || argc==3) {
+    assert(!strcmp(argv[1],"--router-clock"));
+    time_t at=argc==3 ? (time_t)strtoll(argv[2],NULL,10) : time(NULL);
+    struct tm local;
+    char text[64];
+    assert(router_times(at,&local,0,NULL) && strftime(text,sizeof(text),"%Y-%m-%d %H:%M %z",&local));
+    puts(text);
+    return 0;
+  }
   const char *ordered[] = {"0.10.1", "0.10.2-test.1", "0.10.2-test.2",
                            "0.10.2-test.10", "0.10.2", "0.10.3-test.1"};
   for (size_t i = 0; i < sizeof(ordered)/sizeof(*ordered); i++)

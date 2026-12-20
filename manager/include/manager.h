@@ -94,6 +94,7 @@ void m_query_parameter(const char *, const char *, char *, size_t);
 J *m_resources(void);
 J *m_router_resources(void);
 J *m_default(void);
+void m_journal_preferences(J *, J *);
 J *m_named_profile(J *config, const char *id);
 int m_validate(struct manager *, J *);
 int m_interval_minutes(J *settings);
@@ -126,6 +127,7 @@ J *m_compare(J *, J *);
 int m_seed(struct manager *, const char *, size_t);
 int m_update(struct manager *, bool, const char *, bool);
 int m_apply(struct manager *, struct preview *, const char *);
+bool m_rule_config_changed(J *active,J *desired,bool copy_changes);
 J *m_snapshot(struct manager *);
 int m_backup(struct manager *, J *);
 J *m_backups(struct manager *);
@@ -151,7 +153,7 @@ int m_https(struct manager *, const char *, const char *, bool, struct buffer *,
             int *);
 enum probe_failure_kind { PROBE_TCP=-2, PROBE_TLS_RETRY=-3, PROBE_CERT=-4, PROBE_HTTP=-5 };
 int m_https_probe(struct manager *, const char *, const char *, uint64_t,
-                  struct buffer *, int *, bool *, size_t);
+                  struct buffer *, int *, bool *, size_t,const char *form);
 J *m_check_ip(struct manager *, const char *, const char *);
 J *m_check_ip_until(struct manager *, const char *, const char *, uint64_t);
 J *m_diagnose(struct manager *, const char *, const char *);
@@ -169,6 +171,7 @@ int m_update_main(int, char **);
 int m_manager_lock(struct manager *);
 int m_schedule_cli(struct manager *, int, char **);
 void m_update_tick(struct manager *, time_t);
+void m_router_clock_init(void);
 bool m_valid_schedule(J *);
 void m_update_http(struct manager *, const char *, const char *, bool, int,
                    const char *, size_t, size_t, struct response *);

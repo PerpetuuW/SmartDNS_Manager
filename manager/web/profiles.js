@@ -2,7 +2,8 @@
 const namedProfiles=()=>cfg.dns_profiles||[];
 const namedProfile=id=>namedProfiles().find(p=>p.id===id);
 const profileUsers=id=>(cfg.groups||[]).filter(g=>g.dns_profile_id===id);
-const profileTitle=g=>'Профиль · '+(namedProfile(g.dns_profile_id)?.name||'не найден');
+const profileTitle=g=>'Профиль · '+(namedProfile(g.dns_profile_id)?.name||'не найден')+
+ (namedProfile(g.dns_profile_id)?.enabled===false?' · выключен в настройках':'');
 function profileTabs(){
  const tabs=[['profiles','Профили'],['dns','Состояние серверов'],['dns-catalog','Каталог Smart DNS']];
  return `<div class="profile-bar"><div class="profile-tabs" role="group" aria-label="Разделы DNS-профилей">${tabs.map(([key,label])=>
@@ -15,17 +16,21 @@ function mainProfile(p){
   upstreams:p.gateway_endpoints?.length?p.gateway_endpoints:(p.endpoint?[p.endpoint]:[]),
   fallbacks:p.allow_fallback?[...p.upstreams,...p.fallbacks]:[]};
 }
+let profileState={};
 function profileCard(p,main=false){
  const gateway=p.mode==='gateway',attr=main?'':'data-id="'+esc(p.id)+'"';
  const users=main?(cfg.groups||[]).filter(g=>groupDnsMode(g)==='default'):profileUsers(p.id);
+ const applied=profileState.active_profiles?.[p.id],desired=p.enabled!==false;
+ const pending=!main && (applied!==desired || users.some(g=>profileState.changed?.[g.id]));
  const statusLink='#dns?profile='+encodeURIComponent(main?'main':'profile:'+p.id);
  const count=(n,label)=>`<span><strong>${n}</strong>${label}</span>`;
  return `<section class="panel named-profile${main?' main-profile':''}">
   <div class="panel-head"><h2 class="group-heading">${icon(main?'globe':'layers')}${main?'Основной DNS':esc(p.name)}</h2>
-   ${main?'<span class="chip">По умолчанию</span>':''}</div>
+   ${main?'<span class="chip">По умолчанию</span>':`<input type="checkbox" data-profile-toggle="${esc(p.id)}" aria-label="Включить профиль ${esc(p.name)}" ${p.enabled===false?'':'checked'}>`}</div>
   <a class="profile-counts" href="${statusLink}" aria-label="Состояние серверов: ${main?'Основной DNS':esc(p.name)}, основных ${p.upstreams.length}, резервных ${p.fallbacks.length}">${count(p.upstreams.length,'Основные')}${count(p.fallbacks.length,'Резервные')}<span class="counts-arrow" aria-hidden="true">→</span></a>
   <div class="profile-server"><b>${gateway?'Cloudflare Gateway':esc(p.upstreams[0]||'Нет серверов')}</b>
    <span class="muted">${p.server_selection==='fastest'?'Авто по задержке':'По порядку'}</span></div>
+  ${pending?`<p class="muted">Ожидает применения. ${applied===undefined?'Профиль ещё не подтверждён.':applied?'Действующий профиль включён.':'Действующий профиль выключен.'}</p>${btn('Применить сохранённые изменения','apply-rules','small')}`:p.enabled===false?'<p class="muted">Профиль выключен. Группы используют основной DNS.</p>':''}
   <div class="profile-users">${main?'Для всех доменов без отдельного DNS':''}${users.map(g=>ob(esc(g.name),'edit-group','data-id="'+esc(g.id)+'"','chip')).join('')||(main?'':'Пока не назначен')}</div>
   <div class="actions">${main?btn('Изменить','edit-profile','small'):ob('Изменить','profile-edit',attr,'small')}
    ${gateway?'':ob('Копировать',main?'copy-main':'profile-copy',attr,'small')}
@@ -37,8 +42,9 @@ function renderProfiles(){
   profileCard(mainProfile(dnsDraft),true)+namedProfiles().map(p=>profileCard(p)).join('')+'</div>';
 }
 async function profilesPage(){
- const p=await api('dns-profile');
+ const [p,state]=await Promise.all([pageRead('dns-profile'),pageRead('group-changes')]);
  if(page!=='profiles')return;
+ profileState=state;
  dnsDraft=p;
  renderProfiles();
 }
@@ -60,7 +66,7 @@ async function saveProfile(f,v){
  const name=v.name.trim(),list=text=>text.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
  if(name.toLowerCase()==='основной dns'&&namedProfile(id)?.name!==name)throw Error('Это название занято основным профилем');
  if(!name||profiles.some(p=>p.id!==id&&p.name.toLowerCase()===name.toLowerCase()))throw Error('Укажите уникальное название профиля');
- const p={id,name,server_selection:v.server_selection,upstreams:list(v.upstreams),fallbacks:list(v.fallbacks)};
+ const p={...(f.dataset.id?namedProfile(id):{}),id,name,server_selection:v.server_selection,upstreams:list(v.upstreams),fallbacks:list(v.fallbacks)};
  if(!p.upstreams.length)throw Error('Укажите хотя бы один основной сервер');
  const next=f.dataset.id?profiles.map(item=>item.id===id?p:item):[...profiles,p];
  f.inert=true;

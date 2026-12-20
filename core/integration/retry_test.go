@@ -683,7 +683,22 @@ func TestNormalStale(t *testing.T) {
 
 func TestNormalPersistentOutage(t *testing.T) {
 	var count atomic.Int32
+	var healthy atomic.Bool
+	healthy.Store(true)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if healthy.Load() {
+			wire, _ := io.ReadAll(r.Body)
+			q := new(dns.Msg)
+			if err := q.Unpack(wire); err != nil {
+				t.Error(err)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			reply, _ := new(dns.Msg).SetReply(q).Pack()
+			w.Header().Set("Content-Type", "application/dns-message")
+			w.Write(reply)
+			return
+		}
 		io.Copy(io.Discard, r.Body)
 		count.Add(1)
 		w.WriteHeader(503)
@@ -702,6 +717,35 @@ func TestNormalPersistentOutage(t *testing.T) {
 		}
 		return d
 	}
+	// Grow the real pool immediately before an outage, with both client transports.
+	done := make(chan error, 32)
+	for i := 0; i < cap(done); i++ {
+		go func(i int) {
+			q := new(dns.Msg).SetQuestion(fmt.Sprintf("healthy-%d.test.", i), dns.TypeA)
+			a, _, err := (&dns.Client{Net: []string{"tcp", "udp"}[i%2]}).Exchange(q, addr)
+			if err == nil && a.Rcode != 0 {
+				err = fmt.Errorf("rcode %d", a.Rcode)
+			}
+			done <- err
+		}(i)
+	}
+	for i := 0; i < cap(done); i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	pool := readNetwork(t, control)["worker_pool"].(map[string]any)
+	// Linux-user QEMU may reject SO_TIMESTAMPNS with ENOPROTOOPT.
+	// Native Linux still has to exercise both receive timestamp paths.
+	qemuUser := os.Getenv("SDM_TEST_QEMU_USER_MODE") == "1"
+	if pool["peak"].(float64) <= 4 || pool["udp_received"].(float64) != 16 || pool["tcp_received"].(float64) != 16 ||
+		(!qemuUser && pool["prequeue_samples"].(float64) < 32) {
+		t.Fatal(pool)
+	}
+	if qemuUser && pool["prequeue_samples"].(float64) < 32 {
+		t.Logf("QEMU receive timestamp coverage: UDP %v/16, TCP %v/16", pool["udp_timestamped"], pool["tcp_timestamped"])
+	}
+	healthy.Store(false)
 	if ask(0) == 0 || ask(1) == 0 {
 		t.Fatal("failed to prime outage")
 	}
@@ -733,7 +777,28 @@ func TestNormalPersistentOutage(t *testing.T) {
 	}
 	t.Logf("persistent outage: %d exchanges, %.0f skipped", n, skipped)
 	event := history[0].(map[string]any)
-	t.Logf("queue %v ms, deferred %v ms", event["max_queue_ms"], event["max_deferred_ms"])
+	for _, sample := range []map[string]any{pool, event} {
+		udp := sample["udp_timestamped"].(float64)
+		tcp := sample["tcp_timestamped"].(float64)
+		if udp > sample["udp_received"].(float64) || tcp > sample["tcp_received"].(float64) ||
+			udp+tcp != sample["prequeue_samples"].(float64) {
+			t.Fatal("inconsistent timestamp coverage", sample)
+		}
+	}
+	t.Logf("growth %v us, offset %v ms, socket max %v us, prequeue max %v us, samples %v", event["growth_us"], event["growth_offset_ms"], event["max_socket_us"], event["max_prequeue_us"], event["prequeue_samples"])
+	if event["growth_us"] == nil || event["growth_offset_ms"].(float64) > 0 {
+		t.Fatal(event)
+	}
+	if (!qemuUser || pool["udp_timestamped"].(float64) == 16) && event["prequeue_samples"].(float64) < 32 {
+		t.Fatal("missing receive timestamps in incident", event)
+	}
+	if event["prequeue_samples"].(float64) > 0 && event["max_socket_us"].(float64) > event["max_prequeue_us"].(float64) {
+		t.Fatal("inconsistent receive timestamps in incident", event)
+	}
+	t.Logf("queue %v ms, deferred %v ms, samples %v", event["max_queue_ms"], event["max_deferred_ms"], event["queue_samples"])
+	if event["queue_samples"].(float64) < 32 {
+		t.Fatal(event)
+	}
 	if event["max_deferred_ms"].(float64) > 900 || event["max_deferred_ms"].(float64) == 0 ||
 		event["stale_misses"].(float64) < skipped || event["transports"].(map[string]any)["DoH"] == nil {
 		t.Fatal(event)
@@ -742,6 +807,7 @@ func TestNormalPersistentOutage(t *testing.T) {
 
 func TestNonrecursiveRefusal(t *testing.T) {
 	var fallback atomic.Int32
+	var truncated atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		q := new(dns.Msg)
@@ -750,7 +816,17 @@ func TestNonrecursiveRefusal(t *testing.T) {
 			return
 		}
 		a := new(dns.Msg).SetReply(q)
+		if q.Truncated {
+			truncated.Add(1)
+		}
 		if r.URL.Path == "/main" {
+			if q.Question[0].Name == "rd-slow.test." {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(4 * time.Second):
+				}
+				return
+			}
 			a.Rcode = dns.RcodeRefused
 		} else {
 			if q.Question[0].Name == "rd-check.test." {
@@ -767,7 +843,30 @@ func TestNonrecursiveRefusal(t *testing.T) {
 	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	addr, _ := testResolver(t, "", "ca_file "+ca+"\nupstream "+srv.URL+"/main\nfallback "+srv.URL+"/reserve\n")
+	addr, ctl := testResolver(t, "", "ca_file "+ca+"\nupstream "+srv.URL+"/main\nfallback "+srv.URL+"/reserve\n")
+	t.Run("truncated_query", func(t *testing.T) {
+		for _, network := range []string{"tcp", "udp"} {
+			for _, rd := range []bool{false, true} {
+				q := new(dns.Msg).SetQuestion("truncated.test.", dns.TypeA)
+				q.RecursionDesired, q.Truncated = rd, true
+				q.SetEdns0(1232, false)
+				a, _, err := (&dns.Client{Net: network}).Exchange(q, addr)
+				if err != nil || a.Rcode != dns.RcodeFormatError || a.Truncated ||
+					a.RecursionDesired != rd || !a.RecursionAvailable || a.Id != q.Id ||
+					len(a.Question) != 1 || a.Question[0] != q.Question[0] || len(a.Answer) != 0 || a.IsEdns0() == nil {
+					t.Fatalf("%s RD=%v: reply=%v err=%v", network, rd, a, err)
+				}
+			}
+		}
+		if n := truncated.Load(); n != 0 {
+			t.Fatalf("upstream received %d truncated queries", n)
+		}
+		snap := readNetwork(t, ctl)
+		if snap["rd0_replies"].(map[string]any)["FORMERR"] != float64(2) ||
+			snap["paths"].(map[string]any)["truncated_query"] != float64(4) || snap["errors"] != float64(0) {
+			t.Fatalf("unexpected counters: %v %v", snap["rd0_replies"], snap["paths"])
+		}
+	})
 	for i, rd := range []bool{false, true} {
 		q := new(dns.Msg).SetQuestion("rd-check.test.", dns.TypeA)
 		q.RecursionDesired = rd
@@ -776,4 +875,34 @@ func TestNonrecursiveRefusal(t *testing.T) {
 			t.Fatalf("RD=%v: reply=%v reserve=%d err=%v", rd, a, fallback.Load(), err)
 		}
 	}
+	before := readNetwork(t, ctl)
+	q := new(dns.Msg).SetQuestion("rd-slow.test.", dns.TypeA)
+	q.RecursionDesired = false
+	a, _, err := (&dns.Client{Timeout: 4 * time.Second}).Exchange(q, addr)
+	if err != nil || a.Rcode != dns.RcodeSuccess {
+		t.Fatalf("reserve reply: %v %v", a, err)
+	}
+	after := readNetwork(t, ctl)
+	if before["rd0_replies"].(map[string]any)["REFUSED"] != float64(1) ||
+		after["rd0_replies"].(map[string]any)["NOERROR"] != float64(1) ||
+		after["attempt_timeouts"].(float64)-before["attempt_timeouts"].(float64) != 1 ||
+		after["rd0_attempt_timeouts"].(float64)-before["rd0_attempt_timeouts"].(float64) != 1 {
+		t.Fatalf("RD=0: %v, attempt timeouts: %v/%v", after["rd0_replies"], after["rd0_attempt_timeouts"], after["attempt_timeouts"])
+	}
+	res, err := ctl.Get("http://localhost/journal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var entries []map[string]any
+	if err = json.NewDecoder(res.Body).Decode(&entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range entries {
+		if row["domain"] == "rd-slow.test" && row["rd"] == false && row["rcode"] == "NOERROR" {
+			return
+		}
+	}
+	t.Fatal("missing successful RD=0 journal row")
+
 }

@@ -87,6 +87,19 @@ void pool_snapshot(struct worker_pool *p,struct json_object *result) {
     json_number(o,"peak",p->peak);
     json_number(o,"busy",p->active_normal+p->active_ai);
     json_number(o,"expansions",p->expansions);
+    if (p->expansions) {
+        json_number(o,"last_growth_us",p->last_growth_us);
+        json_number(o,"max_growth_us",p->max_growth_us);
+    }
+    json_number(o,"udp_received",p->received[0]);
+    json_number(o,"udp_timestamped",p->timestamped[0]);
+    json_number(o,"tcp_received",p->received[1]);
+    json_number(o,"tcp_timestamped",p->timestamped[1]);
+    json_number(o,"prequeue_samples",p->prequeue_samples);
+    if (p->prequeue_samples) {
+        json_number(o,"max_prequeue_us",p->max_prequeue_us);
+        json_number(o,"max_socket_us",p->max_socket_us);
+    }
     json_number(o,"max_ready",p->max_ready);
     json_number(o,"oldest_ms",d.age);
     json_number(o,"max_ms",p->max_wait);
@@ -121,6 +134,12 @@ static unsigned resource_limit(struct worker_pool *p) {
         fclose(f);
     }
     return cap;
+}
+
+uint64_t clock_us(clockid_t clock) {
+    struct timespec ts;
+    clock_gettime(clock,&ts);
+    return (uint64_t)ts.tv_sec*1000000+ts.tv_nsec/1000;
 }
 
 static int adjust_pool(struct worker_pool *p,int wait) {
@@ -167,6 +186,7 @@ static int adjust_pool(struct worker_pool *p,int wait) {
         if (!p->count) goto done;
         if (target>p->resource_limit) target=p->resource_limit;
         unsigned old=p->live;
+        uint64_t begin_us=clock_us(CLOCK_MONOTONIC);
         while (p->live<target) {
             if (pool_start(p,p->live)) { p->next_check=now+1000; break; }
             p->live++;
@@ -175,6 +195,10 @@ static int adjust_pool(struct worker_pool *p,int wait) {
             p->normal_limit=p->live-p->reserve_ai;
             if (p->live>p->peak) p->peak=p->live;
             p->expansions++;
+            uint64_t end_us=clock_us(CLOCK_MONOTONIC);
+            p->last_growth_us=end_us-begin_us;
+            if (p->last_growth_us>p->max_growth_us) p->max_growth_us=p->last_growth_us;
+            network_pool_growth(end_us/1000,p->last_growth_us);
             pthread_cond_broadcast(&p->ready);
         }
     }
@@ -215,6 +239,17 @@ bool enqueue(struct worker_pool *pool,struct dns_job job) {
             if (owner) job.owner=f;
             else job.waiting=f;
             pthread_mutex_unlock(&cache_lock);
+        }
+        if (!job.probe && !job.queued_at) pool->received[!!job.tcp]++;
+        if (job.received_us && !job.queued_at) {
+            uint64_t now=clock_us(CLOCK_REALTIME);
+            if (now>=job.received_us && now-job.received_us>=job.socket_us) {
+                job.prequeue_us=now-job.received_us;
+                pool->prequeue_samples++;
+                pool->timestamped[!!job.tcp]++;
+                if (job.socket_us>pool->max_socket_us) pool->max_socket_us=job.socket_us;
+                if (job.prequeue_us>pool->max_prequeue_us) pool->max_prequeue_us=job.prequeue_us;
+            } else job.received_us=0;
         }
         pool->bytes+=job.size;
         job.queued_at=dns_now_ms();
@@ -318,11 +353,38 @@ void tcp_remove(struct tcp_inputs *inputs,size_t i,bool handed_off) {
 }
 
 /* 0 waits for more bytes, 1 hands a complete frame to the dispatcher. */
+/* For TCP use the timestamp of the read completing the length-prefixed
+ * frame. Time spent waiting for the client to send its tail is not backlog. */
+static ssize_t receive_timestamped(int fd,void *buf,size_t size,int flags,
+                                   struct sockaddr_storage *peer,socklen_t *peer_size,uint64_t *received_us,uint64_t *socket_us) {
+    struct iovec vec={buf,size};
+    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(struct timespec))]; } control;
+    struct msghdr msg={.msg_iov=&vec,.msg_iovlen=1,.msg_control=control.data,
+                       .msg_controllen=sizeof(control.data),.msg_name=peer,.msg_namelen=peer_size ? *peer_size : 0};
+    ssize_t n=recvmsg(fd,&msg,flags);
+    if (n<=0) return n;
+    if (peer_size) *peer_size=msg.msg_namelen;
+    *received_us=0;
+    struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
+    if (c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SO_TIMESTAMPNS &&
+        c->cmsg_len>=CMSG_LEN(sizeof(struct timespec))) {
+        struct timespec ts;
+        memcpy(&ts,CMSG_DATA(c),sizeof(ts));
+        uint64_t stamp=(uint64_t)ts.tv_sec*1000000+ts.tv_nsec/1000;
+        uint64_t now=clock_us(CLOCK_REALTIME);
+        if (stamp && now>=stamp) {
+            *received_us=stamp;
+            *socket_us=now-stamp;
+        }
+    }
+    return n;
+}
+
 static int tcp_read_frame(struct tcp_inputs *inputs,struct tcp_input *in) {
     for (;;) {
         uint8_t *p=in->data ? in->data : in->header;
         size_t left=(in->data ? in->size : 2)-in->used;
-        ssize_t n=recv(in->peer.fd,p+in->used,left,MSG_DONTWAIT);
+        ssize_t n=receive_timestamped(in->peer.fd,p+in->used,left,MSG_DONTWAIT,NULL,NULL,&in->received_us,&in->socket_us);
         if (n<0 && errno==EINTR) continue;
         if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
         if (n<=0) return -1;
@@ -368,7 +430,7 @@ static void tcp_dispatch(struct tcp_inputs *inputs,size_t i,struct worker_pool *
         return;
     }
     struct dns_job job={.tcp=true,.fd=in->peer.fd,.tcp_queries=in->peer.queries,
-        .tcp_deadline=in->peer.deadline,.started=in->started,.query=in->data,.size=in->size};
+        .tcp_deadline=in->peer.deadline,.started=in->started,.received_us=in->received_us,.socket_us=in->socket_us,.query=in->data,.size=in->size};
     job.peer_size=sizeof(job.peer);
     if (getpeername(job.fd,(struct sockaddr *)&job.peer,&job.peer_size)) {
         tcp_remove(inputs,i,false);
@@ -427,6 +489,7 @@ static int drain_ai_deadlines(struct worker_pool *pool,struct tcp_inputs *inputs
         }
         struct dns_job job=take_job(pool,i);
         pthread_mutex_unlock(&pool->mutex);
+        network_wait_result(false,NULL,job.queue_ms,job.deferred_ms,job.started,&job);
         size_t length=expire_ai(pool->root,pool->hosts,&job,answer);
         if (!job.tcp) {
             answer_udp(job.fd,&job.peer,job.peer_size,job.query,job.size,answer,length);
@@ -471,6 +534,8 @@ void receive_clients(struct worker_pool *pool,struct tcp_inputs *inputs,int udp,
     if (ready[1].revents&POLLIN) {
         int fd=accept(tcp,NULL,NULL);
         if (fd>=0) {
+            int timestamps=1;
+            setsockopt(fd,SOL_SOCKET,SO_TIMESTAMPNS,&timestamps,sizeof(timestamps));
             struct timeval timeout={2,0};
             setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
             tcp_watch(inputs,(struct tcp_peer){fd,0,now+8000});
@@ -478,7 +543,7 @@ void receive_clients(struct worker_pool *pool,struct tcp_inputs *inputs,int udp,
     }
     if (ready[0].revents&POLLIN) {
         struct dns_job job={.fd=udp,.peer_size=sizeof(job.peer),.query=query,.started=now};
-        ssize_t n=recvfrom(udp,query,DNS_MAX_PACKET,0,(struct sockaddr *)&job.peer,&job.peer_size);
+        ssize_t n=receive_timestamped(udp,query,DNS_MAX_PACKET,0,&job.peer,&job.peer_size,&job.received_us,&job.socket_us);
         if (n<12) return;
         job.size=(size_t)n;
         size_t length=fast_local(pool->root,pool->hosts,&job,answer);
@@ -748,9 +813,9 @@ void *worker_run(void *opaque) {
             release_slot(pool,&job,config,NULL,0);
             continue;
         }
-        if (config->ordinary_wait || config->stale_status || (job.deferred_ms && !*config->last_group))
-            network_wait_result(config->ordinary_wait,config->stale_status,job.queue_ms,job.deferred_ms);
-        bool waited_for_reply=job.waiting && job.deferred_ms && atomic_load(&job.waiting->done);
+        network_wait_result(config->ordinary_wait,config->stale_status,job.queue_ms,job.deferred_ms,job.started,&job);
+        bool waited_for_reply=!result && (config->shared_reply ||
+            (job.waiting && job.deferred_ms && !strcmp(config->last_path,"cache")));
         if (job.waiting) {
             pthread_mutex_lock(&cache_lock);
             flight_release(job.waiting);
@@ -781,6 +846,10 @@ void *worker_run(void *opaque) {
             decorate_event(event,config);
             if (event && config->ai_attempted && (answer[3]&15) && !config->ai_note)
                 json_string(event,"ai_note","attempted");
+            if (event && job.received_us) {
+                json_number(event,"prequeue_us",job.prequeue_us);
+                json_number(event,"client_socket_us",job.socket_us);
+            }
             if (event) json_number(event,"queue_ms",job.queue_ms);
             if (event && job.deferred_ms) json_number(event,"deferred_ms",job.deferred_ms);
             if (event && waited_for_reply) json_object_object_add(event,"waited_for_reply",json_object_new_boolean(true));
@@ -794,8 +863,9 @@ void *worker_run(void *opaque) {
             struct dns_question q;
             if (!dns_question(job.query,job.size,&q)) {
                 pthread_mutex_lock(&telemetry_lock);
-                telemetry_count_reply(root->telemetry,&q,config->last_path,dns_u16(answer+2)&15,elapsed,
-                                      config->ai_request,config->ai_note ? config->ai_note : config->ai_attempted ? "attempted" : NULL);
+                telemetry_count_reply(root->telemetry,&q,config->last_path,dns_u16(answer+2)&15,(job.query[2]&1)!=0,elapsed,
+                                      config->ai_request,config->ai_note ? config->ai_note : config->ai_attempted ? "attempted" : NULL,
+                                      waited_for_reply,job.deferred_ms || !strcmp(config->last_origin,"stale"));
                 pthread_mutex_unlock(&telemetry_lock);
             }
         }

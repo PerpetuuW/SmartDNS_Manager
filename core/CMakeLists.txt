@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-set(SMARTDNS_VERSION "0.10.2")
+set(SMARTDNS_VERSION "0.10.3")
 string(REGEX MATCH "^([0-9]+[.][0-9]+[.][0-9]+)(-test[.][1-9][0-9]*)?$" valid_version "${SMARTDNS_VERSION}")
 if(NOT valid_version)
     message(FATAL_ERROR "Invalid SmartDNS version: ${SMARTDNS_VERSION}")

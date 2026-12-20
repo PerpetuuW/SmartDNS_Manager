@@ -10,6 +10,7 @@ types = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
+    ".webp": "image/webp",
 }
 
 
@@ -37,7 +38,9 @@ files["index.html"] = tab_script.sub(b"", files["index.html"])
 
 for number, filename in enumerate(sorted(files)):
     path = web / filename
-    raw = files[filename].replace(b"{{MANAGER_VERSION}}", version)
+    raw = files[filename]
+    if path.suffix in (".html", ".css", ".js"):
+        raw = raw.replace(b"{{MANAGER_VERSION}}", version)
     data = gzip.compress(raw, compresslevel=9, mtime=0)
     name = f"asset_{number}"
     text.extend(array(name, data))

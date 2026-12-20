@@ -22,7 +22,7 @@ void catalog_add_manual(J *, J *);
 #define AI_ALTERNATIVE_SECONDS 1800
 #define AI_RECENT_SUCCESS_SECONDS 7200
 enum evidence { AI_FAILED, AI_UNKNOWN, AI_CF_CHALLENGE, AI_CONFIRMED, AI_BLOCKED, AI_CLAUDE_BROWSER };
-enum check_kind { AI_TRACE, AI_CLAUDE_TRACE, AI_GOOGLE_API, AI_GROK_APP, AI_CHATGPT_WEB, AI_CLAUDE_WEB, AI_GEMINI_WEB, AI_GROK_WEB, AI_OPENROUTER_API, AI_OPENROUTER_WEB };
+enum check_kind { AI_TRACE, AI_CLAUDE_TRACE, AI_GOOGLE_API, AI_GROK_APP, AI_CHATGPT_WEB, AI_CLAUDE_WEB, AI_GEMINI_WEB, AI_GROK_WEB, AI_OPENROUTER_API, AI_OPENROUTER_WEB, AI_GEMINI_LOCATION };
 struct ai_candidate { const char *id, *name, *url; };
 enum aaaa_quality { AAAA_UNKNOWN, AAAA_POOR, AAAA_GOOD };
 /* Only repeated transient failures are shared within one scan. */
@@ -46,6 +46,7 @@ struct ai_probe {
   unsigned dns_ok, errors, timeouts, tls_ok, transport_errors;
   enum evidence services[DNS_AI_SERVICE_COUNT];
   enum aaaa_quality gemini_api, gemini_web;
+  char gemini_region[64];
 };
 /* Full telemetry is capped at eight endpoints. Keep just a verdict and a
  * retry time per eligible catalog entry so eviction cannot erase a sweep. */
@@ -66,6 +67,7 @@ size_t catalog_candidates(J *catalog, struct ai_candidate list[AI_MAX_CANDIDATES
 
 /* ai_probe.c */
 enum aaaa_quality gemini_quality(const struct ai_probe *probe);
+bool gemini_region_supported(const char *country);
 unsigned candidate_budget(unsigned profile);
 bool candidate_score(struct manager *m, const char *url, unsigned profile,
                             const struct bootstrap_servers *boot, uint8_t *wire,

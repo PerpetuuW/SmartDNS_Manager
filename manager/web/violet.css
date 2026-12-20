@@ -170,13 +170,21 @@ html:root[data-theme][data-simple] {--glass-base:var(--panel);--glass-light:var(
 }
 .journal-toolbar {flex-wrap:wrap;gap:6px 12px;color:var(--muted);font-size:13px}
 #journal-counts {margin-right:auto;font-variant-numeric:tabular-nums}
+.journal-capacity {display:flex;align-items:center;gap:6px;margin:0}
+.journal-files :is(button,a.button),.journal-capacity select {box-sizing:border-box;height:34px;margin:0}
+.journal-capacity select {width:auto;min-height:34px;padding:4px 8px}
 .journal-pages,.journal-files {white-space:nowrap}
 #journal-range {margin-right:4px;font-variant-numeric:tabular-nums}
 .journal-toolbar :is(button,a.button) {font-size:13px;min-height:34px;padding:5px 9px}
 .journal-toolbar .journal-pages button {width:34px;padding:0}
 .journal-toggle {position:relative;gap:2px}
 .journal-toolbar button[role=switch] {padding-inline:0;gap:6px}
-.journal-toolbar button.journal-help {
+.records-panel>.panel-head {justify-content:flex-start;align-items:center;flex-wrap:wrap}
+.records-panel>.panel-head>.actions {margin-inline-start:auto}
+.hosts-mode {position:relative;display:flex;align-items:center;gap:8px;width:fit-content;max-width:100%;margin:0}
+.hosts-mode .toggle {margin:0}
+.hosts-mode .journal-tip {left:0;right:auto}
+.hosts-mode button.journal-help,.journal-toolbar button.journal-help {
  border-radius:50%;width:24px;height:24px;min-height:24px;padding:0;color:var(--muted)
 }
 .journal-tip {
@@ -195,7 +203,7 @@ html:root[data-theme][data-simple] {--glass-base:var(--panel);--glass-light:var(
 }
 @media(max-width:800px){
  .journal-toolbar {display:grid;grid-template-columns:1fr auto;gap:6px}
- .journal-files,.journal-toggle {grid-column:1/-1}
+ .journal-files,.journal-toggle,.journal-capacity {grid-column:1/-1}
  .journal-files>* {flex:1;text-align:center}
  .journal-tip {left:0}
  #journal-filters {grid-template-columns:minmax(0,1fr) auto}
@@ -210,6 +218,36 @@ html:root[data-theme][data-simple] {--glass-base:var(--panel);--glass-light:var(
 .logo .snow-cap {display:none}
 html[data-winter] .logo {position:relative}
 html[data-winter] .logo .snow-cap {display:block;position:absolute;top:-9%;left:0;width:94%;height:auto;pointer-events:none}
+.winter-tree,.world-map {display:none}
+html[data-winter]:not([data-simple]) .overview-metrics .card:nth-child(2) {container:total-requests / inline-size}
+@container total-requests (min-width:235px) {
+  .winter-tree {
+    display:block;position:absolute;right:10px;bottom:8px;width:clamp(72px,29cqw,160px);height:76%;
+    background:url('/winter-tree.webp') right bottom / contain no-repeat;pointer-events:none;
+  }
+  .overview-metrics .card:nth-child(2)>div {min-width:0;max-width:calc(100% - clamp(72px,29cqw,160px) - 6px);overflow-wrap:anywhere}
+}
+html:not([data-winter]):not([data-simple]) .overview-metrics .card:nth-child(2) {container:total-map / inline-size}
+@container total-map (min-width:235px) {
+  .world-map {
+    display:block;position:absolute;z-index:-1;right:3%;bottom:14%;width:56%;aspect-ratio:2.4;
+    background:url('/world-map.webp') center / 100% 100% no-repeat;
+    mask-image:linear-gradient(to right,transparent,#000 16%);pointer-events:none;
+  }
+  .world-map i {
+    position:absolute;left:var(--x);top:var(--y);width:3px;height:3px;margin:-1.5px;border-radius:50%;
+    background:#d3fcff;box-shadow:0 0 5px 1px #baffff;opacity:.13;
+  }
+  .world-map i:nth-child(4n) {background:white}
+}
+@media (prefers-reduced-motion:no-preference) {
+  .world-map i {animation:world-map-flash var(--period) var(--delay) infinite}
+  @keyframes world-map-flash {
+    0%,12%,35%,100% {opacity:.09}
+    19% {opacity:1}
+    25% {opacity:.65}
+  }
+}
 .entry-snow {display:none}
 @media (min-width:901px) and (hover:hover) and (pointer:fine) and (prefers-reduced-motion:no-preference) {
   html[data-winter]:not([data-simple]) .topbar {position:relative}

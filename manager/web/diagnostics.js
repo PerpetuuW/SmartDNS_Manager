@@ -1,6 +1,9 @@
 'use strict';
 function queueStats(p) {
   return `<details><summary>Очередь DNS · занято потоков ${num(p.busy)} из ${num(p.workers)} · готовы к обработке ${num(p.ready)}</summary>
+    ${p.max_growth_us!=null?`<p>Расширение пула · последнее ${num(p.last_growth_us)} мкс · максимум ${num(p.max_growth_us)} мкс</p>`:''}
+    ${p.tcp_received!=null?`<p>С меткой времени сокета · TCP ${num(p.tcp_timestamped)}/${num(p.tcp_received)} · UDP ${num(p.udp_timestamped)}/${num(p.udp_received)}</p>`:''}
+    ${p.prequeue_samples?`<p>До очереди · максимум ${num(p.max_prequeue_us)} мкс · максимум в сокете ${num(p.max_socket_us)} мкс · замеров ${num(p.prequeue_samples)}</p>`:''}
     <p>Пик потоков — ${num(p.peak)} · расширений — ${num(p.expansions)} · отклонено при постановке — ${num(p.rejected)}</p>
     <p>Пик очереди независимых запросов — ${num(p.max_ready)} · ждут общего ответа или повтора — ${num(p.waiting)}</p>
     ${p.ptr_ready!=null?`<p>PTR · выполняются ${num(p.ptr_busy)} · в очереди ${num(p.ptr_queued)} · готовы к обработке ${num(p.ptr_ready)} · дольше всех ждёт ${num(p.ptr_oldest_ms)} мс</p>`:''}
@@ -19,7 +22,11 @@ function networkEvidence(e){
  const misses={missing:'нет записи',expired:'истёк срок',type:'тип запроса',disabled:'кэш выключен',ineligible:'запись не подходит',unusable:'запись недоступна',not_timeout:'другая ошибка'};
  for(const [key,n] of Object.entries(e.stale_reasons||{})) details.push('Аварийный кэш · '+(misses[key]||esc(key))+' · '+num(n));
  if(e.active_probes!=null) details.push('Фоновых проверок при последнем тайм-ауте — '+num(e.active_probes)+(e.active_probes?' · старейшая занимала поток '+ms(e.oldest_probe_ms):''));
- if(e.max_queue_ms!=null) details.push('Максимум в очереди — '+ms(e.max_queue_ms)+' · ожидание восстановления — '+ms(e.max_deferred_ms));
+ if(e.queue_samples===0) details.push('Нет завершённых запросов с замером очереди');
+ else if(e.max_queue_ms!=null) details.push('Максимум в очереди — '+ms(e.max_queue_ms)+' · отложенное ожидание — '+ms(e.max_deferred_ms)+(e.queue_samples!=null?' · запросов с замером: '+num(e.queue_samples):''));
+ if(e.tcp_received!=null) details.push(`Метки TCP ${num(e.tcp_timestamped)}/${num(e.tcp_received)} · UDP ${num(e.udp_timestamped)}/${num(e.udp_received)}`);
+ if(e.prequeue_samples!=null) details.push(e.prequeue_samples?'До очереди: максимум '+num(e.max_prequeue_us)+' мкс · максимум в сокете '+num(e.max_socket_us)+' мкс · замеров '+num(e.prequeue_samples):'До очереди: нет замеров');
+ if(e.growth_us!=null) details.push('Последнее расширение пула — '+num(e.growth_us)+' мкс ('+num(Math.abs(e.growth_offset_ms))+' мс '+(e.growth_offset_ms<0?'до начала сбоя':'после начала сбоя')+')');
  return details.length?'<br>'+details.join('<br>'):'';
 }
 function diagnosticStatistics(data){
@@ -39,6 +46,9 @@ function diagnosticStatistics(data){
    ${data.error_counts?`<h2>Ошибки с запуска DNS</h2>
    ${table(['Запросы','Ошибок'],rows([['PTR',data.error_counts.ptr],['Обычный DNS',data.error_counts.other],['DNS-AI',data.error_counts.dns_ai]]))}
    <p class="muted">Из них повторных PTR из кэша — ${num(data.cached_ptr_errors||0)}. Обычный DNS включает ручные группы и Gateway.</p>`:''}
+   ${data.rd0_replies?`<h2>Запросы без рекурсии (RD=0)</h2>
+   ${table(['Итоговый ответ','Запросов'],rows(Object.entries(data.rd0_replies).filter(([,n])=>n)))}
+   <p class="muted">Транспортные тайм-ауты попыток с запуска: ${num(data.attempt_timeouts)} · из них при RD=0: ${num(data.rd0_attempt_timeouts)}. У одного запроса может быть несколько попыток.</p>`:''}
   </section>
   <section class="panel diagnostic-domains">
    <h2>Частые домены</h2>

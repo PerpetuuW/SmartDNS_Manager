@@ -23,8 +23,10 @@ extern const unsigned char *m_asset(const char *, size_t *, size_t *, const char
 extern const unsigned char smartdns_builtin_hosts[];
 extern const size_t smartdns_builtin_hosts_size;
 static struct manager *active_manager;
-/* Writers and scheduled operations retain this lock while a child owns the files. */
+/* Writers and scheduled operations remain serialized. Snapshot reads also
+ * exclude transactions that change the files, but may run during AI/catalog probes. */
 static pthread_mutex_t operations_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t snapshot_lock = PTHREAD_MUTEX_INITIALIZER;
 bool m_manager_stopping(void) { return active_manager && active_manager->stop; }
 static void manager_signal(int signal) {
   (void)signal;
@@ -402,13 +404,17 @@ static void serve_client(struct http_pool *pool, int fd) {
   }
   if (api) {
     size_t route_len = strcspn(target, "?");
-    bool read_only = !strcmp(method, "GET") &&
+    bool read_only = !strcmp(method, "GET");
+    bool fast_read = read_only &&
         ((route_len == strlen("/api/runtime") && !strncmp(target, "/api/runtime", route_len)) ||
+         (route_len == strlen("/api/journal-page") && !strncmp(target, "/api/journal-page", route_len)) ||
          (route_len == strlen("/api/config") && !strncmp(target, "/api/config", route_len)));
     if (!read_only) pthread_mutex_lock(&operations_lock);
+    if (!fast_read) pthread_mutex_lock(&snapshot_lock);
     pthread_mutex_lock(&pool->manager->lock);
     m_route(pool->manager, method, target, body, &response);
     pthread_mutex_unlock(&pool->manager->lock);
+    if (!fast_read) pthread_mutex_unlock(&snapshot_lock);
     if (!read_only) pthread_mutex_unlock(&operations_lock);
   } else if (!strcmp(method, "GET")) {
     char path[2048];
@@ -475,6 +481,7 @@ static void *scheduler(void *context) {
     }
     if (dns_now_ms() >= next) {
       next = dns_now_ms() + 60000;
+      pthread_mutex_lock(&snapshot_lock);
       pthread_mutex_lock(&m->lock);
       if (m_bool(m->config, "auto_update")) {
         J *sources = json_object_get(m_get(m->config, "sources"));
@@ -495,6 +502,7 @@ static void *scheduler(void *context) {
         json_object_put(sources);
       }
       pthread_mutex_unlock(&m->lock);
+      pthread_mutex_unlock(&snapshot_lock);
     }
     if (!m->stop && dns_now_ms() >= catalog_next) {
       m_dns_catalog_tick(m);
@@ -653,6 +661,7 @@ int manager_main(int argc, char **argv) {
   if (!strcmp(mode, "install") || !strcmp(mode, "uninstall") ||
       !strcmp(mode, "update") || !strcmp(mode, "recover-upgrade") || !strcmp(mode, "home-clients") || !strcmp(mode,"priority-setting"))
     return m_install_main(argc, argv);
+  if (!strcmp(mode,"serve")) m_router_clock_init();
   struct manager *m = calloc(1, sizeof(*m));
   if (!m)
     return 1;

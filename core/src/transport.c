@@ -165,30 +165,36 @@ unsigned dns_isolation_mark(bool v6) {
     unsigned long value=strtoul(buf,&end,16);
     return end==buf+10 && value && !(value&(value-1)) ? (unsigned)value : 0;
 }
-unsigned dns_mark_upstream(int fd, const char *ip) {
-    bool v6=strchr(ip,':')!=NULL;
+static bool isolation_v6(const char *ip) {
+    struct in6_addr address;
+    return inet_pton(AF_INET6,ip,&address)==1 && !IN6_IS_ADDR_V4MAPPED(&address);
+}
+int dns_mark_upstream(int fd, const char *ip, unsigned *applied_mark) {
+    if (applied_mark) *applied_mark=0;
+    if (fd<0) return -1;
+    bool v6=isolation_v6(ip);
     unsigned bit=dns_isolation_mark(v6);
-    if (fd < 0 || !bit) return 0;
-    /* Cache the requested mode even on failure to avoid a reconnect loop. */
-    if (!dns_public_address(ip)) return bit;
+    if (!bit || !dns_public_address(ip)) return 0;
     const char *failure=isolation_flag(v6,true);
 #ifdef SO_MARK
     if (!setsockopt(fd,SOL_SOCKET,SO_MARK,&bit,sizeof(bit))) {
         if (!access(failure,F_OK) && !unlink(failure))
             fprintf(stderr,"smartdns: IPv%d SO_MARK restored\n",v6 ? 6 : 4);
-        return bit;
+        if (applied_mark) *applied_mark=bit;
+        return 0;
     }
 #else
     errno=ENOTSUP;
 #endif
     int saved=errno;
     int f=open(failure,O_WRONLY|O_CREAT|O_EXCL,0600);
-    if (f>=0) {
-        close(f);
-        fprintf(stderr,"smartdns: IPv%d SO_MARK failed: %s, continuing without isolation\n",
+    if (f>=0 || errno!=EEXIST) {
+        if (f>=0) close(f);
+        fprintf(stderr,"smartdns: IPv%d SO_MARK failed: %s, refusing unisolated connection\n",
                 v6 ? 6 : 4,strerror(saved));
     }
-    return bit;
+    errno=saved;
+    return -1;
 }
 static int open_numeric(const char *ip, const char *port, int type, uint64_t deadline, unsigned *mode) {
     struct addrinfo hints = {0}, *addr = NULL;
@@ -196,8 +202,7 @@ static int open_numeric(const char *ip, const char *port, int type, uint64_t dea
     if (getaddrinfo(ip, port, &hints, &addr)) return -1;
     int fd = socket(addr->ai_family, type, 0);
     if (fd < 0) { freeaddrinfo(addr); return -1; }
-    unsigned isolated=dns_mark_upstream(fd,ip);
-    if (mode) *mode=isolated;
+    if (dns_mark_upstream(fd,ip,mode)) goto failed;
     if (fcntl(fd, F_SETFL, O_NONBLOCK)) goto failed;
     if (connect(fd, addr->ai_addr, addr->ai_addrlen)) {
         if (errno != EINPROGRESS || dns_wait(fd, POLLOUT, deadline)) goto failed;
@@ -551,26 +556,79 @@ static int doh_exchange(struct upstream *s,const uint8_t *query,size_t size,
     return *length>=12 ? 0 : -1;
 }
 
-static void append_lookup_addresses(const uint8_t *wire,size_t size,
+/* A public bootstrap must never direct the router to a local address.
+ * A manually configured local bootstrap may resolve local upstream names. */
+static bool bootstrap_public_only(const char *server,bool public_only) {
+    char host[256],port[6];
+    return public_only || numeric_address(server,host,port,"53") || dns_public_address(host);
+}
+
+bool dns_answer_addresses(const uint8_t *wire,size_t size,
                                     char found[16][INET6_ADDRSTRLEN],size_t *count,uint32_t *ttl,
                                     bool public_only) {
-    struct dns_question q; if (dns_question(wire,size,&q)) return;
-            size_t pos=q.end;
-            for (unsigned j=0;j<dns_u16(wire+6);j++) {
-                char name[DNS_MAX_NAME],ip[INET6_ADDRSTRLEN];
-                if (dns_name(wire,size,&pos,name) || pos+10>size) break;
-                unsigned type=dns_u16(wire+pos),length=dns_u16(wire+pos+8);
-                uint32_t record_ttl=dns_u32(wire+pos+4);
-                pos+=10; if (pos+length>size) break;
-                if (((type==1 && length==4) || (type==28 && length==16)) &&
-                    inet_ntop(type==1 ? AF_INET : AF_INET6,wire+pos,ip,sizeof(ip)) &&
-                    (!public_only || dns_public_address(ip))) {
-                    bool duplicate=false;
-                    for (size_t k=0;k<*count;k++) duplicate|=!strcmp(found[k],ip);
-                    if (!duplicate && *count<16) { strcpy(found[(*count)++],ip); if (record_ttl<*ttl) *ttl=record_ttl; }
+    struct dns_question q;
+    if (dns_question(wire,size,&q) || q.class_id!=1 || (q.type!=1 && q.type!=28)) return false;
+    unsigned flags=dns_u16(wire+2), records=dns_u16(wire+6);
+    if (flags&0x0200) return false;
+    if ((flags&15)==3) return true;
+    if (flags&15) return false;
+    if (!records) return true;
+    char owner[DNS_MAX_NAME];
+    strcpy(owner,q.name);
+    uint32_t chain_ttl=UINT32_MAX;
+    /* Scan by owner so records may arrive in any order. Bound alias loops. */
+    for (unsigned depth=0;depth<16;depth++) {
+        char alias[DNS_MAX_NAME]="", addresses[16][INET6_ADDRSTRLEN];
+        size_t used=0,pos=q.end;
+        uint32_t address_ttl=chain_ttl;
+        bool has_address=false;
+        for (unsigned j=0;j<records;j++) {
+            char name[DNS_MAX_NAME];
+            if (dns_name(wire,size,&pos,name) || pos+10>size) return false;
+            unsigned type=dns_u16(wire+pos),class_id=dns_u16(wire+pos+2),length=dns_u16(wire+pos+8);
+            uint32_t record_ttl=dns_u32(wire+pos+4);
+            pos+=10;
+            size_t end=pos+length;
+            if (end>size) return false;
+            if (class_id==1 && !strcmp(name,owner)) {
+                if (type==5) {
+                    char target[DNS_MAX_NAME];
+                    size_t offset=pos;
+                    if (dns_name(wire,size,&offset,target) || offset!=end || !*target ||
+                        (*alias && strcmp(alias,target))) return false;
+                    strcpy(alias,target);
+                    if (record_ttl<chain_ttl) chain_ttl=record_ttl;
+                } else if (type==1 || type==28) {
+                    has_address=true;
+                    char ip[INET6_ADDRSTRLEN];
+                    if (type==q.type && length==(type==1 ? 4 : 16) &&
+                        inet_ntop(type==1 ? AF_INET : AF_INET6,wire+pos,ip,sizeof(ip)) &&
+                        (!public_only || dns_public_address(ip))) {
+                        bool duplicate=false;
+                        for (size_t k=0;k<used;k++) duplicate|=!strcmp(addresses[k],ip);
+                        if (!duplicate && used<16) strcpy(addresses[used++],ip);
+                        if (record_ttl<address_ttl) address_ttl=record_ttl;
+                    }
                 }
-                pos+=length;
             }
+            pos=end;
+        }
+        if (*alias) {
+            if (has_address || !strcmp(alias,owner)) return false;
+            strcpy(owner,alias);
+            continue;
+        }
+        /* A valid alias chain can end in NODATA, e.g. an IPv4-only host. */
+        if (!used) return depth>0 && !has_address;
+        for (size_t j=0;j<used;j++) {
+            bool duplicate=false;
+            for (size_t k=0;k<*count;k++) duplicate|=!strcmp(found[k],addresses[j]);
+            if (!duplicate && *count<16) strcpy(found[(*count)++],addresses[j]);
+        }
+        if (address_ttl<*ttl) *ttl=address_ttl;
+        return true;
+    }
+    return false;
 }
 
 static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *boot,uint64_t deadline) {
@@ -628,8 +686,9 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
             size_t size=(size_t)n;
             if ((dns_u16(wire+2)&0x0200) &&
                 bootstrap_tcp(servers[i],questions[family],question_size[family],wire,&size,expires)) continue;
-            answered[family]=true;
-            append_lookup_addresses(wire,size,found,&count,&ttl,s->public_only);
+            if (dns_answer_addresses(wire,size,found,&count,&ttl,
+                                        bootstrap_public_only(servers[i],s->public_only)))
+                answered[family]=true;
         }
         if (answered[0] && answered[1]) break;
         if (count && expires>dns_now_ms()+200) expires=dns_now_ms()+200;
@@ -645,10 +704,9 @@ static int lookup_addresses(struct upstream *s,const struct bootstrap_servers *b
                 if(slice<50)slice=50;
                 if(slice>500)slice=500;
                 uint64_t attempt=dns_now_ms()+slice;if(attempt>deadline)attempt=deadline;
-                if(!bootstrap_tcp(boot->addresses[i],questions[family],question_size[family],wire,&size,attempt)) {
-                    append_lookup_addresses(wire,size,found,&count,&ttl,s->public_only);
-                    break;
-                }
+                if(!bootstrap_tcp(boot->addresses[i],questions[family],question_size[family],wire,&size,attempt) &&
+                   dns_answer_addresses(wire,size,found,&count,&ttl,
+                                           bootstrap_public_only(boot->addresses[i],s->public_only))) break;
             }
         }
     }
@@ -849,7 +907,8 @@ static int exchange_impl(struct upstream *s,const struct bootstrap_servers *boot
                       uint8_t answer[DNS_MAX_PACKET],size_t *answer_length,uint64_t deadline) {
     (void)cafile;
     uint64_t start=dns_now_ms();
-    if (((s->tls || s->quic) && s->isolation_mark!=dns_isolation_mark(strchr(s->addresses[0],':')!=NULL)) ||
+    if (((s->tls || s->quic) && s->isolation_mark!=dns_isolation_mark(isolation_v6(s->addresses[0])) &&
+         (s->isolation_mark || dns_public_address(s->addresses[0]))) ||
         (s->last_used && start-s->last_used>upstream_idle_ms(s,false))) upstream_disconnect(s);
     bool persistent=s->tls || s->quic;
     if (s->trace) s->trace->timeout_ms=deadline>start ? (unsigned)(deadline-start) : 0;

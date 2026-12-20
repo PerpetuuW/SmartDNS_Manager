@@ -318,7 +318,14 @@ static J *group_changes(struct manager *m) {
   J *changed = json_object_new_object();
   m_add(result, "changed", changed);
   m_flag(result, "known", active != NULL);
+  J *active_profiles=json_object_new_object();
+  m_add(result,"active_profiles",active_profiles);
   if (!active) return result;
+  J *profiles=m_get(active,"dns_profiles");
+  for (size_t i=0;profiles && i<json_object_array_length(profiles);i++) {
+    J *p=json_object_array_get_idx(profiles,i);
+    m_flag(active_profiles,m_str(p,"id"),!m_get(p,"enabled") || m_bool(p,"enabled"));
+  }
   m_flag(result, "hosts_enabled", !m_get(active, "hosts_enabled") || m_bool(active, "hosts_enabled"));
   J *old_groups = m_get(active, "groups"), *groups = m_get(m->config, "groups");
   for (size_t i = 0; groups && i < json_object_array_length(groups); i++) {
@@ -564,8 +571,78 @@ static J *engine_action(struct manager *m, J *a) {
   m_error(m, "Команда не разрешена");
   return NULL;
 }
+/* The preview and commit run under the normal manager operation lock. Only
+ * the HOSTS flag comes from the browser; other drafts stay server-owned. */
+static J *set_hosts_mode(struct manager *m, J *request) {
+  if (!json_object_is_type(m_get(request,"enabled"),json_type_boolean)) {
+    m_error(m,"Ожидается переключатель HOSTS");
+    return NULL;
+  }
+  char path[4096];
+  m_path(m,path,"active-config.json");
+  J *active=m_json_file(path);
+  if (!json_object_is_type(active,json_type_object)) {
+    json_object_put(active);
+    m_error(m,"Не удалось определить действующий режим HOSTS");
+    return NULL;
+  }
+  J *saved=m->config, *draft=m_copy(saved), *reply=NULL;
+  if (!draft) { json_object_put(active); return NULL; }
+  bool enabled=m_bool(request,"enabled");
+  /* Compare other drafts with the mode held at its applied value. */
+  J *flag=m_get(active,"hosts_enabled");
+  if (flag) m_add(draft,"hosts_enabled",json_object_get(flag));
+  else json_object_object_del(draft,"hosts_enabled");
+  bool other=m_rule_config_changed(active,draft,false);
+  json_object_put(active);
+  struct preview p;
+  m->config=draft;
+  if (!other) {
+    if (m_preview(m,&p)) goto done;
+    other=m_bool(p.diff,"pending_rules");
+    m_preview_free(&p);
+  }
+  m_flag(draft,"hosts_enabled",enabled);
+  if (m_preview(m,&p)) goto done;
+  bool guarded=m_bool(draft,"guard_changes") && m_bool(p.diff,"suspicious");
+  const char *confirmation=m_str(request,"confirmation");
+  if (other || guarded || *confirmation) {
+    /* Metadata-only changes can leave the generated HOSTS hash unchanged. */
+    const char *json=json_object_to_json_string_ext(draft,JSON_C_TO_STRING_PLAIN);
+    char conf_hash[65], token[132];
+    m_hash(json,strlen(json),conf_hash);
+    snprintf(token,sizeof(token),"%s.%s",p.hash,conf_hash);
+    if (strcmp(confirmation,token)) {
+      reply=m_preview_json(&p);
+      m_text(reply,"confirmation",token);
+      m_flag(reply,"other_changes",other);
+      m_flag(reply,"guarded",guarded);
+      m_preview_free(&p);
+      goto done;
+    }
+  }
+  m->config=saved;
+  json_object_get(saved);
+  if (!save_edit(m,draft)) {
+    if (!m_apply(m,&p,*confirmation?p.hash:"")) {
+      reply=json_object_new_object();
+      m_flag(reply,"applied",true);
+    } else if (save_edit(m,saved))
+      m_error(m,"Применение не завершено. Не удалось восстановить сохранённый режим HOSTS");
+  }
+  json_object_put(saved);
+  m_preview_free(&p);
+  json_object_put(draft);
+  return reply;
+done:
+  m->config=saved;
+  json_object_put(draft);
+  return reply;
+}
+
 static J *action(struct manager *m, J *a) {
   const char *name = m_str(a, "action");
+  if (!strcmp(name,"set-hosts-mode")) return set_hosts_mode(m,a);
   if (!strcmp(name, "dns-catalog-refresh")) return m_ai_catalog_status(m, true);
   if (!strcmp(name, "dns-subscription-refresh"))
     return m_dns_subscription_status(m, m_str(a, "id"), true);
@@ -577,6 +654,13 @@ static J *action(struct manager *m, J *a) {
     struct preview p;
     if (m_preview(m, &p))
       return NULL;
+    if (!strcmp(name,"preview") && !m_bool(p.diff,"pending_rules")) {
+      char path[4096];
+      m_path(m,path,"active-config.json");
+      J *active=m_json_file(path);
+      m_flag(p.diff,"pending_rules",!active || m_rule_config_changed(active,m->config,false));
+      json_object_put(active);
+    }
     if (!strcmp(name, "apply-rules") &&
         !(m_bool(m->config, "guard_changes") && m_bool(p.diff, "suspicious"))) {
       int result = m_apply(m, &p, "");
@@ -983,6 +1067,7 @@ void m_route(struct manager *m, const char *method, const char *target,
     m_query_parameter(target, "id", id, sizeof(id));
     data = m_dns_subscription_status(m, id, false);
   } else if (!strcmp(method, "PUT") && !strcmp(path, "/api/config")) {
+    if (json_object_is_type(input,json_type_object)) m_journal_preferences(input,m->config);
     failed = m_validate(m, input) || save_edit(m, input);
     data = json_object_new_object();
     m_flag(data, "saved", !failed);
@@ -1077,6 +1162,16 @@ void m_route(struct manager *m, const char *method, const char *target,
       r->type = "application/json; charset=utf-8";
       return;
     }
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/api/journal-page")) {
+    struct buffer address = {0};
+    int rc = m_printf(&address, "/journal-page%s", query ? query : "?limit=50");
+    if (!rc) rc = m_ipc_raw(m, "GET", address.data, NULL, &r->body);
+    free(address.data);
+    if (!rc) {
+      r->type = "application/json; charset=utf-8";
+      return;
+    }
+    failed = true;
   } else if (!strcmp(method, "GET") && !strcmp(path, "/api/runtime")) {
     struct buffer address = {0}, snapshot = {0};
     m_printf(&address, "/snapshot%s", query ? query : "?limit=10");
@@ -1133,13 +1228,32 @@ void m_route(struct manager *m, const char *method, const char *target,
       }
       m_text(input, "domain", domain);
     }
-    data = m_ipc(m, "POST", path + 4, input);
-    if (data && !strcmp(path, "/api/journal") && m_get(input, "enabled")) {
-      m_add(m->config, "query_log_enabled", m_copy(m_get(input, "enabled")));
-      char file[4096];
-      m_path(m, file, "config.json");
-      failed = m_json_save(file, m->config);
-    }
+    if (!strcmp(path,"/api/journal") && (m_get(input,"enabled") || m_get(input,"capacity"))) {
+      J *enabled=m_get(input,"enabled"), *capacity=m_get(input,"capacity");
+      if ((enabled && !json_object_is_type(enabled,json_type_boolean)) ||
+          (capacity && !telemetry_valid_capacity(capacity))) {
+        failed=m_error(m,"Некорректные настройки журнала");
+      } else {
+        J *next=m_copy(m->config);
+        char file[4096];
+        m_path(m,file,"config.json");
+        if (!next) failed=m_error(m,"Не хватает памяти");
+        else {
+          if (enabled) m_add(next,"query_log_enabled",json_object_get(enabled));
+          if (capacity) m_add(next,"query_log_capacity",json_object_get(capacity));
+          if (m_json_save(file,next)) failed=m_error(m,"Не удалось сохранить настройки журнала");
+          else {
+            data=m_ipc(m,"POST","/journal",input);
+            if (data) {
+              json_object_put(m->config);
+              m->config=json_object_get(next);
+            } else if (m_json_save(file,m->config))
+              failed=m_error(m,"Не удалось восстановить настройки журнала после ошибки DNS");
+          }
+          json_object_put(next);
+        }
+      }
+    } else data=m_ipc(m,"POST",path+4,input);
   } else if (!strcmp(method, "GET") && !strcmp(path, "/api/records"))
     data = records(m, target);
   else if (!strcmp(method, "GET") && !strcmp(path, "/api/imported-groups")) {

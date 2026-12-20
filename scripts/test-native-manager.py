@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Black-box verification of the C11 panel, rules, snapshots and independent DNS."""
-import argparse,base64,concurrent.futures,copy,gzip,hashlib,io,json,os,pathlib,shlex,socket,struct,subprocess,tarfile,tempfile,time,urllib.error,urllib.request
+import argparse,base64,concurrent.futures,copy,gzip,hashlib,io,json,os,pathlib,resource,shlex,signal,socket,struct,subprocess,tarfile,tempfile,time,urllib.error,urllib.request
 from datetime import datetime
 from project_version import VERSION
 
@@ -9,10 +9,10 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser();p.add_argument('--binary',default='work/build/amd64/smartdns-core');a=p.parse_args();BINARY=str((ROOT/a.binary).resolve());ENV=os.environ.copy();OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def port():
  s=socket.socket();s.bind(('127.0.0.1',0));n=s.getsockname()[1];s.close();return n
-def request(base,path,method='GET',data=None,raw=False,expected=200,headers=None):
+def request(base,path,method='GET',data=None,raw=False,expected=200,headers=None,timeout=45):
  body=data if isinstance(data,bytes) else None if data is None else json.dumps(data).encode()
  req=urllib.request.Request(base+path,data=body,method=method,headers={'Content-Type':'application/json',**(headers or {})})
- try:r=OPENER.open(req,timeout=45)
+ try:r=OPENER.open(req,timeout=timeout)
  except urllib.error.HTTPError as e:r=e
  with r:
   b=r.read();assert r.status==expected,(path,r.status,b[:700]);return b if raw else json.loads(b)
@@ -22,6 +22,54 @@ def query(address,name,kind=1):
  return r
 def utc(value):
  return datetime.strptime(value,'%Y-%m-%dT%H:%M:%SZ')
+
+def test_background_reads():
+ # Keep an actual DNS-AI scan waiting, with no exchanges on the public network.
+ with tempfile.TemporaryDirectory(prefix='sdm-background-') as directory, socket.socket(type=socket.SOCK_DGRAM) as bootstrap:
+  d=pathlib.Path(directory);data=d/'data';conf=d/'dns.conf';dns_port,web_port=port(),port();base=f'http://127.0.0.1:{web_port}'
+  bootstrap.bind(('127.0.0.1',0))
+  subprocess.run([BINARY,'init','--data',str(data)],env=ENV,check=True)
+  cfg=json.loads((data/'config.json').read_text());cfg['auto_update']=False
+  cfg['groups']=[{'id':'chat','name':'ChatGPT','enabled':True,'ai_dns':True}];cfg['rule_groups']={'chatgpt.com':'chat'}
+  (data/'config.json').write_text(json.dumps(cfg))
+  (data/'dns-ai-catalog.json').write_text(json.dumps({'checked':int(time.time()),'catalog':{'schema':2,'providers':[{'id':'fixture','name':'Fixture','enabled':True,'endpoints':[{'protocol':'doh','url':'https://resolver.example/dns-query','status':'confirmed','services':['chatgpt']}]}]}}))
+  conf.write_text(f'listen 127.0.0.1:{dns_port}\nhosts {data}/active.hosts\nupstream https://127.0.0.1:9/dns-query\nbootstrap 127.0.0.1:{bootstrap.getsockname()[1]}\ncache_size 256\n')
+  core=subprocess.Popen([BINARY,'dns','-c',str(conf)],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  panel=subprocess.Popen([BINARY,'serve','--data',str(data),'--dns-config',str(conf),'--listen',f'127.0.0.1:{web_port}'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  scan=None
+  try:
+   for _ in range(250):
+    for children in pathlib.Path(f'/proc/{panel.pid}/task').glob('*/children'):
+     try:
+      for child in children.read_text().split():
+       if b'ai-dns-scan' in pathlib.Path(f'/proc/{child}/cmdline').read_bytes().split(b'\0'):
+        os.kill(int(child),signal.SIGSTOP);scan=int(child);break
+     except (OSError,ProcessLookupError):pass
+     if scan:break
+    if scan:break
+    time.sleep(.02)
+   assert scan,'DNS-AI scan was not started'
+   with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+    write=pool.submit(request,base,'/api/config','PUT',cfg,timeout=10)
+    try:
+     time.sleep(.1);assert not write.done(),'Settings writer must wait for the background scan'
+     for path in ('/api/status?summary=1','/api/backups','/api/ai-dns','/api/dns-profile','/api/records?limit=1','/api/dns-catalog'):
+      assert request(base,path,timeout=2) is not None,path
+     assert not write.done(),'A write ran while the scan was stopped'
+    finally:
+     os.kill(scan,signal.SIGKILL);scan=None
+    assert write.result(timeout=5)['saved']
+   print('Panel reads and navigation stay available during a background DNS-AI scan',flush=True)
+  finally:
+   if scan:
+    try:os.kill(scan,signal.SIGKILL)
+    except ProcessLookupError:pass
+   for child in (panel,core):
+    if child.poll() is None:child.terminate()
+    try:child.wait(timeout=10)
+    except subprocess.TimeoutExpired:child.kill();child.wait()
+
+test_background_reads()
 with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
  d=pathlib.Path(directory);data=d/'data';conf=d/'dns.conf';pid=d/'dns.pid';init=d/'service';dns_port,web_port=port(),port();base=f'http://127.0.0.1:{web_port}'
  subprocess.run([BINARY,'init','--data',str(data)],env=ENV,check=True)
@@ -37,7 +85,7 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
  init.write_text('#!/bin/sh\ncase "$1" in\nstart) '+shlex.quote(BINARY)+' dns -c '+shlex.quote(str(conf))+' > '+shlex.quote(str(d/'dns-restarts.log'))+' 2>&1 < /dev/null & echo $! > '+shlex.quote(str(pid))+'; sleep 1;;\nstop) if [ -f '+shlex.quote(str(pid))+' ]; then kill -TERM "$(cat '+shlex.quote(str(pid))+')" 2>/dev/null || true; sleep 1; fi;;\nrestart) "$0" stop; "$0" start;;\nesac\n');init.chmod(0o755)
  logs=[];children=[]
  def launch(mode,*args):
-  log=(d/(mode+'-'+str(len(logs))+'.log')).open('w+');logs.append(log);child=subprocess.Popen([BINARY,mode,*map(str,args)],env=ENV,stdout=log,stderr=subprocess.STDOUT);children.append(child);return child
+  log=(d/(mode+'-'+str(len(logs))+'.log')).open('w+');logs.append(log);child=subprocess.Popen([BINARY,mode,*map(str,args)],env=ENV,stdout=log,stderr=subprocess.STDOUT,restore_signals=(mode!='serve'));children.append(child);return child
  core=launch('dns','-c',conf);pid.write_text(str(core.pid));panel=launch('serve','--data',data,'--dns-config',conf,'--dns-init',init,'--listen',f'127.0.0.1:{web_port}')
  try:
   for attempt in range(200):
@@ -68,6 +116,11 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   assert request(base,'/',raw=True,headers={'Accept-Encoding':'gzip;q=0, br'}) == page
   assert b'data-tab' not in page
   web=ROOT/'manager/web'
+  for name in ('winter-tree.webp','world-map.webp'):
+   asset=web/name
+   with OPENER.open(base+'/'+name,timeout=15) as image:
+    assert image.headers.get_content_type()=='image/webp' and image.read()==asset.read_bytes()
+   assert gzip.decompress(request(base,'/'+name,raw=True,headers={'Accept-Encoding':'gzip'}))==asset.read_bytes()
   bundle=request(base,'/observe.js',raw=True)
   for asset in web.iterdir():
    if asset.suffix not in ('.js','.css'):continue
@@ -133,6 +186,40 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   active=(data/'active.hosts').read_text()
   assert '# smartdns-disable-local\n' in active
   assert all(line.startswith('#') or not line or line.endswith('.snapshot.smartdns.example.com') for line in active.splitlines())
+  def hosts_mode(enabled,**extra):
+   return request(base,'/api/action','POST',dict(action='set-hosts-mode',enabled=enabled,**extra))
+  assert hosts_mode(True)['applied']
+  assert request(base,'/api/status?summary=1')['applied_hosts_enabled'] is True
+  assert hosts_mode(False)['applied']
+  # A pending manual record needs consent. A changed draft invalidates consent.
+  draft=copy.deepcopy(cfg)
+  draft['manual']['mode.test']=['1.1.1.1']
+  request(base,'/api/config','PUT',draft)
+  prompt=hosts_mode(True)
+  assert prompt['other_changes'] and prompt['confirmation']
+  assert request(base,'/api/config')['hosts_enabled'] is False
+  assert request(base,'/api/status?summary=1')['applied_hosts_enabled'] is False
+  draft['manual']['mode.test']=['8.8.8.8']
+  request(base,'/api/config','PUT',draft)
+  updated=hosts_mode(True,confirmation=prompt['confirmation'])
+  assert updated['confirmation']!=prompt['confirmation']
+  backup_dir=data/'backups'
+  backup_dir.rename(data/'backups.saved')
+  backup_dir.touch()
+  try:
+   request(base,'/api/action','POST',dict(action='set-hosts-mode',enabled=True,
+           confirmation=updated['confirmation']),expected=400)
+   assert request(base,'/api/config')['hosts_enabled'] is False
+   assert request(base,'/api/status?summary=1')['applied_hosts_enabled'] is False
+  finally:
+   backup_dir.unlink()
+   (data/'backups.saved').rename(backup_dir)
+  assert hosts_mode(True,confirmation=updated['confirmation'])['applied']
+  assert query(('127.0.0.1',dns_port),'mode.test')[-4:]==socket.inet_aton('8.8.8.8')
+  request(base,'/api/config','PUT',cfg)
+  prompt=hosts_mode(False)
+  assert prompt['other_changes'] and hosts_mode(False,confirmation=prompt['confirmation'])['applied']
+  assert (data/'active.hosts').read_text()==active
   request(base,'/api/config','PUT',b'{} {}',expected=400)
   bad=copy.deepcopy(cfg);bad['sources'][0]['url']='http://example.com/list';request(base,'/api/config','PUT',bad,expected=400)
   for field,value in [('manual',{'null.test':[None]}),('exclusions',[None]),('disabled_imported_groups',[None])]:
@@ -393,10 +480,33 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    trace=request(base,'/api/explain','POST',{'domain':domain,'type':'A'})
    assert trace['path']=='group' and trace['group']==named['rule_groups'][domain],trace
    assert trace['rcode']=='SERVFAIL' and trace['upstream'] in (primary,reserve,''),trace
+  for enabled in (False,True):
+   named['dns_profiles'][0]['enabled']=enabled
+   request(base,'/api/config','PUT',named)
+   if not enabled:
+    # Fail the backup write before apply. The saved choice must stay retryable.
+    limits=resource.prlimit(panel.pid,resource.RLIMIT_FSIZE)
+    resource.prlimit(panel.pid,resource.RLIMIT_FSIZE,(32,limits[1]))
+    try:
+     request(base,'/api/action','POST',{'action':'apply-rules'},expected=400)
+    finally:
+     resource.prlimit(panel.pid,resource.RLIMIT_FSIZE,limits)
+    assert request(base,'/api/group-changes')['active_profiles']['media'] is True
+    assert request(base,'/api/config')['dns_profiles'][0]['enabled'] is False
+    assert primary in profile_servers()
+   request(base,'/api/action','POST',{'action':'apply-rules'})
+   assert request(base,'/api/group-changes')['active_profiles']['media']==enabled
+   assert (primary in profile_servers())==enabled
+   for domain in ('music.example','video.example'):
+    trace=request(base,'/api/explain','POST',{'domain':domain,'type':'A'})
+    assert (trace['path']=='group')==enabled,trace
+   saved=request(base,'/api/config')
+   assert all(g['dns_profile_id']=='media' for g in saved['groups'][-2:])
   named['dns_profiles'][0]['name']='Переименованный'
   request(base,'/api/config','PUT',named)
   changes=request(base,'/api/group-changes')['changed']
   assert changes.get('audio') and changes.get('video'),changes
+  assert request(base,'/api/action','POST',{'action':'preview'})['diff']['pending_rules']
   request(base,'/api/action','POST',{'action':'apply-rules'})
   assert not request(base,'/api/group-changes')['changed']
   assert request(base,'/api/action','POST',{'action':'backup'})['config']['dns_profiles']==named['dns_profiles']
@@ -434,6 +544,47 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   ids=[row['id'] for row in rows]
   assert len(ids)==1024 and ids==sorted(set(ids),reverse=True)
   assert rows[:50]==request(base,'/api/runtime?limit=50')['rows']
+  for capacity in (2048,4096):
+   request(base,'/api/journal','POST',{'capacity':capacity})
+   assert request(base,'/api/runtime?summary=1')['capacity']==capacity
+   assert request(base,export_journal)==rows
+  request(base,'/api/journal','POST',{'enabled':True})
+  for _ in range(4100):
+   query(('127.0.0.1',dns_port),'manual.test')
+  request(base,'/api/journal','POST',{'enabled':False})
+  full=request(base,export_journal)
+  assert len(full)==4096 and full[0]['id']>full[-1]['id']
+  page=request(base,'/api/runtime?q=manual.test&offset=4095&limit=1')
+  assert page['filtered']==4096 and page['rows']==full[-1:]
+  request(base,'/api/journal','POST',{'capacity':8192},expected=400)
+  stale=request(base,'/api/config')
+  stale.update(query_log_capacity=1024,query_log_enabled=True)
+  request(base,'/api/config','PUT',stale)
+  live_snapshot=request(base,'/api/action','POST',{'action':'backup'})
+  assert live_snapshot['config']['query_log_capacity']==4096
+  assert live_snapshot['config']['query_log_enabled'] is False
+  request(base,'/api/journal','POST',{'enabled':True})
+  request(base,'/api/action','POST',{'action':'restore-upload','snapshot':live_snapshot})
+  assert request(base,'/api/runtime?summary=1')['logging'] is False
+  assert request(base,export_journal)==full
+  legacy_snapshot=copy.deepcopy(live_snapshot)
+  legacy_snapshot['config']['query_log_capacity']=8192
+  request(base,'/api/action','POST',{'action':'restore-upload','snapshot':legacy_snapshot})
+  assert request(base,'/api/config')['query_log_capacity']==4096
+  # Let configuration reads succeed while the panel's next atomic write fails.
+  limits=resource.prlimit(panel.pid,resource.RLIMIT_FSIZE)
+  resource.prlimit(panel.pid,resource.RLIMIT_FSIZE,(32,limits[1]))
+  try:
+   failure=request(base,'/api/journal','POST',{'capacity':1024},expected=400)
+   assert 'сохранить настройки журнала' in failure['error'],failure
+  finally:
+   resource.prlimit(panel.pid,resource.RLIMIT_FSIZE,limits)
+  assert request(base,export_journal)==full
+  assert request(base,'/api/runtime?summary=1')['capacity']==4096
+  for capacity in (2048,1024):
+   request(base,'/api/journal','POST',{'capacity':capacity})
+   assert request(base,export_journal)==full[:capacity]
+   assert json.loads((data/'config.json').read_text())['query_log_capacity']==capacity
   archive=request(base,'/api/export?kind=archive',raw=True)
   with tarfile.open(fileobj=io.BytesIO(archive),mode='r:gz') as tar:assert set(tar.getnames())=={'snapshot.json','config.json','active.hosts'}
   cfg=request(base,'/api/config');cfg['disabled_imported_groups']=[gid];request(base,'/api/config','PUT',cfg)
@@ -468,6 +619,7 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   bad=copy.deepcopy(profile);bad['upstreams']=['https://127.0.0.1:9/dns-query'];request(base,'/api/dns-profile','PUT',bad,expected=400);assert request(base,'/api/dns-profile')==profile
   request(base,'/api/journal','POST',{'enabled':False,'clear':True});request(base,'/api/cache','POST',{})
   assert request(base,export_journal)==[]
+  request(base,'/api/journal','POST',{'capacity':4096})
   request(base,'/api/action','POST',{'action':'engine','command':'stop'});assert request(base,'/api/status')['dns_running'] is False
   entered=d/'started-operation';release=d/'resume-operation'
   original_init=init.read_text()
@@ -481,6 +633,7 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
    assert request(base,'/api/config') and not action.done()
    release.touch();action.result()
   init.write_text(original_init)
+  assert request(base,'/api/runtime?summary=1')['capacity']==4096
   assert request(base,'/api/status')['dns_ok']
   assert request(base,'/api/runtime?summary=1')['logging'] is False
   with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(lambda _:request(base,'/api/records'),range(12)))
