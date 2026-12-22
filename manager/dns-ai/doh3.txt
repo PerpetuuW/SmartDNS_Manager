@@ -1,4 +1,3 @@
-h3://dns.dns-ai.ru/dns-query
 h3://eu.geohide.ru/dns-query
 h3://dns.geohide.ru/dns-query
 h3://dns.meoww.cfd/dns-query

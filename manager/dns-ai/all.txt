@@ -1,5 +1,4 @@
 https://router.comss.one/dns-query
-https://dns.dns-ai.ru/dns-query
 https://cf.dns-ai.ru/dns-query
 https://eu.geohide.ru/dns-query
 https://free.pereval.top/dns-query
@@ -20,6 +19,7 @@ https://dns.geodema.love/dns-query
 https://sync.bezmezhau.com/dns-query
 https://dns.bezmezhau.com/dns-query
 https://dns2.xrock.cc/dns-query
+https://dns.xrock.cc/dns-query
 https://dns.weavevpn.com/dns-query
 https://dns.webshiftvpn.ru/dns-query
 https://d.webshiftvpn.ru/dns-query
@@ -27,16 +27,14 @@ https://dns.geohide.ru/dns-query
 https://geohide.ru/dns-query
 https://us.geohide.ru/dns-query
 https://xbox-dns.ru/dns-query
-h3://dns.dns-ai.ru/dns-query
 h3://eu.geohide.ru/dns-query
 h3://dns.geohide.ru/dns-query
 h3://dns.meoww.cfd/dns-query
-quic://dns.dns-ai.ru:853
 quic://dagami.best:853
 quic://lunemi.ru:853
 quic://dns.bezmezhau.com:853
 quic://dns2.xrock.cc
-tls://dns.dns-ai.ru
+quic://dns.xrock.cc
 tls://free.pereval.top
 tls://pereval.portbuddy.tech
 tls://dns.magicdns.ru
@@ -50,5 +48,6 @@ tls://dns.wlrus.cfd
 tls://dns.geodema.love
 tls://dns.bezmezhau.com
 tls://dns2.xrock.cc
+tls://dns.xrock.cc
 tls://dns.weavevpn.com
 tls://d.webshiftvpn.ru

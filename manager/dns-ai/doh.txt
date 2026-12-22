@@ -1,5 +1,4 @@
 https://router.comss.one/dns-query
-https://dns.dns-ai.ru/dns-query
 https://cf.dns-ai.ru/dns-query
 https://eu.geohide.ru/dns-query
 https://free.pereval.top/dns-query
@@ -20,6 +19,7 @@ https://dns.geodema.love/dns-query
 https://sync.bezmezhau.com/dns-query
 https://dns.bezmezhau.com/dns-query
 https://dns2.xrock.cc/dns-query
+https://dns.xrock.cc/dns-query
 https://dns.weavevpn.com/dns-query
 https://dns.webshiftvpn.ru/dns-query
 https://d.webshiftvpn.ru/dns-query

@@ -39,31 +39,31 @@
         {
           "protocol": "doh3",
           "url": "h3://dns.dns-ai.ru/dns-query",
-          "status": "confirmed",
+          "status": "unavailable",
           "services": [
             "chatgpt",
             "claude"
           ],
           "local_transport_ok": true,
-          "reachability": "reachable"
+          "reachability": "unreachable"
         },
         {
           "protocol": "doh",
           "url": "https://dns.dns-ai.ru/dns-query",
-          "status": "experimental",
-          "reachability": "reachable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         },
         {
           "protocol": "doq",
           "url": "quic://dns.dns-ai.ru:853",
-          "status": "experimental",
-          "reachability": "reachable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         },
         {
           "protocol": "dot",
           "url": "tls://dns.dns-ai.ru",
-          "status": "experimental",
-          "reachability": "reachable"
+          "status": "unavailable",
+          "reachability": "unreachable"
         },
         {
           "protocol": "doh",
@@ -534,6 +534,36 @@
           "status": "experimental",
           "services": [
             "chatgpt"
+          ],
+          "local_transport_ok": true,
+          "reachability": "reachable"
+        },
+        {
+          "protocol": "doh",
+          "url": "https://dns.xrock.cc/dns-query",
+          "status": "confirmed",
+          "services": [
+            "gemini"
+          ],
+          "local_transport_ok": true,
+          "reachability": "reachable"
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.xrock.cc",
+          "status": "confirmed",
+          "services": [
+            "gemini"
+          ],
+          "local_transport_ok": true,
+          "reachability": "reachable"
+        },
+        {
+          "protocol": "doq",
+          "url": "quic://dns.xrock.cc",
+          "status": "confirmed",
+          "services": [
+            "gemini"
           ],
           "local_transport_ok": true,
           "reachability": "reachable"

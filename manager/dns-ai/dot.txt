@@ -1,4 +1,3 @@
-tls://dns.dns-ai.ru
 tls://free.pereval.top
 tls://pereval.portbuddy.tech
 tls://dns.magicdns.ru
@@ -12,5 +11,6 @@ tls://dns.wlrus.cfd
 tls://dns.geodema.love
 tls://dns.bezmezhau.com
 tls://dns2.xrock.cc
+tls://dns.xrock.cc
 tls://dns.weavevpn.com
 tls://d.webshiftvpn.ru
