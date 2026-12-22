@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="GigaCodeAgentSettings">
+    <option name="autoApproveEdits" value="true" />
+    <option name="autoApprovedCommands">
+      <list>
+        <Execute>
+          <option name="pattern" value="mkdir dns_manager_win 2&gt;$null" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="cd *" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="pip install *" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="Select-String -Pattern *" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="Remove-Item *" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="Select-Object -First 40" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="pytest tests/ -v 2&gt;&amp;1" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="python pytest *" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="powershell -NoProfile -Command &quot;cd C:\Users\Stas\IdeaProjects\SmartDNS_Manager\dns_manager_win; python main.py&quot;" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="python -c &quot;import PySide6; print(PySide6.__version__); from PySide6.QtWidgets import QWidget; print('QWidget OK')&quot;" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="python -c &quot;import sys; sys.path.insert(0, '.'); from dns_manager.gui.server_panel import ServerPanel; print('OK')&quot;" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="python main.py" />
+        </Execute>
+      </list>
+    </option>
+  </component>
+</project>

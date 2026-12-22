@@ -1,0 +1,46 @@
+{
+  "listen_address": "127.0.0.1",
+  "listen_port": 53,
+  "cache_size": 4096,
+  "max_ttl": 86400,
+  "upstreams": [
+    {
+      "url": "tls://dns.google",
+      "protocol": "dot"
+    },
+    {
+      "url": "https://dns.cloudflare.com/dns-query",
+      "protocol": "doh"
+    },
+    {
+      "url": "https://dns.google/resolve",
+      "protocol": "doh"
+    }
+  ],
+  "fallbacks": [
+    {
+      "url": "tls://one.one.one.one",
+      "protocol": "dot"
+    },
+    {
+      "url": "tls://dns.quad9.net",
+      "protocol": "dot"
+    },
+    {
+      "url": "https://dns.adguard.com/dns-query",
+      "protocol": "doh"
+    }
+  ],
+  "groups": [],
+  "rules": [],
+  "manual_hosts": {},
+  "server_selection": "ordered",
+  "system_dns_backup": {
+    "interface_index": 12,
+    "original_dns": [
+      "1.1.1.1",
+      "8.8.8.8"
+    ],
+    "backup_time": "2026-12-22T14:51:09.323394+00:00"
+  }
+}

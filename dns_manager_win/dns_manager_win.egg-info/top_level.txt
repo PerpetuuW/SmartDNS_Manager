@@ -1,0 +1,2 @@
+dns_manager
+dns_manager_win
