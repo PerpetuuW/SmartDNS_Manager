@@ -486,6 +486,33 @@
             "chatgpt"
           ],
           "local_transport_ok": true
+        },
+        {
+          "protocol": "doh",
+          "url": "https://dns.xrock.cc/dns-query",
+          "status": "confirmed",
+          "services": [
+            "gemini"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "dot",
+          "url": "tls://dns.xrock.cc",
+          "status": "confirmed",
+          "services": [
+            "gemini"
+          ],
+          "local_transport_ok": true
+        },
+        {
+          "protocol": "doq",
+          "url": "quic://dns.xrock.cc",
+          "status": "confirmed",
+          "services": [
+            "gemini"
+          ],
+          "local_transport_ok": true
         }
       ]
     },
