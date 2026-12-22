@@ -6,11 +6,6 @@
       {
         "id": "comss",
         "name": "Comss.one",
-        "url": "https://dns.comss.one/dns-query"
-      },
-      {
-        "id": "comss",
-        "name": "Comss.one",
         "url": "https://router.comss.one/dns-query"
       },
       {
@@ -69,11 +64,6 @@
         "id": "geohide",
         "name": "GeoHide",
         "url": "https://us.geohide.ru/dns-query"
-      },
-      {
-        "id": "comss",
-        "name": "Comss",
-        "url": "https://dns.comss.one/dns-query"
       },
       {
         "id": "xbox-dns",

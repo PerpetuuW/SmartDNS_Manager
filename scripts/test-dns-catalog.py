@@ -54,7 +54,7 @@ class CatalogTests(unittest.TestCase):
         endpoints = self.check()
         self.assertEqual(endpoints[self.new]["status"], "experimental")
         self.assertNotIn("services", endpoints[self.new])
-        self.assertEqual(endpoints[self.retired]["status"], "retired")
+        self.assertNotIn(self.retired, endpoints)
         self.results[self.known] = False
         self.assertEqual(self.check()[self.known]["status"], "confirmed")
         self.assertEqual(self.check()[self.known]["status"], "unavailable")
@@ -72,6 +72,30 @@ class CatalogTests(unittest.TestCase):
         snapshot = {p: p.read_bytes() for p in self.directory.iterdir()}
         catalog.generate(self.directory)
         self.assertTrue(all(p.read_bytes() == content for p, content in snapshot.items()))
+
+    def test_excluded_hosts_never_return(self):
+        old = "https://dns.comss.one/dns-query"
+        live = "https://router.comss.one/dns-query"
+        seed = json.loads(self.seed.read_text())
+        seed["providers"].append({"id": "comss", "name": "Comss", "enabled": True,
+                                  "endpoints": [{"url": live, "protocol": "doh", "status": "experimental"}]})
+        for protocol, url in [("dot", "tls://dns.comss.one:853"), ("doq", "quic://dns.comss.one")]:
+            seed["providers"][0]["endpoints"].append({"url": url, "protocol": protocol, "status": "confirmed"})
+        self.seed.write_text(json.dumps(seed))
+        self.results = {self.known: True, live: True}
+        self.rfl.write_text(json.dumps([{"key": "other", "name": "Other", "doh_endpoints": {"old": old}}]))
+        self.mahiron.write_text(json.dumps({"schemaVersion": 1, "providers": [
+            {"id": "other", "name": "Other", "doh": ["https://DNS.COMSS.ONE:443/dns-query"]}]}))
+        (self.directory / "status.json").write_text(json.dumps({
+            "discovery": {"mahiron": [{"id": "other", "name": "Other", "url": old}]},
+            "endpoints": {old: {"reachable": True, "successes": 2, "admitted": True}}}))
+        feeds = {"mahiron": self.mahiron, "russiafancylists": self.rfl}
+        for source in (None, feeds, feeds, None):
+            self.assertEqual(set(self.check(source)), set(self.results))
+            for path in self.directory.iterdir():
+                if path not in (self.seed, self.rfl, self.mahiron):
+                    self.assertNotIn("dns.comss.one", path.read_text().lower())
+            self.assertIn(live, (self.directory / "doh.txt").read_text())
 
     def test_invalid_feed_preserves_exports(self):
         self.check({"russiafancylists": self.rfl})

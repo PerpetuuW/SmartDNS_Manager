@@ -9,21 +9,6 @@
       "endpoints": [
         {
           "protocol": "doh",
-          "url": "https://dns.comss.one/dns-query",
-          "status": "retired"
-        },
-        {
-          "protocol": "doq",
-          "url": "quic://dns.comss.one",
-          "status": "retired"
-        },
-        {
-          "protocol": "dot",
-          "url": "tls://dns.comss.one",
-          "status": "retired"
-        },
-        {
-          "protocol": "doh",
           "url": "https://router.comss.one/dns-query",
           "status": "experimental",
           "reachability": "reachable"

@@ -90,7 +90,7 @@ async function refreshUpstreamStatus(){
  template.innerHTML=upstreamStatus(data);
  patchLiveNode(container.firstElementChild,template.content.firstElementChild);
 }
-const dnsCatalogStates={confirmed:'Геообход проверен',experimental:'Экспериментальный',unavailable:'Временно недоступен',retired:'Устаревший'};
+const dnsCatalogStates={confirmed:'Геообход проверен',experimental:'Экспериментальный',unavailable:'Временно недоступен'};
 let dnsCatalog,dnsSubscriptionStatuses={},dnsCatalogSubscription;
 function dnsCatalogPanel(){return `<section class="panel" id="dns-catalog">
  <div class="panel-head"><h2>Каталог Smart DNS</h2><div class="actions">${ob('Обновить каталог','dns-catalog-refresh')}${ob('Добавить DNS-подписку','dns-subscription-edit','','primary')}</div></div>
@@ -109,10 +109,16 @@ async function refreshCatalogPanel(){
  await renderCatalogAddresses();
 }
 const catalogHealth={reachable:'Доступен из GitHub Actions',unreachable:'Отказ из GitHub Actions',untested:'Без проверки GitHub Actions'};
+function visibleCatalogProviders(){
+ return (dnsCatalog?.catalog?.providers||[]).map(p=>{
+  const endpoints=p.endpoints||[{url:p.url,protocol:catalogProtocol(p.url),status:p.status}];
+  return {...p,endpoints:endpoints.filter(e=>e.status!=='retired')};
+ }).filter(p=>p.endpoints.length);
+}
 function renderCatalogFilters(){
  const el=$('#dns-catalog-filters'),meta=$('#dns-catalog-meta');
  if(!el||!meta)return;
- const sources=cfg.dns_subscriptions||[],providers=dnsCatalog?.catalog?.providers||[];
+ const sources=cfg.dns_subscriptions||[],providers=visibleCatalogProviders();
  const old=Object.fromEntries([...el.querySelectorAll('select')].map(field=>[field.name,field.value]));
  const origin=old.origin==='@manual'?'@manual':sources.some(s=>s.id===old.origin)?old.origin:'@catalog';
  meta.textContent=[dnsCatalog?.builtin?'Встроенный каталог':'Каталог GitHub',dnsCatalog?.updated&&'Проверен '+date(dnsCatalog.updated),dnsCatalog?.error].filter(Boolean).join(' · ');
@@ -135,9 +141,9 @@ async function renderCatalogAddresses(){
  el.querySelector('[name=provider]').disabled=origin!=='@catalog';
  let rows=[];
  if(origin==='@catalog'){
-  for(const p of dnsCatalog?.catalog?.providers||[]){
+  for(const p of visibleCatalogProviders()){
    if(provider&&p.id!==provider)continue;
-   for(const e of p.endpoints||[{url:p.url,protocol:catalogProtocol(p.url)}])rows.push({...e,name:p.name,enabled:p.enabled!==false});
+   for(const e of p.endpoints)rows.push({...e,name:p.name,enabled:p.enabled!==false});
   }
  }else if(origin==='@manual'){
   rows=(cfg.manual_smart_dns||[]).map(url=>({url,protocol:catalogProtocol(url),name:'Ручная запись',enabled:true}));
@@ -154,7 +160,7 @@ async function renderCatalogAddresses(){
  container.innerHTML=rows.length?table(['Поставщик / адрес','Протокол','Проверка',''],rows.map(r=>`<tr>
   <td>${esc(r.name)}<div class="mono server-name">${esc(r.url)}</div></td><td>${esc(dnsTransportNames[r.protocol]||r.protocol)}</td>
   <td>${esc(r.enabled?dnsCatalogStates[r.status]||'Без проверки геообхода':'Отключён')}<div class="muted">${esc(catalogHealth[r.reachability]||catalogHealth.untested)}</div></td>
-  <td>${r.enabled&&r.status!=='retired'?ob('Выбрать','dns-catalog-use',`data-url="${esc(r.url)}"`,'small'):''}</td></tr>`).join('')):'<p class="muted">Нет адресов для выбранных фильтров.</p>';
+  <td>${r.enabled?ob('Выбрать','dns-catalog-use',`data-url="${esc(r.url)}"`,'small'):''}</td></tr>`).join('')):'<p class="muted">Нет адресов для выбранных фильтров.</p>';
 }
 function renderDnsSubscriptions(){
  const container=$('#dns-subscriptions');if(!container)return;

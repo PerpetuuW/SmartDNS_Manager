@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 CATALOG = Path(__file__).resolve().parents[1] / "manager" / "dns-ai"
 PROTOCOLS = {"https": ("doh", 443), "h3": ("doh3", 443), "quic": ("doq", 853), "tls": ("dot", 853)}
+# Exclude by hostname across transports, ports and paths, including cached feeds.
+EXCLUDED_HOSTS = {"dns.comss.one"}
 STATES = {"experimental", "confirmed", "unavailable", "retired"}
 SERVICES = {"chatgpt", "claude", "gemini", "grok", "openrouter"}
 
@@ -179,9 +181,17 @@ def generate(directory, binary=None, feeds=None):
     discovered = previous.get("discovery", {})
     for source, path in (feeds or {}).items():
         discovered[source] = read_feed(path, source)
+    for source, items in discovered.items():
+        discovered[source] = [item for item in items
+                              if parse_endpoint(item["url"])[0].hostname not in EXCLUDED_HOSTS]
     imported = merge_candidates(catalog, [item for key in sorted(discovered) for item in discovered[key]])
+    # Keep retired seed entries in the deduplication pass only.
+    for provider in catalog["providers"]:
+        provider["endpoints"] = [e for e in provider["endpoints"]
+                                 if e["status"] != "retired" and parse_endpoint(e["url"])[0].hostname not in EXCLUDED_HOSTS]
+    catalog["providers"] = [p for p in catalog["providers"] if p["endpoints"]]
     rows = endpoints(catalog)
-    active = [e["url"] for p, e in rows if p["enabled"] and e["status"] != "retired"]
+    active = [e["url"] for p, e in rows if p["enabled"]]
     results = {}
     if binary and active:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
@@ -194,7 +204,7 @@ def generate(directory, binary=None, feeds=None):
     lists = {protocol: [] for protocol, _ in PROTOCOLS.values()}
     for provider, endpoint in rows:
         url = endpoint["url"]
-        if not provider["enabled"] or endpoint["status"] == "retired":
+        if not provider["enabled"]:
             continue
         record = historical.get(url, {}).copy()
         if url in results:
