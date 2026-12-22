@@ -98,21 +98,18 @@ function modal(title, html) {
 const icon = (name) => `<svg class="svg-icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const sectionIcons = {
   home: 'grid',
-  sources: 'download',
   records: 'list',
   diagnostics: 'activity',
   settings: 'settings',
 };
 const subtitles = {
   home: 'Всё важное — на одном экране.',
-  sources: 'Подписки и поставщики DNS-записей.',
-  records: 'Ваши правила разрешения доменов.',
+  records: 'Локальные правила разрешения доменов и подписки HOSTS.',
   diagnostics: 'Проверка доменов и статистика DNS-запросов.',
   settings: 'Параметры и резервные копии.',
 };
 const titles = {
   home: 'Обзор',
-  sources: 'Источники',
   records: 'DNS-записи',
   diagnostics: 'Диагностика и статистика',
   settings: 'Настройки',
@@ -140,15 +137,20 @@ function pageError(error) {
     loading.textContent = error.message;
   } else notice(error.message, true);
 }
+function navigationSection(route) {
+  if (route === 'sources') return 'records';
+  if (route === 'dns' || route === 'dns-catalog') return 'profiles';
+  return route;
+}
 async function load() {
   navigation.abort();
   const current = navigation = new AbortController();
   page = location.hash.slice(1).split('?')[0] || 'home';
   if (page === 'updates') page = 'settings';
   if (page === 'statistics') page = 'diagnostics';
-  let navPage = page === 'dns' || page === 'dns-catalog' ? 'profiles' : page;
+  let navPage = navigationSection(page);
   if (!Object.hasOwn(titles, navPage)) navPage = page = 'home';
-  document.title = (page === 'dns' ? 'Состояние серверов' : page === 'dns-catalog' ? 'Каталог Smart DNS' : titles[navPage]) + ' · SmartDNS Manager';
+  document.title = (page === 'dns' ? 'Состояние серверов' : page === 'dns-catalog' ? 'Каталог Smart DNS' : page === 'sources' ? 'Источники' : titles[navPage]) + ' · SmartDNS Manager';
   $('#title').textContent = titles[navPage];
   $('#subtitle').textContent = subtitles[navPage];
   $('#home-uptime').hidden = true;
@@ -175,7 +177,7 @@ async function load() {
   try {
     const values = await Promise.all([
       pageRead('config'),
-      pageRead(['sources', 'diagnostics'].includes(requested) ? 'status' : 'status?summary=1'),
+      pageRead(requested === 'sources' ? 'status' : 'status?summary=1'),
       (requested==='groups' || requested==='profiles') && !aiDomains ? pageRead('ai-domains') : null,
       requested==='settings' ? pageRead('backups') : undefined,
     ]);
@@ -242,32 +244,6 @@ async function home() {
 }
 function applyButton() {
   return btn('Применить изменения', 'apply-rules', 'primary');
-}
-function ipSettings() {
-  const primary = [...cfg.sources].sort((a, b) => a.priority - b.priority)[0]?.id;
-  return `<details class="panel"><summary>Диагностика и IP</summary>
-   
-   <form id="settings-form">
-    ${select(
-      'primary',
-      'Основной источник',
-      cfg.sources.map((s) => [s.id, s.name]),
-      primary,
-    )}
-    <div class="field-grid">
-     ${field('retries', 'Последовательных проверок', cfg.diagnostic_retries, 'number', 'min="1" max="3" required')}
-     ${field('interval', 'Интервал повторов, секунд', cfg.diagnostic_interval_seconds, 'number', 'min="1" max="30" required')}
-    </div>
-    ${toggle('check_ips', 'Проверять IP перед применением HOSTS', cfg.check_ips)}
-    ${toggle('allow_special', 'Разрешить специальные и локальные IP', cfg.allow_special)}
-    ${toggle('auto_select', 'Автоматически выбирать IP одного поставщика', cfg.auto_select_ip)}
-   </form>
-   <p class="muted">Автовыбор требует повторной успешной проверки. Если сервис неизвестен, сохраняются все адреса поставщика.</p>
-   <div class="actions settings-actions">
-    <button class="primary" type="submit" form="settings-form">Сохранить настройки</button>
-    ${btn('Проверить альтернативы IP', 'select-ips')}
-   </div>
-  </details>`;
 }
 function addIsolationSetting(section, mode) {
   const state = mode.isolation_state;
@@ -606,8 +582,9 @@ document.addEventListener('change', async (e) => {
     return;
   }
   const form = e.target.form;
-  if (form?.id === 'dns-profile-form') showProfileFields(form);
-  if (form?.id === 'source-form' && e.target.name === 'origin') {
+  const formId = form?.getAttribute('id');
+  if (formId === 'dns-profile-form') showProfileFields(form);
+  if (formId === 'source-form' && e.target.name === 'origin') {
     const file = e.target.value === 'file';
     form.elements.file.disabled = !file;
     form.elements.file.required = file;
@@ -706,6 +683,9 @@ document.addEventListener('submit', async (e) => {
       }
       return await load();
     }
+    if (f.getAttribute('id') === 'manual-hosts-form') {
+      return await submitManualHosts(f, v.content);
+    }
     if (f.getAttribute('id') === 'record-form') {
       const domain = v.domain.trim().toLowerCase().replace(/\.$/, '');
       const next = {
@@ -756,18 +736,24 @@ document.addEventListener('submit', async (e) => {
       await save(next);
       return await load();
     }
-    if (f.getAttribute('id') === 'settings-form') {
-      const next = {...cfg, sources: cfg.sources.map(s => ({...s}))};
-      next.check_ips = !!v.check_ips;
-      next.allow_special = !!v.allow_special;
-      next.auto_select_ip = !!v.auto_select;
-      next.diagnostic_retries = Number(v.retries);
-      next.diagnostic_interval_seconds = Number(v.interval);
-      next.sources.forEach((s) => {
+    if (f.getAttribute('id') === 'source-priority-form') {
+      const sources = cfg.sources.map(s => ({...s}));
+      sources.forEach((s) => {
         if (s.id === v.primary) s.priority = 0;
         else if (s.priority === 0) s.priority = 10;
       });
-      return await save(next);
+      await save({...cfg, sources});
+      return await load();
+    }
+    if (f.getAttribute('id') === 'settings-form') {
+      return await save({...cfg, check_ips: !!v.check_ips, allow_special: !!v.allow_special,
+        auto_select_ip: !!v.auto_select});
+    }
+    if (f.getAttribute('id') === 'diagnostic-settings-form') {
+      await save({...cfg, diagnostic_retries: Number(v.retries),
+        diagnostic_interval_seconds: Number(v.interval)});
+      notice('Настройки проверки сохранены.');
+      return;
     }
     if (f.getAttribute('id') === 'dns-profile-form') {
       if (

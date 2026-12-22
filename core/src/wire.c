@@ -143,7 +143,8 @@ size_t dns_udp_limit(const uint8_t *packet,size_t length) {
     return 512;
 }
 
-enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length) {
+static enum dns_failure_kind classify_servfail(const uint8_t *packet, size_t length, unsigned *ede) {
+    unsigned validation = 0;
     struct dns_question question;
     if (dns_question(packet, length, &question)) return DNS_FAILURE_STOP;
     size_t pos = question.end;
@@ -169,8 +170,10 @@ enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length
                     if (option_length < 2) return DNS_FAILURE_STOP;
                     unsigned info = dns_u16(packet+option);
                     /* Not Ready, No Reachable Authority, Network Error. */
-                    if (info != 14 && info != 22 && info != 23) return DNS_FAILURE_STOP;
-                    temporary = true;
+                    if (info == 14 || info == 22 || info == 23) temporary = true;
+                    else if (ede && ((info >= 6 && info <= 12) || info == 25)) {
+                        if (!validation) validation = info;
+                    } else return DNS_FAILURE_STOP;
                 }
                 option += option_length;
             }
@@ -178,7 +181,24 @@ enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length
         pos = end;
     }
     if (pos != length) return DNS_FAILURE_STOP;
+    if (validation) {
+        if (!temporary) *ede = validation;
+        return DNS_FAILURE_STOP;
+    }
     return temporary ? DNS_FAILURE_TEMPORARY : DNS_FAILURE_OPAQUE;
+}
+
+enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length) {
+    return classify_servfail(packet, length, NULL);
+}
+
+/* Only attribute a complete SERVFAIL with exclusively validation EDEs.
+ * A protected or opaque failure alone says nothing about its cause. */
+unsigned dns_validation_ede(const uint8_t *packet, size_t length) {
+    if (length < 12 || (dns_u16(packet+2) & 0xfa3f) != 0x8002 || dns_u16(packet+6)) return 0;
+    unsigned ede = 0;
+    classify_servfail(packet, length, &ede);
+    return ede;
 }
 
 bool dns_public_address(const char *s) {

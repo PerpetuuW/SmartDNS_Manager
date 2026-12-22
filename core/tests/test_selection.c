@@ -189,6 +189,14 @@ int main(void) {
     for (unsigned round = 6; round < 12; round++)
         upstream_select(&reserve, backups, 2, 1, round * 30000);
     assert(reserve.index == 1 && !strcmp(reserve.reason, "latency"));
+    backups[1].health.dnssec=DNSSEC_REJECTED;
+    backups[1].health.dnssec_until=420000;
+    backups[0].health.dnssec=DNSSEC_VALIDATING;
+    backups[0].health.dnssec_until=660000;
+    upstream_select(&reserve, backups, 2, SIZE_MAX, 330001);
+    assert(reserve.index == 0 && !strcmp(reserve.reason, "dnssec"));
+    assert(upstream_dnssec_status(&backups[1].health,419999)==DNSSEC_REJECTED);
+    assert(upstream_dnssec_status(&backups[1].health,420000)==DNSSEC_UNKNOWN);
     assert(choice.index == 1 && !strcmp(choice.reason, "failure"));
     return 0;
 }

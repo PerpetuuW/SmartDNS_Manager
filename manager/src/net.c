@@ -788,6 +788,11 @@ int m_service(struct manager *m, const char *action) {
   free(out.data);
   return r;
 }
+const char *m_ip_service_path(const char *domain) {
+  return !strcmp(domain, "www.gstatic.com") || !strcmp(domain, "cp.cloudflare.com")
+             ? "/generate_204" : NULL;
+}
+
 J *m_check_ip(struct manager *m, const char *domain, const char *ip) {
   return m_check_ip_until(m, domain, ip, dns_now_ms() + 5000);
 }
@@ -829,10 +834,7 @@ J *m_check_ip_until(struct manager *m, const char *domain, const char *ip, uint6
       free(info.data);
       X509_free(cert);
     }
-    const char *path = !strcmp(domain, "www.gstatic.com") ||
-                               !strcmp(domain, "cp.cloudflare.com")
-                           ? "/generate_204"
-                           : NULL;
+    const char *path = m_ip_service_path(domain);
     if (path) {
       struct buffer request = {0}, body = {0};
       m_printf(&request,

@@ -48,7 +48,8 @@ with sync_playwright() as pw:
     world = card.locator('.world-map')
     card.wait_for()
 
-    for width, height, visible in ((1920,1080,True), (390,844,True), (320,720,True), (1366,768,False)):
+    for width, height, visible in ((1920,1080,True), (390,844,True), (320,720,True),
+                                   (980,1800,True), (1024,1700,True), (1366,768,False)):
         page.set_viewport_size({'width': width, 'height': height})
         tree.wait_for(state='visible' if visible else 'hidden')
         assert not world.is_visible()
@@ -56,8 +57,12 @@ with sync_playwright() as pw:
         if visible:
             assert page.evaluate('''() => {
               const art=document.querySelector('.winter-tree'), box=art.getBoundingClientRect();
-              const copy=art.parentElement.querySelector(':scope > div').getBoundingClientRect();
-              return copy.right <= box.left + 1 && getComputedStyle(art).backgroundImage.includes('winter-tree.webp');
+              const copy=art.parentElement.getBoundingClientRect(), card=art.closest('.card').getBoundingClientRect();
+              const style=getComputedStyle(art);
+              if (style.position==='absolute') return copy.right <= box.left + 1 && style.backgroundImage.includes('winter-tree.webp');
+              const text=art.parentElement.querySelector('.sub').getBoundingClientRect();
+              return text.bottom <= box.top + 1 && box.left >= card.left && box.right <= card.right &&
+                box.bottom <= card.bottom && getComputedStyle(art,'::before').backgroundImage.includes('winter-tree.webp');
             }'''), width
             assert page.evaluate('''async () => {const image = new Image(); image.src='/winter-tree.webp';
               await image.decode(); return image.naturalWidth > 0;}''')
@@ -101,6 +106,9 @@ with sync_playwright() as pw:
     page.goto('http://127.0.0.1/#home')
     card.wait_for()
     assert not tree.is_visible() and not world.is_visible() and page.locator('.snow-cap').is_visible()
+    page.set_viewport_size({'width': 980, 'height': 1800})
+    assert not tree.is_visible() and not world.is_visible()
+    page.set_viewport_size({'width': 390, 'height': 844})
     page.goto('http://127.0.0.1/#settings')
     page.locator('#simple-view').uncheck()
     page.goto('http://127.0.0.1/#home')

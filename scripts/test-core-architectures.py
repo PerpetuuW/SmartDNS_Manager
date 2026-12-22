@@ -25,7 +25,7 @@ def test_architecture(arch, harness, log_dir):
     log = log_dir / f"c11-{arch}.log"
     with log.open("w", encoding="utf-8") as output:
         for case, timeout in (("test_dns_restore", 30), ("test_install_flow", 30), ("test_ai_dns", 30),
-                            ("test_manager_http", 30), ("test_source_cache", 30), ("test_dot_relay", 30),
+                            ("test_manager_http", 30), ("test_source_cache", 30), ("test_hosts_selection", 30), ("test_dot_relay", 30),
                             ("test_telemetry_memory", 120)):
             subprocess.run([*emulator, binaries / case], stdout=output,
                            stderr=subprocess.STDOUT, check=True, timeout=timeout)

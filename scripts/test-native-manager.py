@@ -287,6 +287,62 @@ with tempfile.TemporaryDirectory(prefix='sdm-native-') as directory:
   request(base,'/api/config','PUT',cfg)
   groups=request(base,'/api/imported-groups');assert sorted(g['name'] for g in groups)==['Games','Сервисы'],groups
   gid='auto:'+hashlib.sha256(b'localtest\0games').hexdigest()[:32];assert next(g for g in groups if g['name']=='Games')['id']==gid
+  # Text import uses the existing HOSTS parser and saves only after confirmation.
+  original=request(base,'/api/config'); active_before=(data/'active.hosts').read_bytes()
+  def bulk(content,confirmation=None,expected=200):
+   body={'action':'import-manual-hosts','content':content}
+   if confirmation is not None:body['confirmation']=confirmation
+   return request(base,'/api/action','POST',body,expected=expected)
+  rejected=bulk('1.1.1.1 safe.test\n\n192.168.1.10 nas.home.arpa',expected=400)
+  assert 'Строка 3' in rejected['error'] and 'Разрешить специальные и локальные IP' in rejected['error']
+  rejected=bulk('# group: Дом\nfd00::10 nas.home.arpa',expected=400)
+  assert 'Строка 2' in rejected['error'] and 'Разрешить специальные и локальные IP' in rejected['error']
+  assert 'Строка 3' in bulk('1.1.1.1 safe.test\n\nwrong bad.test',expected=400)['error']
+  assert 'Строка 3' in bulk('1.1.1.1 safe.test\n\n# group:',expected=400)['error']
+  assert 'Строка 4' in bulk('# group: Дом\n1.1.1.1 duplicate.test\n# group: Работа\n8.8.8.8 duplicate.test',expected=400)['error']
+  assert request(base,'/api/config')==original and (data/'active.hosts').read_bytes()==active_before
+  draft=copy.deepcopy(original);draft['allow_special']=True
+  draft['groups'].append(dict(id='work-existing',name='Работа',enabled=False))
+  draft['manual']['replace.test']=['1.1.1.1'];draft['pinned']['replace.test']='1.1.1.1'
+  draft['rule_groups']['replace.test']='work-existing'
+  request(base,'/api/config','PUT',draft)
+  draft=request(base,'/api/config')
+  text=('\ufeff8.8.8.8 replace.test\n9.9.9.9 dual.test\n192.168.1.30 plain.home.arpa\n\n# group: Дом\n'
+        '192.168.1.10 nas.home.arpa printer.home.arpa\n192.168.1.10 NAS.HOME.ARPA. # duplicate\n'
+        'fd00::10 nas.home.arpa\n192.168.1.20 *.local.test\n# group: работа\n10.10.10.10 git.example.com\n').replace('\n','\r\n')
+  result=bulk(text)
+  assert (result['added'],result['changed'],result['unchanged'],result['duplicates'],result['conflicts'])==(6,1,0,1,2),result
+  assert result['groups']==['Дом'] and any(row['pin_removed'] for row in result['warnings'])
+  assert request(base,'/api/config')==draft and (data/'active.hosts').read_bytes()==active_before
+  # A concurrent settings edit invalidates the displayed preview without overwriting it.
+  draft['diagnostic_retries']=3
+  request(base,'/api/config','PUT',draft)
+  renewed=bulk(text,result['confirmation'])
+  assert renewed['confirmation']!=result['confirmation'] and not renewed.get('saved')
+  assert request(base,'/api/config')==draft
+  assert bulk(text,renewed['confirmation'])['saved']
+  saved=request(base,'/api/config');home=next(group for group in saved['groups'] if group['name']=='Дом')
+  assert home['enabled'] and not home.get('dns') and not home.get('ai_dns')
+  assert saved['manual']['nas.home.arpa']==['192.168.1.10','fd00::10']
+  assert saved['manual']['*.local.test']==['192.168.1.20'] and saved['manual']['replace.test']==['8.8.8.8']
+  assert saved['manual']['plain.home.arpa']==['192.168.1.30'] and 'plain.home.arpa' not in saved['rule_groups']
+  assert 'replace.test' not in saved['pinned'] and saved['rule_groups']['replace.test']=='work-existing'
+  assert saved['rule_groups']['nas.home.arpa']==saved['rule_groups']['printer.home.arpa']==home['id']
+  assert saved['rule_groups']['git.example.com']=='work-existing' and not next(g for g in saved['groups'] if g['id']=='work-existing')['enabled']
+  assert saved['diagnostic_retries']==3 and saved['sources']==draft['sources']
+  assert (data/'active.hosts').read_bytes()==active_before
+  repeated=bulk(text);assert repeated['unchanged']==7 and repeated['added']==repeated['changed']==0 and not repeated['groups'],repeated
+  config_bytes=(data/'config.json').read_bytes();config_mtime=(data/'config.json').stat().st_mtime_ns
+  assert bulk(text,repeated['confirmation'])['saved']
+  assert (data/'config.json').read_bytes()==config_bytes and (data/'config.json').stat().st_mtime_ns==config_mtime
+  local_preview=request(base,'/api/action','POST',{'action':'preview'})
+  request(base,'/api/action','POST',{'action':'apply','hash':local_preview['hash']})
+  assert query(('127.0.0.1',dns_port),'nas.home.arpa')[-4:]==socket.inet_aton('192.168.1.10')
+  assert query(('127.0.0.1',dns_port),'nas.home.arpa',28)[-16:]==socket.inet_pton(socket.AF_INET6,'fd00::10')
+  assert query(('127.0.0.1',dns_port),'host.local.test')[-4:]==socket.inet_aton('192.168.1.20')
+  assert query(('127.0.0.1',dns_port),'plain.home.arpa')[-4:]==socket.inet_aton('192.168.1.30')
+  print('Manual HOSTS import: preview, duplicate and group handling, IPv4/IPv6, atomic confirmation passed',flush=True)
+  request(base,'/api/config','PUT',cfg)
   preview=request(base,'/api/action','POST',{'action':'preview'});request(base,'/api/action','POST',{'action':'apply','hash':preview['hash']})
   # Compare each row with the applied snapshot, including disabled source rows.
   draft=copy.deepcopy(request(base,'/api/config'))

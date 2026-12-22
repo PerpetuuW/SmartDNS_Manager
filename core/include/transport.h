@@ -17,6 +17,8 @@ struct tls_failure {
 struct tls_failure tls_failure_capture(SSL *,const char *,int,int,unsigned);
 const char *tls_failure_text(const struct tls_failure *,char *,size_t);
 
+enum dnssec_status { DNSSEC_UNKNOWN, DNSSEC_VALIDATING, DNSSEC_REJECTED, DNSSEC_LOCAL };
+
 struct upstream_health {
     struct tls_failure tls_error, probe_error;
     time_t probe_error_at;
@@ -30,7 +32,12 @@ struct upstream_health {
     bool timed_out, reused, connected, certificate_error;
     time_t checked, last_success, last_failure;
     bool failed;
+    enum dnssec_status dnssec;
+    uint64_t dnssec_until, dnssec_retry;
 };
+static inline enum dnssec_status upstream_dnssec_status(const struct upstream_health *h,uint64_t now) {
+    return now<h->dnssec_until ? h->dnssec : DNSSEC_UNKNOWN;
+}
 struct address_timing {
     char ip[INET6_ADDRSTRLEN];
     unsigned timeout_ms, tcp_ms, tls_ms, exchange_ms;
@@ -105,6 +112,8 @@ bool upstream_recovery_probe(struct upstream *,const struct bootstrap_servers *,
 bool dns_unsigned_reply(struct upstream *server, const struct bootstrap_servers *bootstrap,
                         const char *cafile, uint8_t *answer, size_t length,
                         unsigned *probes, uint64_t deadline);
+enum dnssec_status dnssec_probe(struct upstream *,const struct bootstrap_servers *,
+                               const char *,uint64_t);
 int upstream_exchange(struct upstream *server, const struct bootstrap_servers *bootstrap,
                       const char *cafile, const uint8_t *query, size_t length,
                       uint8_t answer[DNS_MAX_PACKET], size_t *answer_length,

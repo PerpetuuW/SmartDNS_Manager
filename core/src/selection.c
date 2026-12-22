@@ -24,18 +24,19 @@ void upstream_select_health(struct pool_choice *choice, struct upstream_health *
             else if (h->faster_probes < 2) h->faster_probes++;
         }
     }
-    if (!active->failed && choice->reason && now - choice->switched_ms < 120000) return;
+    bool rejected=upstream_dnssec_status(active,now)==DNSSEC_REJECTED;
+    if (!rejected && !active->failed && choice->reason && now - choice->switched_ms < 120000) return;
     size_t best = choice->index;
     for (size_t i = 0; i < count; i++) {
         struct upstream_health *h = samples[i];
-        if (h->failed || i == choice->index) continue;
-        if (!active->failed && (h->faster_probes < 2 || !faster(h, active))) continue;
+        if (h->failed || i == choice->index || upstream_dnssec_status(h,now)==DNSSEC_REJECTED) continue;
+        if (!rejected && !active->failed && (h->faster_probes < 2 || !faster(h, active))) continue;
         struct upstream_health *leader = samples[best];
-        if (leader->failed || (h->probe_samples >= 3 &&
+        if (upstream_dnssec_status(leader,now)==DNSSEC_REJECTED || leader->failed || (h->probe_samples >= 3 &&
             (leader->probe_samples < 3 || h->probe_average_ms < leader->probe_average_ms))) best = i;
     }
     if (best == choice->index) return;
-    choice->reason = active->failed ? "failure" : "latency";
+    choice->reason = rejected ? "dnssec" : active->failed ? "failure" : "latency";
     choice->index = best;
     choice->switched_ms = now;
     for (size_t i = 0; i < count; i++) samples[i]->faster_probes = 0;

@@ -52,6 +52,8 @@ class Checks:
 
 def syntax(checks):
     checks.run("panel-save", ["node", "scripts/test-panel-save.js"])
+    checks.run("syntax-online-installer", ["sh", "-n", ROOT / "install.sh"])
+    checks.run("online-installer", [PYTHON, "scripts/test-online-installer.py"])
     for path in sorted((ROOT / "manager/web").glob("*.js")):
         checks.run("syntax-" + path.stem, ["node", "--check", path])
     for path in shell_files():

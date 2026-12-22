@@ -145,13 +145,14 @@ bool recovery_step(struct configuration *c,uint8_t *answer) {
         if (server && upstream_init(server,endpoint)) { free(server);server=NULL; }
         if (server) server->short_idle=true;
     }
-    bool ok=false;
+    bool ok=false,transport_ok=false;
     if (server) {
         struct bootstrap_servers boot={c->bootstrap_addresses,c->bootstrap_count};
         bool shared=!*id && shared_dot(c,server);
         if (shared) take_reserve_dot(server);
         uint64_t until=dns_now_ms()+attempt_budget(server,latency,slice,1,true);
-        ok=upstream_recovery_probe(server,&boot,answer,until);
+        ok=transport_ok=upstream_recovery_probe(server,&boot,answer,until);
+        if (ok && profile_dnssec_status(c,server,*id!=0)==DNSSEC_REJECTED) ok=false;
         if (shared) park_reserve_dot(server);
     }
     pthread_mutex_lock(&health_lock);
@@ -168,7 +169,7 @@ bool recovery_step(struct configuration *c,uint8_t *answer) {
                 if (ok) root->group_servers[index].retry_after=0;
                 named_sample(root,index,true);
             } else {
-                watchdog_sample(h,ok,dns_now_ms());
+                watchdog_sample(h,transport_ok,dns_now_ms());
                 observe_network(server,false);
             }
         }

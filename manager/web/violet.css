@@ -194,8 +194,8 @@ html:root[data-theme][data-simple] {--glass-base:var(--panel);--glass-light:var(
 }
 .journal-help:focus+.journal-tip {display:block}
 @media(hover:hover){.journal-help:not(.dismissed):hover+.journal-tip,.journal-tip:hover {display:block}}
-#journal-filters {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) auto;gap:8px;margin:9px 0}
-#journal-filters :is(input,select,button:not(.journal-search button)) {min-height:36px;padding-block:6px}
+#journal-filters {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:8px;margin:9px 0}
+#journal-filters :is(input,select) {min-height:36px;padding-block:6px}
 #journal-live .table-wrap {margin:0}
 @media(min-width:801px){
  .journal-tip {width:260px}
@@ -206,8 +206,7 @@ html:root[data-theme][data-simple] {--glass-base:var(--panel);--glass-light:var(
  .journal-files,.journal-toggle,.journal-capacity {grid-column:1/-1}
  .journal-files>* {flex:1;text-align:center}
  .journal-tip {left:0}
- #journal-filters {grid-template-columns:minmax(0,1fr) auto}
- .journal-search {grid-column:1/-1}
+ #journal-filters {grid-template-columns:minmax(0,1fr)}
  #journal-live>.table-wrap {max-height:70dvh}
 }
 @media(max-width:420px){
@@ -226,6 +225,22 @@ html[data-winter]:not([data-simple]) .overview-metrics .card:nth-child(2) {conta
     background:url('/winter-tree.webp') right bottom / contain no-repeat;pointer-events:none;
   }
   .overview-metrics .card:nth-child(2)>div {min-width:0;max-width:calc(100% - clamp(72px,29cqw,160px) - 6px);overflow-wrap:anywhere}
+}
+@container total-requests (width < 235px) {
+  .overview-metrics .card:nth-child(2)>div {
+    display:flex;flex-direction:column;align-self:stretch;min-width:0;overflow-wrap:anywhere;
+  }
+  .winter-tree {
+    display:block;position:relative;flex:1 1 0;min-height:0;
+    width:min(100cqw,160px);margin-inline-start:max(0px,calc((100cqw - 160px) / 2));
+    container:compact-winter / size;pointer-events:none;
+  }
+}
+@container compact-winter (min-height:56px) {
+  .winter-tree::before {
+    content:"";position:absolute;inset:8px 0 0;
+    background:url('/winter-tree.webp') center bottom / contain no-repeat;
+  }
 }
 html:not([data-winter]):not([data-simple]) .overview-metrics .card:nth-child(2) {container:total-map / inline-size}
 @container total-map (min-width:235px) {

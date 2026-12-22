@@ -110,7 +110,7 @@ static bool read_question(J *row, const char *name_key, const char *type_key, st
   return true;
 }
 
-enum scan_mode { ROUTINE, REFILL, DEGRADED, SLOW_TRANSPORT };
+enum scan_mode { ROUTINE, REFILL, EARLY_REFILL, DEGRADED, SLOW_TRANSPORT };
 
 /* Two bytes per catalog address, separate from the eight detailed probes.
  * A past win affects order only. It never authorizes an unverified route. */
@@ -127,7 +127,8 @@ static void reserve_load(struct reserve_round *round, J *previous, const char *k
   round->retry_at=m_int(failure,"retry_at");
   J *old=m_get(previous,"reserve_scan");
   const char *marks=m_str(old,"marks"), *wins=m_str(old,"wins");
-  bool match=!strcmp(m_str(old,"key"),key) && strlen(marks)==count && strlen(wins)==count;
+  bool match=!strcmp(m_str(old,"key"),key) && strlen(marks)==count && strlen(wins)==count &&
+      strspn(marks,"-srtuf")==count && strspn(wins,"012")==count;
   for (size_t i=0;i<count;i++) {
     J *record=m_get(m_get(previous,"history"),list[i].url);
     round->marks[i]=match ? marks[i] : '-';
@@ -141,7 +142,7 @@ static size_t reserve_pick(struct reserve_round *round,const struct ai_candidate
     size_t count,size_t cursor,struct ai_candidate primary,J *history,time_t now,
     const struct ai_candidate **pool,size_t available,bool prefer_shared) {
   size_t best=count;
-  unsigned best_rank=12;
+  unsigned best_rank=24;
   for (size_t n=0;n<count;n++) {
     size_t i=(cursor+n)%count;
     if (round->marks[i]!='-') continue;
@@ -155,7 +156,11 @@ static size_t reserve_pick(struct reserve_round *round,const struct ai_candidate
     unsigned rank=round->wins[i]=='2' ? 0 : round->wins[i]=='1' ? 1 : 2;
     for (size_t j=0;j<count;j++)
       if (round->marks[j]!='-' && !strcmp(list[i].id,list[j].id)) { rank+=3; break; }
-    if ((kind==SHARED_PROVIDER)!=prefer_shared) rank+=6; /* Each tier scores 0..5. */
+    /* A different transport of the active provider can quickly fill an
+     * empty slot while the independent-provider search continues. */
+    bool peer=!strcmp(list[i].id,primary.id) && endpoint_transport(list[i].url)!=endpoint_transport(primary.url);
+    if (prefer_shared && !available && kind==SHARED_PROVIDER && !peer) rank+=6;
+    if ((kind==SHARED_PROVIDER)!=prefer_shared) rank+=12;
     if (rank<best_rank) { best_rank=rank; best=i; }
   }
   return best;
@@ -234,10 +239,20 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
   bool current_ok = false, seek_better_aaaa = false;
   bool current_browser = false, selected_browser = false;
   bool region = false, transport_failed = false;
+  int64_t health_due=m_int(previous,"next"), refill_due=m_int(previous,"next_refill");
+  bool early_refill=mode==EARLY_REFILL && !sample && !reset_region && *current.url &&
+      !strcmp(m_str(previous,"phase"),"ready") && health_due>now && health_due<=now+AI_HEALTH_SECONDS &&
+      refill_due>0 && refill_due<=now && m_get(prior_history,current.url);
+  if (mode==EARLY_REFILL) mode=REFILL;
   /* Leave time for the last candidate and for returning the new cursor to the parent. */
   uint64_t last_start = dns_now_ms() + AI_SCAN_SECONDS * 1000U -
                         candidate_budget(profile) - AI_PROBE_MS - 5000U;
-  if (*current.url) {
+  if (early_refill) {
+    current_ok=true;
+    phase="ready";
+    reason=m_str(previous,"reason");
+    selected_browser=current_browser=!strcmp(m_str(m_get(m_get(prior_history,current.url),"services"),"claude"),"browser_check");
+  } else if (*current.url) {
     current_ok = candidate_score(m, current.url, profile, boot, wire, &probe, sample, true, &scan);
     /* A single slow background probe is not a reason to switch routes. */
     if (current_ok && probe.first_exchange_ms>AI_EXCHANGE_MS &&
@@ -308,7 +323,7 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
         size_t index = (cursor + i) % count;
         bool quick_probe=false;
         if (filling) {
-          bool prefer_shared=quick || (!prior_available && missed_spare);
+          bool prefer_shared=quick || (!prior_available && (!i || (missed_spare && i%2==0)));
           index=reserve_pick(&round,list,count,next_cursor,current,history,now,pool,available,prefer_shared);
           if (index==count && !i) {
             memset(round.marks,'-',count);
@@ -376,7 +391,7 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
           else if (had_proof) {
             round.marks[index]='-';
             round.wins[index]='2';
-          }
+          } else round.marks[index]=probe_failure(&probe);
         }
         if (filling) {
           round.marks[index]=ok ? 's' : probe_failure(&probe);
@@ -440,7 +455,7 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
     m_flag(issue,"retained",m_get(failed,"prior_proof")!=NULL);
     m_add(result,"reserve_failure",issue);
   } else if (last_failure) m_add(result,"reserve_failure",json_object_get(last_failure));
-  if (switched) memset(round.marks,'-',count);
+  if (switched && current_index<count) round.marks[current_index]='-';
   reserve_save(result,&round,sweep.key,list,count,selected.url);
   if (!ready) sweep_save(&sweep, result);
   if (ready && pending) {
@@ -501,8 +516,8 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
   else if (switched) m_text(result, "switch_reason", reason);
   m_add(result, "history", history);
   m_num(result, "cursor", (int64_t)next_cursor);
-  /* Transfer the unused recovery probe to the next normal health round.
-   * Do not delay publishing a working replacement to search for its backup. */
+  /* Publish a working replacement first. Refill independently of its
+   * scheduled health check, keeping the previous catalog sweep. */
   if (ready && !available) {
     if (switched && *current.url) next_alternative=0;
     else if (next_alternative>now+AI_HEALTH_SECONDS) next_alternative=now+AI_HEALTH_SECONDS;
@@ -513,9 +528,15 @@ static J *scan_route(struct manager *m, unsigned profile, J *previous, J *catalo
     if (m_get(m_get(history,pool[j]->url),"prior_proof")) next_alternative=0;
   m_num(result, "next_alternative", next_alternative);
   m_num(result, "failures", ready ? 0 : failures < 2 ? failures + 1 : 2);
-  json_timestamp(result, "checked", now);
-  m_num(result, "next", time(NULL) + (ready ? AI_HEALTH_SECONDS :
+  if (early_refill && !switched && *m_str(previous,"checked")) m_text(result,"checked",m_str(previous,"checked"));
+  else json_timestamp(result, "checked", now);
+  time_t finished=time(NULL);
+  m_num(result,"next",ready && early_refill && !switched ? health_due : finished + (ready ? AI_HEALTH_SECONDS :
         (!strcmp(phase, "retry") || !available) ? AI_RETRY_SECONDS : AI_SEARCH_SECONDS));
+  size_t eligible=count;
+  for (size_t i=0;i<count;i++) if (!strcmp(list[i].url,selected.url)) { eligible--; break; }
+  m_num(result,"next_refill",ready && eligible ? finished+
+        (available && available<AI_STANDBYS && available<eligible ? AI_SEARCH_SECONDS : AI_REFILL_SECONDS) : 0);
   return result;
 }
 
@@ -531,6 +552,7 @@ int m_ai_scan_main(int argc, char **argv) {
     if (!strcmp(flag,"--degraded")) mode=DEGRADED;
     else if (!strcmp(flag,"--transport")) mode=SLOW_TRANSPORT;
     else if (!strcmp(flag,"--refill")) mode=REFILL;
+    else if (!strcmp(flag,"--refill-only")) mode=EARLY_REFILL;
     else return 2;
   }
   unsigned profile = (argc == 5 || argc == 7) ? dns_ai_profile(argv[4]) : 0;
@@ -765,16 +787,30 @@ void m_ai_tick(struct manager *m) {
     /* Prioritize an exhausted profile among already due tasks only.
      * Bounded priority keeps older work ahead during a long outage. */
     J *available=m_get(stats,"available");
-    bool refill=route_matches && json_object_is_type(available,json_type_array) &&
-             json_object_array_length(available)<AI_STANDBYS;
-    bool no_spare=refill && !json_object_array_length(available);
+    J *round=m_get(row,"reserve_scan"), *saved=m_get(row,"standby_urls");
+    int64_t total=m_get(round,"total") ? m_int(round,"total") : AI_STANDBYS;
+    size_t target=total<=0 ? 0 : total<AI_STANDBYS ? (size_t)total : AI_STANDBYS;
+    bool live_pool=route_matches && json_object_is_type(available,json_type_array);
+    bool refill=live_pool && json_object_array_length(available)<target;
+    size_t saved_count=json_object_is_type(saved,json_type_array) ? json_object_array_length(saved) : 0;
+    int64_t refill_due=m_int(row,"next_refill");
+    bool early_refill=false;
+    /* A ready profile restored from an older version may have no refill timer. */
+    if (!m_get(row,"next_refill") && refill) refill_due=now;
+    if (!strcmp(m_str(row,"phase"),"ready") && refill_due>0 && refill_due<next &&
+        refill_due<=now+AI_SEARCH_SECONDS && (live_pool ? refill : saved_count<target)) {
+      early_refill=m_get(row,"next_refill") && next>now && !sample && !exhausted;
+      next=refill_due;
+      refill=true;
+    }
+    bool no_spare=refill && !(live_pool ? json_object_array_length(available) : saved_count);
     int64_t priority=next>0 ? next : 0;
     if (no_spare) priority-=exhausted || sample ? AI_RETRY_SECONDS : 5;
     if (next <= now && priority < earliest) {
       due = i;
       mode_flag=route_matches && m_bool(stats,"slow_transport") ? "--transport" :
                 route_matches && m_bool(stats,"unstable") ? "--degraded" :
-                refill ? "--refill" : NULL;
+                early_refill ? "--refill-only" : refill ? "--refill" : NULL;
       earliest = priority;
       snprintf(sample_name, sizeof(sample_name), "%s", m_str(sample, "name"));
       snprintf(sample_type, sizeof(sample_type), "%u", (unsigned)(uint16_t)m_int(sample, "type"));
@@ -828,7 +864,13 @@ void m_ai_tick(struct manager *m) {
         m_text(row,"phase","retry");
       m_text(row,"scan_error",failed ? "worker_failed" : "invalid_result");
       json_timestamp(row,"scan_error_at",time(NULL));
-      m_num(row, "next", time(NULL) + AI_RETRY_SECONDS);
+      time_t retry=time(NULL)+AI_RETRY_SECONDS;
+      if (mode_flag && !strcmp(mode_flag,"--refill-only") && m_int(row,"next")>retry)
+        m_num(row,"next_refill",retry);
+      else {
+        m_num(row,"next",retry);
+        if (m_int(row,"next_refill")>0 && m_int(row,"next_refill")<retry) m_num(row,"next_refill",retry);
+      }
     }
     J *old=m_get(state,key);
     bool changed = strcmp(m_str(old, "url"), m_str(row, "url")) != 0;

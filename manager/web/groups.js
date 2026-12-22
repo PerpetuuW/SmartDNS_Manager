@@ -193,7 +193,7 @@ async function refreshAiGroups(){
     const serviceNames={chatgpt:'ChatGPT',claude:'Claude',gemini:'Gemini',grok:'Grok',openrouter:'OpenRouter'};
     const stats=state.statistics;
     const loss=state.reserve_failure;
-    const causes={region:'Регион недоступен',unknown:'Доступ не подтверждён',https_failure:'Ошибка HTTPS',https_transient:'Временный сбой HTTPS',timeout:'Тайм-аут',failed:'Проверка не пройдена'};
+    const causes={region:'Регион недоступен',unknown:'Доступ не подтверждён',anti_abuse:'Антибот-проверка',https_failure:'Ошибка HTTPS',https_transient:'Временный сбой HTTPS',timeout:'Тайм-аут',failed:'Проверка не пройдена'};
     const lines=[
      ['Подобранный адрес',state.url],
      ['Активный маршрут',state.active_url],

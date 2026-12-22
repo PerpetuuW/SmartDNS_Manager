@@ -17,6 +17,35 @@ char probe_failure(const struct ai_probe *probe) {
 
 static int64_t proof_until(J *, unsigned, time_t);
 
+/* A challenge can preserve a proof only for the exact set of already
+ * verified service addresses. An unknown region is never new evidence. */
+static bool challenged_proof(J *previous,const struct ai_probe *probe,unsigned profile) {
+  if (!probe->inconclusive || probe->unverified_target || probe->errors || !probe->dns_ok ||
+      !probe->https_tls_ok || probe->first_exchange_ms>AI_EXCHANGE_MS) return false;
+  J *proof=last_proof(previous), *targets=m_get(proof,"targets");
+  if (!json_object_is_type(targets,json_type_object)) return false;
+  for (unsigned i=0;i<DNS_AI_SERVICE_COUNT;i++) {
+    if (!(dns_ai_services(profile)&(1U<<i))) continue;
+    if (strcmp(m_str(m_get(proof,"services"),ai_service_id(i)),"confirmed") ||
+        (probe->services[i]!=AI_CONFIRMED && probe->services[i]!=AI_UNKNOWN &&
+         probe->services[i]!=AI_CF_CHALLENGE)) return false;
+  }
+  unsigned count=0;
+  bool challenge=false;
+  for (unsigned k=0;k<=AI_OPENROUTER_WEB;k++) {
+    challenge|=probe->challenged[k]!=0;
+    for (unsigned j=0;j<4;j++) {
+      const char *ip=probe->targets[k][j];
+      if (!*ip) continue;
+      char key[INET6_ADDRSTRLEN+12];
+      snprintf(key,sizeof(key),"%u/%s",k,ip);
+      if (!m_bool(targets,key)) return false;
+      count++;
+    }
+  }
+  return challenge && count==(unsigned)json_object_object_length(targets);
+}
+
 uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
                            unsigned profile, bool ok, time_t now) {
   static const char *const evidence[] = {"failed", "unknown", "cloudflare_challenge", "confirmed", "blocked", "browser_check"};
@@ -50,7 +79,7 @@ uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
   for (unsigned k=0;k<=AI_OPENROUTER_WEB;k++) {
     for (unsigned j=0;j<4;j++) {
       const char *ip=probe->targets[k][j];
-      if (!*ip) continue;
+      if (!*ip || (probe->challenged[k]&(1U<<j))) continue;
       char key[INET6_ADDRSTRLEN+12];
       snprintf(key,sizeof(key),"%u/%s",k,ip);
       m_flag(targets,key,true);
@@ -74,12 +103,13 @@ uint64_t save_probe(J *history, const char *url, const struct ai_probe *probe,
   /* Keep the original proof through transient service checks, up to its original expiry. */
   bool timeout=probe->timeouts && !probe->dns_ok && probe->errors==probe->timeouts &&
                probe->transport_errors==probe->errors;
-  bool keep=!probe->primary && !ok && (consecutive==1 || probe->https_retry) && !probe->inconclusive && !probe->https_hard &&
-            (timeout || probe->https_retry) && probe_failure(probe)!='r' &&
-            proof_until(previous,profile,now)>now;
+  bool challenged=!ok && !probe->primary && !probe->https_hard && challenged_proof(previous,probe,profile);
+  bool keep=!probe->primary && !ok && !probe->https_hard && probe_failure(probe)!='r' &&
+            proof_until(previous,profile,now)>now && (challenged ||
+            ((consecutive==1 || probe->https_retry) && !probe->inconclusive && (timeout || probe->https_retry)));
   if (keep) m_add(row,"prior_proof",json_object_get(last_proof(previous)));
   if (!ok) {
-    const char *reason=probe_failure(probe)=='r' ? "region" : probe->inconclusive ? "unknown" :
+    const char *reason=probe_failure(probe)=='r' ? "region" : keep && challenged ? "anti_abuse" : probe->inconclusive ? "unknown" :
         probe->https_hard ? "https_failure" : probe->https_retry ? "https_transient" :
         probe->timeouts ? "timeout" : "failed";
     m_text(row,"failure_reason",reason);

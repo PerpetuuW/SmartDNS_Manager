@@ -127,6 +127,8 @@ struct json_object *telemetry_event(const uint8_t *query,size_t query_size,
     json_object_object_add(event,"diagnostic",json_object_new_boolean(diagnostic));
     json_object_object_add(event,"milliseconds",json_object_new_double(milliseconds));
     unsigned code=size>=12 ? dns_u16(answer+2)&15 : 2;
+    unsigned ede=(query[3]&16) ? 0 : dns_validation_ede(answer,size);
+    if (ede) json_number(event,"dnssec_ede",ede);
     if (!(query[2]&1) || code==1 || code==2 || code==5)
         json_object_object_add(event,"rd",json_object_new_boolean((query[2]&1)!=0));
     if (q.type==12 && code==2) {
@@ -174,12 +176,13 @@ struct json_object *telemetry_event(const uint8_t *query,size_t query_size,
     }
     return event;
 }
-static void count_query(struct telemetry *t,const char *path,const char *type,bool failed,double milliseconds,bool ai,
+static void count_query(struct telemetry *t,const char *path,const char *type,bool failed,bool dnssec,double milliseconds,bool ai,
                         const char *note,bool shared,bool delayed) {
     bool local=!strcmp(path,"hosts") || !strcmp(path,"private_ptr"),cached=!strcmp(path,"cache");
     bool truncated=!strcmp(path,"truncated_query");
     bool remote=!local && !cached && !truncated;
     if (truncated) failed=false; /* Client format error, no upstream exchange. */
+    if (dnssec) { t->dnssec_refusals++; failed=false; }
     t->shared_replies+=shared;
     t->ready_cache+=cached && !shared && !delayed;
     t->total++;
@@ -218,11 +221,13 @@ static void count_query(struct telemetry *t,const char *path,const char *type,bo
     }
 }
 void telemetry_count_reply(struct telemetry *t,const struct dns_question *q,const char *path,
-                           unsigned rcode, bool rd, double milliseconds,bool ai,const char *note,bool shared,bool delayed) {
+                           const uint8_t *query, const uint8_t *answer, size_t size, double milliseconds,bool ai,const char *note,bool shared,bool delayed) {
     if (dns_service_marker(q->name)) return;
     t->sequence++;
-    if (!rd) t->rd0_replies[rcode<6 ? rcode : 6]++;
-    count_query(t,path,type_name(q->type),rcode==1 || rcode==2 || rcode==5,milliseconds,ai,note,shared,delayed);
+    unsigned rcode=size>=12 ? answer[3]&15 : 2;
+    bool dnssec=!(query[3]&16) && dns_validation_ede(answer,size);
+    if (!(query[2]&1)) t->rd0_replies[rcode<6 ? rcode : 6]++;
+    count_query(t,path,type_name(q->type),rcode==1 || rcode==2 || rcode==5,dnssec,milliseconds,ai,note,shared,delayed);
 }
 /* One allocation per retained row. Keep searchable strings separately so a
  * filtered page only decodes rows it actually returns. */
@@ -282,7 +287,8 @@ void telemetry_record(struct telemetry *t,struct json_object *event) {
         bool delayed=json_object_get_int64(json_object_object_get(event,"deferred_ms"))>0 ||
                      !strcmp(event_string(event,"origin"),"stale") ||
                      json_object_get_boolean(json_object_object_get(event,"expired_cache"));
-        count_query(t,path,type,failed,json_object_get_double(json_object_object_get(event,"milliseconds")),
+        count_query(t,path,type,failed,json_object_object_get(event,"dnssec_ede")!=NULL,
+                    json_object_get_double(json_object_object_get(event,"milliseconds")),
                     json_object_get_boolean(json_object_object_get(event,"dns_ai")),
                     json_object_get_string(json_object_object_get(event,"ai_note")),shared,delayed);
     }
@@ -442,6 +448,7 @@ struct json_object *telemetry_snapshot(struct telemetry *t,int limit,int offset,
     json_number(ai,"queued",t->ai_queued);
     json_number(ai,"other",t->ai_errors-t->ai_attempted-t->ai_coalesced-t->ai_paused-t->ai_queued);
     json_object_object_add(out,"dns_ai_errors",ai);
+    json_number(out,"dnssec_refusals",t->dnssec_refusals);
     json_number(out,"cached_ptr_errors",t->cached_ptr_errors);
     json_number(out,"capacity",t->capacity); json_number(out,"retained",t->used);
     json_number(out,"offset",offset); json_number(out,"limit",limit);

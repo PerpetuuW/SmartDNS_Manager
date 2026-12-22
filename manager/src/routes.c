@@ -398,6 +398,37 @@ static int save_edit(struct manager *m, J *next) {
   return 0;
 }
 
+static J *import_manual_hosts(struct manager *m, J *request) {
+  J *content = m_get(request, "content");
+  if (!json_object_is_type(content, json_type_string)) {
+    m_error(m, "Ожидается текст HOSTS");
+    return NULL;
+  }
+  const char *text = json_object_get_string(content);
+  size_t size = (size_t)json_object_get_string_len(content);
+  J *draft = NULL, *result = m_manual_import(m, text, size, &draft);
+  if (!result) return NULL;
+
+  /* Confirm against the same settings, source snapshots and pasted text. */
+  const char *config = json_object_to_json_string_ext(m->config, JSON_C_TO_STRING_PLAIN);
+  const char *sources = json_object_to_json_string_ext(m_get(m->state, "sources"), JSON_C_TO_STRING_PLAIN);
+  char hashes[3][65], confirmation[65];
+  m_hash(config, strlen(config), hashes[0]);
+  m_hash(sources, strlen(sources), hashes[1]);
+  m_hash(text, size, hashes[2]);
+  m_hash(hashes, sizeof(hashes), confirmation);
+  if (strcmp(m_str(request, "confirmation"), confirmation)) {
+    m_text(result, "confirmation", confirmation);
+  } else if (!json_object_equal(m->config, draft) && save_edit(m, draft)) {
+    json_object_put(result);
+    result = NULL;
+  } else {
+    m_flag(result, "saved", true);
+  }
+  json_object_put(draft);
+  return result;
+}
+
 static J *import_source(struct manager *m, J *request) {
   J *source = m_get(request, "source");
   const char *id = m_str(source, "id"), *body = m_str(request, "content");
@@ -642,6 +673,7 @@ done:
 
 static J *action(struct manager *m, J *a) {
   const char *name = m_str(a, "action");
+  if (!strcmp(name, "import-manual-hosts")) return import_manual_hosts(m, a);
   if (!strcmp(name,"set-hosts-mode")) return set_hosts_mode(m,a);
   if (!strcmp(name, "dns-catalog-refresh")) return m_ai_catalog_status(m, true);
   if (!strcmp(name, "dns-subscription-refresh"))

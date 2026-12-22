@@ -383,7 +383,8 @@ bool recent_primary_timeout(const struct upstream_health *h,time_t now) {
 }
 bool recent_reserve_success(const struct upstream_health *h,time_t now) {
     double age=difftime(now,h->last_success);
-    return !h->failed && h->last_success && age>=0 && age<=60;
+    return upstream_dnssec_status(h,dns_now_ms())!=DNSSEC_REJECTED &&
+        !h->failed && h->last_success && age>=0 && age<=60;
 }
 size_t recent_reserve(const struct configuration *root,time_t now) {
     if (root->gateway_mode || !root->upstream_count) return 0;

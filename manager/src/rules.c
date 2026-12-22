@@ -461,8 +461,9 @@ static const char *section(const char *url, char *text) {
       return NULL;
   return text;
 }
-J *m_parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
-                 const char *url, J **sections) {
+static J *parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
+                      const char *url, J **sections, size_t *duplicates) {
+  bool manual = duplicates != NULL;
   if (n > 64 << 20 || memchr(data, 0, n)) {
     m_error(m, "Повреждён HOSTS");
     return NULL;
@@ -476,16 +477,26 @@ J *m_parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
     *meta = sections ? json_object_new_object() : NULL;
   char current[257] = "";
   size_t count = 0, line = 0;
-  char *save, *row = strtok_r(text, "\n", &save);
+  const char *reason = "неверный адрес или домен";
+  char *row = text, *next;
   if (n >= 3 && !memcmp(text, "\xef\xbb\xbf", 3))
     row += 3;
-  for (; row; row = strtok_r(NULL, "\n", &save)) {
+  for (; row; row = next) {
+    next = strchr(row, '\n');
+    if (next) *next++ = 0;
     line++;
     while (isspace((unsigned char)*row))
       row++;
     if (*row == '#') {
       if (meta) {
-        const char *s = section(url ? url : "", row + 1);
+        char *header = row + 1;
+        while (isspace((unsigned char)*header)) header++;
+        bool group_header = !strncmp(header, "group:", 6);
+        const char *s = section(url ? url : "", header);
+        if (manual && group_header && !s) {
+          reason = "неверное название группы";
+          goto invalid;
+        }
         if (s)
           snprintf(current, sizeof(current), "%s", s);
       }
@@ -513,13 +524,39 @@ J *m_parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
         goto invalid;
       strcpy(domain, raw);
       if (!strcmp(domain, "localhost") || !strcmp(domain, "broadcasthost") ||
-          !strncmp(domain, "ip6-", 4) || strstr(domain, ".localhost"))
+          !strncmp(domain, "ip6-", 4) || strstr(domain, ".localhost")) {
+        if (manual) {
+          reason = "системное имя не поддерживается в ручных HOSTS";
+          goto invalid;
+        }
         continue;
+      }
       if (!m_domain(domain))
         goto invalid;
-      if (!allow && !m_public(ip))
+      if (!allow && !m_public(ip)) {
+        if (manual) {
+          reason = "локальный или специальный IP. Включите «Разрешить специальные и локальные IP» в DNS-записях";
+          goto invalid;
+        }
         continue;
-      if (meta && !m_get(table, domain))
+      }
+      if (manual) {
+        J *previous = m_get(meta, domain);
+        if (previous) {
+          char old[1024], group[1024];
+          if (m_lower_utf8(m_str(previous, "group"), old, sizeof(old)) ||
+              m_lower_utf8(current, group, sizeof(group)) || strcmp(old, group)) {
+            reason = "домен указан в разных группах";
+            goto invalid;
+          }
+        } else {
+          J *location = json_object_new_object();
+          m_text(location, "group", current);
+          m_num(location, "line", (int64_t)line);
+          m_add(meta, domain, location);
+        }
+        if (m_contains(m_get(table, domain), ip)) (*duplicates)++;
+      } else if (meta && !m_get(table, domain))
         m_text(meta, domain, current);
       add_ip(table, domain, ip);
     }
@@ -536,8 +573,13 @@ invalid:
   json_object_put(table);
   if (meta)
     json_object_put(meta);
-  m_error(m, "Неверная строка HOSTS: %zu", line);
+  if (manual) m_error(m, "Строка %zu: %s", line, reason);
+  else m_error(m, "Неверная строка HOSTS: %zu", line);
   return NULL;
+}
+J *m_parse_hosts(struct manager *m, const char *data, size_t n, bool allow,
+                 const char *url, J **sections) {
+  return parse_hosts(m, data, n, allow, url, sections, NULL);
 }
 const char *m_matching_rule(J *list, const char *name) {
   if (!list) return NULL;
@@ -663,7 +705,8 @@ static int append_profiles(struct manager *m, struct preview *p, J *groups) {
   return profile_error;
 }
 
-static int build_rules(struct manager *m, struct preview *p, bool listing) {
+static int build_rules(struct manager *m, struct preview *p, bool listing,
+                       bool selecting) {
   memset(p, 0, sizeof(*p));
   p->entries = json_object_new_object();
   p->owners = json_object_new_object();
@@ -855,7 +898,9 @@ static int build_rules(struct manager *m, struct preview *p, bool listing) {
       continue;
     }
     const char *pinned = m_str(m_get(m->config, "pinned"), domain);
-    if (!*pinned && m_bool(m->config, "auto_select_ip"))
+    /* Earlier versions stored selections based on a single TLS handshake. */
+    if (!*pinned && !selecting && m_bool(m->config, "auto_select_ip") &&
+        m_bool(m->state, "selections_verified"))
       pinned = m_str(m_get(m->state, "selections"), domain);
     if (*pinned) {
       J *ips = m_get(p->entries, domain);
@@ -875,7 +920,7 @@ static int build_rules(struct manager *m, struct preview *p, bool listing) {
     m_error(m, "Больше 200 000 доменов");
     goto done;
   }
-  if (listing) { result = 0; goto done; }
+  if (listing || selecting) { result = 0; goto done; }
   /* Match the deterministic snapshot format, with metadata before HOSTS rows.
    */
   if (append_metadata(&p->hosts, "# smartdns-group", p->assignments) ||
@@ -974,9 +1019,168 @@ done:
 }
 
 int m_preview(struct manager *m, struct preview *p) {
-  return build_rules(m, p, false);
+  return build_rules(m, p, false, false);
 }
 
 int m_record_list(struct manager *m, struct preview *p) {
-  return build_rules(m, p, true);
+  return build_rules(m, p, true, false);
+}
+
+int m_preview_candidates(struct manager *m, struct preview *p) {
+  return build_rules(m, p, false, true);
+}
+
+static J *group_by_id(J *groups, const char *id) {
+  for (size_t i = 0; i < json_object_array_length(groups); i++) {
+    J *group = json_object_array_get_idx(groups, i);
+    if (!strcmp(m_str(group, "id"), id)) return group;
+  }
+  return NULL;
+}
+
+static J *manual_import_group(struct manager *m, J *groups, const char *name,
+                              int64_t line, J *created) {
+  char lower[1024], key[1024];
+  if (m_lower_utf8(name, lower, sizeof(lower))) return NULL;
+  J *found = NULL;
+  for (size_t i = 0; i < json_object_array_length(groups); i++) {
+    J *group = json_object_array_get_idx(groups, i);
+    if (m_lower_utf8(m_str(group, "name"), key, sizeof(key)) || strcmp(key, lower))
+      continue;
+    if (found) {
+      m_error(m, "Строка %lld: несколько групп с названием «%s»", (long long)line, name);
+      return NULL;
+    }
+    found = group;
+  }
+  if (found) return found;
+  if (json_object_array_length(groups) >= 64) {
+    m_error(m, "Строка %lld: достигнут лимит 64 групп", (long long)line);
+    return NULL;
+  }
+  char hash[65], id[48];
+  m_hash(lower, strlen(lower), hash);
+  snprintf(id, sizeof(id), "hosts-%.32s", hash);
+  if (group_by_id(groups, id)) {
+    m_error(m, "Строка %lld: ID группы «%s» уже занят", (long long)line, name);
+    return NULL;
+  }
+  found = json_object_new_object();
+  m_text(found, "id", id);
+  m_text(found, "name", name);
+  m_flag(found, "enabled", true);
+  json_object_array_add(groups, found);
+  json_object_array_add(created, json_object_new_string(name));
+  return found;
+}
+
+static void import_ip_sample(J *row, const char *key, J *ips) {
+  J *sample = json_object_new_array();
+  size_t count = ips ? json_object_array_length(ips) : 0;
+  for (size_t i = 0; i < count && i < 8; i++)
+    json_object_array_add(sample, json_object_get(json_object_array_get_idx(ips, i)));
+  m_add(row, key, sample);
+}
+
+J *m_manual_import(struct manager *m, const char *text, size_t size, J **draft) {
+  size_t duplicates = 0;
+  J *locations = NULL;
+  *draft = NULL;
+  if (size > 8U << 20) {
+    m_error(m, "Список HOSTS больше 8 МиБ");
+    return NULL;
+  }
+  J *entries = parse_hosts(m, text, size, m_bool(m->config, "allow_special"),
+                           NULL, &locations, &duplicates);
+  if (!entries) return NULL;
+  if (!json_object_object_length(entries)) {
+    m_error(m, "Введите хотя бы одну запись HOSTS");
+    json_object_put(entries);
+    json_object_put(locations);
+    return NULL;
+  }
+  struct preview existing;
+  if (m_record_list(m, &existing)) {
+    json_object_put(entries);
+    json_object_put(locations);
+    return NULL;
+  }
+  J *next = m_copy(m->config), *result = json_object_new_object();
+  J *created = json_object_new_array(), *rows = json_object_new_array(),
+    *warnings = json_object_new_array();
+  m_add(result, "groups", created);
+  m_add(result, "rows", rows);
+  m_add(result, "warnings", warnings);
+  size_t added = 0, changed = 0, unchanged = 0, conflicts = 0;
+  if (!next) goto failed;
+  J *groups = m_get(next, "groups"), *manual = m_get(next, "manual"),
+    *assignments = m_get(next, "rule_groups"), *pinned = m_get(next, "pinned");
+  {
+    json_object_object_foreach(entries, domain, ips) {
+      J *location = m_get(locations, domain);
+      const char *name = m_str(location, "group");
+      int64_t line = m_int(location, "line");
+      const char *old_id = m_str(existing.assignments, domain);
+      J *old_group = group_by_id(groups, old_id);
+      if (!old_group) old_group = group_by_id(existing.groups, old_id);
+      J *group = group_by_id(groups, m_str(assignments, domain));
+      if (*name) {
+        group = manual_import_group(m, groups, name, line, created);
+        if (!group) goto failed;
+        m_text(assignments, domain, m_str(group, "id"));
+      }
+      bool group_changed = strcmp(old_id, m_str(group, "id")) != 0;
+      J *old_manual = m_get(manual, domain);
+      J *previous = old_manual ? old_manual : m_get(existing.entries, domain);
+      const char *pin = m_str(pinned, domain);
+      bool pin_removed = *pin && !m_contains(ips, pin);
+      bool modified = !old_manual || !same(old_manual, ips) || group_changed || pin_removed;
+      bool conflict = (previous && modified) || (*old_id && group_changed) || pin_removed;
+      const char *state = !old_manual ? "added" : modified ? "changed" : "unchanged";
+      if (!old_manual) added++;
+      else if (modified) changed++;
+      else unchanged++;
+      if (conflict) conflicts++;
+      if (json_object_array_length(rows) < 50 || (conflict && json_object_array_length(warnings) < 50)) {
+        J *row = json_object_new_object();
+        m_text(row, "domain", domain);
+        m_num(row, "line", line);
+        m_text(row, "state", state);
+        m_text(row, "group", m_str(group, "name"));
+        m_text(row, "old_group", m_str(old_group, "name"));
+        m_flag(row, "group_disabled", group && !m_bool(group, "enabled"));
+        m_text(row, "source", m_str(existing.owners, domain));
+        m_flag(row, "conflict", conflict);
+        m_flag(row, "pin_removed", pin_removed);
+        m_num(row, "ip_count", json_object_array_length(ips));
+        m_num(row, "old_ip_count", previous ? json_object_array_length(previous) : 0);
+        import_ip_sample(row, "ips", ips);
+        import_ip_sample(row, "old_ips", previous);
+        if (json_object_array_length(rows) < 50)
+          json_object_array_add(rows, json_object_get(row));
+        if (conflict && json_object_array_length(warnings) < 50)
+          json_object_array_add(warnings, json_object_get(row));
+        json_object_put(row);
+      }
+      if (pin_removed) json_object_object_del(pinned, domain);
+      m_add(manual, domain, json_object_get(ips));
+    }
+  }
+  if (m_validate(m, next)) goto failed;
+  m_num(result, "added", added);
+  m_num(result, "changed", changed);
+  m_num(result, "unchanged", unchanged);
+  m_num(result, "duplicates", duplicates);
+  m_num(result, "conflicts", conflicts);
+  *draft = next;
+  goto done;
+failed:
+  json_object_put(next);
+  json_object_put(result);
+  result = NULL;
+done:
+  m_preview_free(&existing);
+  json_object_put(entries);
+  json_object_put(locations);
+  return result;
 }

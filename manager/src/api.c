@@ -523,7 +523,7 @@ checks_done:
 }
 int m_select_ips(struct manager *m) {
   struct preview p;
-  if (m_preview(m, &p))
+  if (m_preview_candidates(m, &p))
     return -1;
   J *selected = json_object_new_object();
   uint64_t end = dns_now_ms() + 180000;
@@ -536,7 +536,7 @@ int m_select_ips(struct manager *m) {
     return m_error(m, "Не хватает памяти для выбора IP");
   }
   for (size_t i = 0; i < count; i++) {
-    if (!strncmp(keys[i], "*.", 2) ||
+    if (!m_ip_service_path(keys[i]) ||
         *m_str(m_get(m->config, "pinned"), keys[i]))
       continue;
     J *ips = m_get(p.entries, keys[i]);
@@ -547,13 +547,21 @@ int m_select_ips(struct manager *m) {
     for (size_t k = 0; k < json_object_array_length(ips); k++) {
       const char *ip =
           json_object_get_string(json_object_array_get_idx(ips, k));
-      J *check = m_check_ip(m, keys[i], ip);
-      if (m_bool(check, "tls") && m_int(check, "milliseconds") < best) {
-        best = m_int(check, "milliseconds");
+      int64_t elapsed = 0;
+      bool confirmed = true;
+      for (unsigned attempt = 0; attempt < 2; attempt++) {
+        if (dns_now_ms() >= end) { confirmed = false; break; }
+        J *check = m_check_ip_until(m, keys[i], ip, end);
+        confirmed = m_bool(check, "service");
+        elapsed += m_int(check, "milliseconds");
+        json_object_put(check);
+        if (!confirmed) break;
+      }
+      if (confirmed && elapsed < best) {
+        best = elapsed;
         chosen = ip;
       }
-      json_object_put(check);
-      if (dns_now_ms() > end) {
+      if (dns_now_ms() >= end) {
         result = m_error(m, "Истекло время проверки альтернативных IP");
         break;
       }
@@ -570,6 +578,7 @@ int m_select_ips(struct manager *m) {
     return result;
   }
   m_add(m->state, "selections", selected);
+  m_flag(m->state, "selections_verified", true);
   json_timestamp(m->state, "selection_checked", time(NULL));
   return m_save(m);
 }

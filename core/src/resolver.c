@@ -527,7 +527,8 @@ int resolve(struct configuration *c, struct host_table *hosts,
     if (ai_profile) budget=AI_EXCHANGE_MS;
     else if (group_route && !via_profile && parsed.type!=12) budget=GROUP_CLIENT_TIMEOUT_MS;
     if (queue_ms>budget/2) c->dominant_queue_ms=queue_ms;
-    if (!cached && via_profile) plan_named(shared,named_id,parsed.type==12,short_queued_ptr(c,parsed.type==12),&named);
+    if (!cached && via_profile) plan_named(shared,named_id,parsed.type==12,short_queued_ptr(c,parsed.type==12),
+                                          (query[2]&1) && !(query[3]&0x10),&named);
     pthread_rwlock_unlock(&hosts_lock);
     if (cached) { c->last_path="cache"; return 0; }
     int result;
@@ -708,7 +709,7 @@ size_t expire_ai(struct configuration *root,struct host_table *hosts,struct dns_
     pthread_rwlock_unlock(&hosts_lock);
     pthread_mutex_lock(&telemetry_lock);
     if (logging) telemetry_record(root->telemetry,event);
-    else telemetry_count_reply(root->telemetry,&q,path,dns_u16(answer+2)&15,(query[2]&1)!=0,
+    else telemetry_count_reply(root->telemetry,&q,path,query,answer,length,
                                elapsed,true,note,shared_reply,true);
     if (event) json_object_put(event);
     pthread_mutex_unlock(&telemetry_lock);
@@ -806,7 +807,7 @@ size_t fast_local(struct configuration *config,struct host_table *hosts,
     }
     pthread_mutex_lock(&telemetry_lock);
     if (logging) telemetry_record(config->telemetry,event);
-    else telemetry_count_reply(config->telemetry,&q,local==1 ? local_path : "cache",dns_u16(answer+2)&15,(query[2]&1)!=0,0,false,NULL,false,false);
+    else telemetry_count_reply(config->telemetry,&q,local==1 ? local_path : "cache",query,answer,length,0,false,NULL,false,false);
     if (event) json_object_put(event);
     pthread_mutex_unlock(&telemetry_lock);
     dns_put16(answer+2,dns_u16(answer+2)|0x0080);

@@ -18,9 +18,20 @@ function sources(){
   <div class="source-card-date"><span class="muted">Последняя загрузка</span><span>${success}</span></div>
   <details class="adaptive-details"><summary>Подробности</summary>${details}</details>
  </li>`).join('');
- $('#content').innerHTML=`<section class="panel"><div class="panel-head"><h2>Подписки HOSTS</h2><div class="actions">${btn('＋ Добавить источник','add-source')}${applyButton()}</div></div>
+ $('#content').innerHTML=recordTabs()+`<section class="panel"><div class="panel-head"><h2>Подписки HOSTS</h2><div class="actions">${btn('＋ Добавить источник','add-source')}${applyButton()}</div></div>
   ${items.length?`<div class="adaptive-list source-list"><div class="adaptive-table">${table(['Источник','Состояние','Последняя успешная загрузка','Включён'],rows)}</div>
-   <ul class="adaptive-cards source-cards" role="list" aria-label="Подписки HOSTS">${cards}</ul></div>`:'<p class="empty">Здесь пока ничего нет</p>'}</section>${hostsUpdates()}`;
+   <ul class="adaptive-cards source-cards" role="list" aria-label="Подписки HOSTS">${cards}</ul></div>`:'<p class="empty">Здесь пока ничего нет</p>'}${sourcePriority()}</section>${hostsUpdates()}${hostsUpdateHistory()}`;
+}
+function sourcePriority(){
+ if(!cfg.sources.length)return '';
+ const primary=[...cfg.sources].sort((a,b)=>a.priority-b.priority||(a.id<b.id?-1:a.id>b.id?1:0))[0].id;
+ return `<form id="source-priority-form" class="source-priority-form">
+  ${select('primary','Основной источник',cfg.sources.map(s=>[s.id,s.name]),primary)}
+  <button>Сохранить приоритет</button>
+ </form><p class="muted">При совпадении доменов среди включённых источников используется меньший номер приоритета.</p>`;
+}
+function hostsUpdateHistory(){
+ return `<details class="panel update-history"><summary>История обновлений</summary>${table(['Дата','Источник','Изменения','Результат'],(status.state.history||[]).map(x=>`<tr><td>${date(x.time)}</td><td>${esc(x.source)}</td><td class="mono">+${x.diff.added_count??x.diff.added?.length??0} ~${x.diff.changed_count??x.diff.changed?.length??0} −${x.diff.removed_count??x.diff.removed?.length??0}</td><td>${esc(x.result)}${x.error?`<div class="error-text">${esc(x.error)}</div>`:''}</td></tr>`).join(''))}</details>`;
 }
 const hostsIntervals=[[10,'10 минут'],[30,'30 минут'],[60,'1 час'],[120,'2 часа'],[180,'3 часа'],[360,'6 часов'],[720,'12 часов'],[1440,'24 часа']];
 const hostsInterval=settings=>settings.interval_minutes??settings.interval_hours*60;

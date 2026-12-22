@@ -29,6 +29,8 @@ const original = {groups:[{id:'one'}],rule_groups:{'example.org':'one'},sources:
   manual:{'example.org':['1.1.1.1']},selected:{},pinned:{},exclusions:[],disabled:[]};
 async function test() {
   const cacheCard=vm.runInContext("status={}; statCards({total:100,paths:{cache:48},ready_cache:19,shared_replies:35,cache_entries:214})",context);
+  assert.deepEqual([...cacheCard.matchAll(/class="label">([^<]+)<\/div>/g)].map(match=>match[1]),
+    ['В текущую минуту','Всего запросов','Ошибки DNS','Средний ответ','Ответов из кэша','Локальные правила']);
   assert.match(cacheCard,/Ответов из кэша<\/div><div class="value">48%/);
   assert.match(cacheCard,/48 \(19 сразу\) · 35 общих всего · 214 записей/);
   assert.match(vm.runInContext("statCards({total:0,paths:{cache:0},ready_cache:0})",context),/Ответов из кэша<\/div><div class="value">—/);
@@ -45,7 +47,7 @@ async function test() {
     assert.notDeepEqual(writes.pop() || original, original, value);
     assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(cfg)',context)), original, value);
   }
-  for (const id of ['provider-form','pin-form','update-form','settings-form','restore-form']) {
+  for (const id of ['provider-form','pin-form','update-form','source-priority-form','settings-form','diagnostic-settings-form','restore-form']) {
     const target = {getAttribute:()=>id, dataset:{domain:'example.org'},values:{ip:'1.2.3.4',provider:'one',primary:'one'},
       elements:{file:{files:[{size:12,text:async ()=>'{"schema":1}'}]}}};
     await events.submit[0]({target,preventDefault() {}});

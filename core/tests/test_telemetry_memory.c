@@ -38,7 +38,7 @@ static int counters_match(void) {
         if (i==6 || i==7) json_object_object_add(event,"waited_for_reply",json_object_new_boolean(true));
         telemetry_record(&logged,event);
         json_object_put(event);
-        telemetry_count_reply(&quiet,&q,paths[i],codes[i],i%2!=0,i,i==7,NULL,i==6 || i==7,false);
+        telemetry_count_reply(&quiet,&q,paths[i],packet,packet,size,i,i==7,NULL,i==6 || i==7,false);
     }
     int ok = quiet.used == 0 && logged.used == 7 && quiet.sequence == logged.sequence &&
         quiet.rd0_replies[0]==1 && quiet.rd0_replies[1]==1 && quiet.rd0_replies[5]==1 && quiet.rd0_replies[2]==1 &&

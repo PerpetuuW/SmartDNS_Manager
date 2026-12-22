@@ -41,7 +41,7 @@ static const char fast[] = "https://fast.example.net/dns-query";
 static const char full[] = "https://full.example.net/dns-query";
 static const char reserve[] = "https://reserve.example.net/dns-query";
 static unsigned ipv6_checks, scans, reloads;
-static bool expect_sample,unstable,no_spare,partial_pool,slow_transport;
+static bool expect_sample,unstable,no_spare,partial_pool,slow_transport,expect_early_refill;
 static bool full_down, reserve_down, ipv6_only, ipv6_block, service_down;
 static uint64_t signal_ms, wake_ms;
 static unsigned sample_rcode;
@@ -52,6 +52,13 @@ static bool isolation_fixture;
 static bool mixed_region, gemini_full_block, deny_second_web_ip;
 static bool gemini_region_block, gemini_region_unknown, gemini_region_absent;
 static bool gemini_unrelated_answer;
+static const char *gemini_region_override;
+static bool gemini_two_v6, gemini_first_v6_timeout, gemini_first_v6_cert;
+static unsigned gemini_second_v6_calls, gemini_shell_delay, gemini_region_delay;
+static const char *gemini_second_region;
+static const char *challenge_url;
+static bool challenge_new_ip, challenge_private_ip, challenge_region_denied;
+static unsigned primary_dns_checks;
 static const char *uncertain_web, *denied_web;
 static bool claude_trace_challenge;
 static enum evidence grok_evidence=AI_CONFIRMED;
@@ -79,6 +86,7 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     bool v6 = question.type == 28;
     if (v6) ipv6_checks++;
     bool first = !strcmp(server->url, fast), preferred = !strcmp(server->url, full);
+    if (preferred) primary_dns_checks++;
     if (preferred && cold_full) { fake_elapsed+=cold_full; cold_full=0; }
     if (!strcmp(server->url,"tls://peer.example.net") && cold_peer) { fake_elapsed+=cold_peer; cold_peer=0; }
     if (independent_down && (!strcmp(server->url,reserve) || !strncmp(server->url,"tls://extra",11)))
@@ -141,15 +149,29 @@ static int fake_dns(struct upstream *server, const struct bootstrap_servers *boo
     dns_put16(wire + size + 10, v6 ? 16 : 4);
     const char *address = preferred ? (v6 ? "2606:4700:4700::1001" : "1.0.0.1") :
                                       (v6 ? "2606:4700:4700::1111" : "1.1.1.1");
+    if (!preferred && !v6 && challenge_new_ip && !strcmp(question.name,"gemini.google.com")) address="8.8.8.8";
     if (fixture == ZERO_V6) address = "::";
     assert(inet_pton(v6 ? AF_INET6 : AF_INET, address,
                       wire + size + 12) == 1);
     *length = size + 12 + (v6 ? 16 : 4);
+    if (gemini_two_v6 && v6 && (!strcmp(question.name,"gemini.google.com") ||
+                               !strcmp(question.name,"generativelanguage.googleapis.com"))) {
+        memcpy(wire+*length,wire+size,28);
+        assert(inet_pton(AF_INET6,"2001:4860:4860::8888",wire+*length+12)==1);
+        dns_put16(wire+6,2);
+        *length+=28;
+    }
     if (gemini_unrelated_answer && !strcmp(question.name,"gemini.google.com")) {
         /* Replace the owner with the unrelated name at the end of the question. */
         size_t owner=12;
         owner+=wire[owner]+1;
         dns_put16(wire+size,(uint16_t)(0xc000|owner));
+    }
+    if (challenge_private_ip && !preferred && !v6 && !strcmp(question.name,"gemini.google.com")) {
+        memcpy(wire+*length,wire+size,16);
+        assert(inet_pton(AF_INET,"192.168.1.1",wire+*length+12)==1);
+        dns_put16(wire+6,2);
+        *length+=16;
     }
     if ((mixed_region || deny_second_web_ip) && !v6 && !strcmp(question.name, "chatgpt.com")) {
         memcpy(wire + *length, wire + size, 16);
@@ -187,6 +209,15 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
     assert(body);
     calls++;
     latest_deadline=end;
+    if (gemini_two_v6 && strstr(url,"google") && strchr(ip,':')) {
+        if (!strcmp(ip,"2001:4860:4860::8888")) gemini_second_v6_calls++;
+        else if (gemini_first_v6_cert) return PROBE_CERT;
+        else if (gemini_first_v6_timeout) {
+            assert(end>=fake_now());
+            fake_elapsed+=(unsigned)(end-fake_now());
+            return PROBE_TCP;
+        }
+    }
     if (failures_left) {
         failures_left--;
         return PROBE_TLS_RETRY;
@@ -194,6 +225,18 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
     if (standby_https_error && (!strcmp(ip,"1.1.1.1") || strstr(ip,"::1111"))) {
         m_error(m,"OpenSSL SSL_connect: test failure");
         return standby_https_error;
+    }
+    if (challenge_url && !strcmp(url,challenge_url) && strcmp(ip,"1.0.0.1") && !strstr(ip,"::1001")) {
+        bool gemini=strstr(url,"gemini.google.com")!=NULL;
+        const char *page=gemini ? "https://www.google.com/sorry/index" : "<title>Just a moment...</title>";
+        *status=gemini ? 302 : 429;
+        *challenge=!gemini;
+        if (challenge_region_denied && gemini && !strchr(ip,':')) {
+            *status=451;
+            page="Gemini isn't supported in your country";
+        }
+        assert(!m_buffer(body,page,strlen(page)));
+        return 0;
     }
     if (catalog_outage) {
         *status = 403;
@@ -221,18 +264,33 @@ static int fake_https(struct manager *m, const char *url, const char *ip, uint64
         assert(!m_buffer(body, text, strlen(text)));
     } else if (strstr(url,"/_/BardChatUi/data/batchexecute")) {
         assert(form && !strcmp(form,gemini_location_form) && prefix_limit==0);
+        if (gemini_region_delay) {
+            if (fake_now()+gemini_region_delay>end) {
+                fake_elapsed+=(unsigned)(end-fake_now());
+                return PROBE_TLS_RETRY;
+            }
+            fake_elapsed+=gemini_region_delay;
+        }
         *status=200;
         if (gemini_region_absent) {
             assert(!m_buffer(body,"{}",2));
             return 0;
         }
-        const char *country="Germany";
+        const char *country=gemini_region_override ? gemini_region_override : "Germany";
         if (gemini_region_block && !strcmp(ip,"1.0.0.1")) country="Moscow, Russia";
         if (gemini_region_unknown && !strcmp(ip,"1.0.0.1")) country="Unknown";
+        if (gemini_second_region && !strcmp(ip,"2001:4860:4860::8888")) country=gemini_second_region;
         region_fixture(body,"K4WWud",country,"SWML_DESCRIPTION_FROM_YOUR_INTERNET_ADDRESS",false);
     } else if (strstr(url, "gemini.google.com/app?hl=en")) {
         assert(!form);
         assert(prefix_limit == (96U << 10));
+        if (gemini_shell_delay) {
+            if (fake_now()+gemini_shell_delay>end) {
+                fake_elapsed+=(unsigned)(end-fake_now());
+                return PROBE_TLS_RETRY;
+            }
+            fake_elapsed+=gemini_shell_delay;
+        }
         *status = 200;
         bool blocked = gemini_full_block && !strcmp(ip, "1.0.0.1");
         const char *page = blocked ? "BardChatUi \\\"45631641\\\":false," : gemini_shell_fixture;
@@ -309,6 +367,7 @@ static int fake_exec(const char *path, char *const args[], struct buffer *out, u
     const char *flag=args[expect_sample ? 7 : 5];
     if (slow_transport) assert(flag && !strcmp(flag,"--transport"));
     else if (unstable) assert(flag && !strcmp(flag,"--degraded"));
+    else if (expect_early_refill) assert(flag && !strcmp(flag,"--refill-only"));
     else if (no_spare || partial_pool) assert(flag && !strcmp(flag,"--refill"));
     else assert(!flag);
     J *row = json_object_new_object();
@@ -316,6 +375,7 @@ static int fake_exec(const char *path, char *const args[], struct buffer *out, u
     m_text(row, "phase", "ready");
     m_add(row,"probe",m_json_parse("{\"stability\":100,\"recent_checks\":\"00\"}"));
     m_num(row, "next", time(NULL) + AI_HEALTH_SECONDS);
+    m_num(row, "next_refill", 0);
     const char *data = json_object_to_json_string_ext(row, JSON_C_TO_STRING_PLAIN);
     int result = m_buffer(out, data, strlen(data));
     json_object_put(row);
@@ -413,6 +473,41 @@ static void check_gemini_selection(struct manager *m, struct bootstrap_servers *
     assert(!m_buffer(&region,"1\n{}",4)); /* valid first result, malformed trailer */
     assert(gemini_location_evidence(200,&region,false,country)==AI_UNKNOWN);
     free(region.data);
+    static const struct { const char *place,*country; enum evidence expected; } aliases[]={
+        {"New York, USA","United States",AI_CONFIRMED},
+        {"New York, us ","United States",AI_CONFIRMED},
+        {"New York, U.S.A.","United States",AI_CONFIRMED},
+        {"United States of America","United States",AI_CONFIRMED},
+        {"Berlin, DEU","Germany",AI_CONFIRMED},
+        {"London, UK","United Kingdom",AI_CONFIRMED},
+        {"Seoul, Korea, Republic of","South Korea",AI_CONFIRMED},
+        {"Curacao","Curaçao",AI_CONFIRMED},
+        {"Hong Kong SAR","Hong Kong",AI_BLOCKED},
+        {"Pyongyang, Korea, Democratic People's Republic of","North Korea",AI_BLOCKED},
+        {"Moscow, RUS","Russia",AI_BLOCKED},
+        {"RU","Russia",AI_BLOCKED},
+        {"Syria","Syria",AI_BLOCKED},
+        {"Saint Martin","Saint Martin",AI_BLOCKED},
+    };
+    for (size_t i=0;i<sizeof(aliases)/sizeof(*aliases);i++) {
+        region=(struct buffer){0};
+        region_fixture(&region,"K4WWud",aliases[i].place,source,false);
+        assert(gemini_location_evidence(200,&region,false,country)==aliases[i].expected);
+        assert(!strcmp(country,aliases[i].country));
+        free(region.data);
+    }
+    unsigned supported=0;
+    for (size_t i=0;i<sizeof(gemini_regions)/sizeof(*gemini_regions);i++) {
+        const struct gemini_region *entry=&gemini_regions[i];
+        assert(gemini_region_lookup(entry->name)==entry);
+        assert(gemini_region_lookup(entry->alpha2)==entry);
+        assert(gemini_region_lookup(entry->alpha3)==entry);
+        supported+=entry->supported;
+    }
+    assert(supported==230 && sizeof(gemini_regions)/sizeof(*gemini_regions)==250);
+    for (size_t i=0;i<sizeof(gemini_region_aliases)/sizeof(*gemini_region_aliases);i++)
+        assert(gemini_region_lookup(gemini_region_aliases[i].name)==
+               gemini_region_lookup(gemini_region_aliases[i].canonical));
     static const struct {
         const char *id,*place,*source;
         bool flag;
@@ -422,6 +517,9 @@ static void check_gemini_selection(struct manager *m, struct bootstrap_servers *
         {"K4WWud","Hong Kong",source,false,AI_BLOCKED},
         {"K4WWud","France",source,false,AI_CONFIRMED},
         {"K4WWud","Unknown Germany",source,false,AI_UNKNOWN},
+        {"K4WWud","New York, ZZ",source,false,AI_UNKNOWN},
+        {"K4WWud","Unknown USA",source,false,AI_UNKNOWN},
+        {"K4WWud","New York, USA","SWML_DESCRIPTION_FROM_YOUR_LOCATION",false,AI_UNKNOWN},
         {"K4WWud","Germany","SWML_DESCRIPTION_FROM_YOUR_LOCATION",false,AI_UNKNOWN},
         {"K4WWud","Germany",source,true,AI_UNKNOWN},
         {"OtherRPC","Germany",source,false,AI_UNKNOWN},
@@ -456,10 +554,60 @@ static void check_gemini_selection(struct manager *m, struct bootstrap_servers *
     assert(http_evidence(AI_GEMINI_WEB, 302, "", false) == AI_UNKNOWN);
     assert(candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
     assert(!strcmp(probe.gemini_region,"Germany"));
+    /* A slow first IPv6 address cannot consume the second address's time. */
+    unsigned started=fake_elapsed;
+    gemini_two_v6=gemini_first_v6_timeout=ipv6_only=true;
+    gemini_second_v6_calls=0;
+    assert(candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
+    assert(gemini_second_v6_calls==3 && probe.timeouts==2 && probe.unverified_target);
+    assert(!strcmp(probe.targets[AI_GOOGLE_API][3],"2001:4860:4860::8888"));
+    assert(!strcmp(probe.targets[AI_GEMINI_WEB][3],"2001:4860:4860::8888"));
+    assert(!strcmp(probe.gemini_region,"Germany"));
+    assert(fake_elapsed-started<=candidate_budget(DNS_AI_GEMINI));
+    fake_elapsed=started;
+    gemini_second_region="Russia";
+    assert(!candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
+    assert(probe.services[2]==AI_BLOCKED);
+    fake_elapsed=started;
+    gemini_second_region=NULL;
+    challenge_url=gemini_location_url;
+    assert(!candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
+    assert(probe.services[2]==AI_UNKNOWN && !*probe.gemini_region);
+    challenge_url=NULL;
+    fake_elapsed=started;
+    gemini_first_v6_timeout=false;
+    gemini_second_region="Unknown";
+    assert(!candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
+    assert(probe.services[2]==AI_UNKNOWN && !*probe.gemini_region);
+    gemini_second_region=NULL;
+    gemini_first_v6_cert=true;
+    assert(!candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
+    assert(probe.https_hard && probe.services[2]==AI_FAILED);
+    gemini_first_v6_cert=gemini_two_v6=ipv6_only=false;
+    fake_elapsed=started;
+    /* A 3.2 s shell and 3.2 s region RPC both fit their own budgets. */
+    full_web=NO_V6_SOA;
+    gemini_shell_delay=gemini_region_delay=3200;
+    assert(candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
+    assert(fake_elapsed-started==6400 && !strcmp(probe.gemini_region,"Germany"));
+    fake_elapsed=started;
+    gemini_region_unknown=true;
+    assert(!candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
+    assert(probe.services[2]==AI_UNKNOWN && !*probe.gemini_region);
+    gemini_region_unknown=false;
+    gemini_shell_delay=gemini_region_delay=0;
+    full_web=PUBLIC_V6;
+    fake_elapsed=started;
+    gemini_region_override="New York, USA";
+    assert(candidate_score(m,full,DNS_AI_GEMINI,boot,wire,&probe,NULL,false,NULL));
+    assert(!strcmp(probe.gemini_region,"United States"));
+    gemini_region_override=NULL;
     J *proofs=json_object_new_object();
     time_t at=time(NULL);
     save_probe(proofs,full,&probe,DNS_AI_GEMINI,true,at);
     J *proof=m_get(proofs,full);
+    assert(proof_until(proof,DNS_AI_GEMINI,at)>at);
+    m_text(proof,"gemini_region","United States of America");
     assert(proof_until(proof,DNS_AI_GEMINI,at)>at);
     json_object_object_del(proof,"gemini_region");
     assert(!proof_until(proof,DNS_AI_GEMINI,at));
@@ -695,6 +843,86 @@ static void check_claude_browser_route(struct manager *m, struct bootstrap_serve
     uncertain_web = NULL;
 }
 
+static void check_challenged_reserve(struct manager *m,const struct bootstrap_servers *boot,
+                                    uint8_t *wire,unsigned profile,J *good) {
+    unsigned service=0;
+    while (!(dns_ai_services(profile)&(1U<<service))) service++;
+    char url[384];
+    snprintf(url,sizeof(url),"https://%s%s",ai_services[service].web_host,ai_services[service].web_path);
+    J *history=m_copy(m_get(good,"history"));
+    time_t at=time(NULL);
+    J *original=json_object_get(m_get(history,reserve));
+    int64_t expiry=proof_until(original,profile,at);
+    assert(expiry>at);
+    struct ai_probe probe;
+    challenge_url=url;
+    assert(!candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+    assert(probe.services[service]==AI_UNKNOWN && !probe.unverified_target);
+    for (unsigned repeat=1;repeat<=2;repeat++) {
+        save_probe(history,reserve,&probe,profile,false,at+repeat);
+        J *record=m_get(history,reserve);
+        assert(!strcmp(m_str(record,"failure_reason"),"anti_abuse"));
+        assert(!strcmp(m_str(m_get(record,"services"),ai_service_id(service)),"unknown"));
+        assert(m_int(last_proof(record),"at")==m_int(original,"at"));
+        assert(proof_until(record,profile,at+repeat)==expiry);
+        assert(!proof_until(record,profile,expiry+1));
+    }
+    J *unverified=json_object_new_object();
+    save_probe(unverified,reserve,&probe,profile,false,at);
+    assert(!proof_until(m_get(unverified,reserve),profile,at));
+    json_object_put(unverified);
+    if (service==2) {
+        /* A working DNS and TLS session cannot authorize a different IP,
+         * a missing region proof or an explicit regional denial. */
+        challenge_new_ip=true;
+        assert(!candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+        save_probe(history,reserve,&probe,profile,false,at+3);
+        assert(!proof_until(m_get(history,reserve),profile,at+3));
+        challenge_new_ip=false;
+        m_add(history,reserve,json_object_get(original));
+        challenge_private_ip=true;
+        assert(!candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+        assert(probe.unverified_target);
+        save_probe(history,reserve,&probe,profile,false,at+3);
+        assert(!proof_until(m_get(history,reserve),profile,at+3));
+        challenge_private_ip=false;
+        m_add(history,reserve,json_object_get(original));
+        challenge_region_denied=true;
+        assert(!candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+        save_probe(history,reserve,&probe,profile,false,at+3);
+        assert(!proof_until(m_get(history,reserve),profile,at+3));
+        challenge_region_denied=false;
+        challenge_url=NULL;
+        m_add(history,reserve,json_object_get(original));
+        gemini_region_absent=true;
+        assert(!candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+        save_probe(history,reserve,&probe,profile,false,at+3);
+        assert(!proof_until(m_get(history,reserve),profile,at+3));
+        gemini_region_absent=false;
+        m_add(history,reserve,json_object_get(original));
+        challenge_url=gemini_location_url;
+        assert(!candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+        save_probe(history,reserve,&probe,profile,false,at+3);
+        assert(proof_until(m_get(history,reserve),profile,at+3)==expiry);
+        challenge_region_denied=true;
+        assert(!candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+        save_probe(history,reserve,&probe,profile,false,at+4);
+        assert(!proof_until(m_get(history,reserve),profile,at+4));
+        challenge_region_denied=false;
+    }
+    challenge_url=NULL;
+    standby_https_error=PROBE_CERT;
+    assert(!candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+    save_probe(history,reserve,&probe,profile,false,at+4);
+    assert(!proof_until(m_get(history,reserve),profile,at+4));
+    standby_https_error=0;
+    assert(candidate_score(m,reserve,profile,boot,wire,&probe,NULL,false,NULL));
+    save_probe(history,reserve,&probe,profile,true,at+5);
+    assert(proof_until(m_get(history,reserve),profile,at+5)>expiry);
+    json_object_put(original);
+    json_object_put(history);
+}
+
 /* scripts/test-dns-isolation.sh supplies a private network, pinned test IPs
  * and a local CA. Exercise the real TCP/TLS path for both phases per group. */
 static int isolation_test(void) {
@@ -726,10 +954,11 @@ static int isolation_test(void) {
     uint8_t wire[DNS_MAX_PACKET];
     for (unsigned i=0;i<DNS_AI_SERVICE_COUNT;i++) {
         struct ai_probe p={0};
+        unsigned region_budget=ai_services[i].web_check==AI_GEMINI_WEB ? 10000 : 0;
         probe_service(&m,ai_services[i].probe_host,ai_services[i].probe_path,
-                      ai_services[i].check,&server,NULL,wire,fake_now()+10000,&p,NULL);
+                      ai_services[i].check,&server,NULL,wire,fake_now()+10000,0,&p,NULL);
         probe_service(&m,ai_services[i].web_host,ai_services[i].web_path,
-                      ai_services[i].web_check,&server,NULL,wire,fake_now()+10000,&p,NULL);
+                      ai_services[i].web_check,&server,NULL,wire,fake_now()+10000+region_budget,region_budget,&p,NULL);
         assert(p.tls_ok==4 && p.dns_ok==4);
     }
     upstream_free(&server);
@@ -977,6 +1206,7 @@ int main(int argc,char **argv) {
         assert(m_ai_spare_until(good,peer,id,time(NULL))>time(NULL));
         assert(m_int(m_get(good,"reserve_scan"),"total")==2);
         assert(!strcmp(json_object_get_string(json_object_array_get_idx(m_get(good,"shared_standbys"),0)),peer));
+        check_challenged_reserve(&m,&boot,wire,id,good);
         struct ai_scan session={0};
         struct ai_probe recovered;
         failures_left=1;
@@ -1082,6 +1312,51 @@ int main(int argc,char **argv) {
                 "{\"protocol\":\"dot\",\"url\":\"tls://extra%u.example.net\"}]}",n,n);
             json_object_array_add(m_get(expanded,"providers"),m_json_parse(entry));
         }
+        /* A separate refill wakes a ready route even before its next
+         * regular check, and can prepare a second transport immediately. */
+        J *empty=m_copy(good);
+        json_object_object_del(m_get(empty,"history"),reserve);
+        json_object_object_del(m_get(empty,"history"),peer);
+        json_object_object_del(empty,"standby_urls");
+        time_t health=time(NULL)+200;
+        m_num(empty,"next",health);
+        m_num(empty,"next_refill",time(NULL)-1);
+        unsigned primary_checks=primary_dns_checks;
+        independent_down=true;
+        J *early=scan_route(&m,id,empty,expanded,&boot,wire,NULL,EARLY_REFILL);
+        independent_down=false;
+        assert(!strcmp(m_str(early,"url"),full) && !strcmp(m_str(early,"standby_url"),peer));
+        assert(m_int(early,"next")==health && primary_dns_checks==primary_checks);
+        assert(m_int(early,"next_refill")>time(NULL) && m_int(early,"next_refill")<=time(NULL)+AI_SEARCH_SECONDS);
+        assert(m_int(m_get(early,"reserve_scan"),"checked")==4);
+        /* A later primary switch only clears the displaced primary's mark. */
+        char marks[AI_MAX_CANDIDATES+1];
+        snprintf(marks,sizeof(marks),"%s",m_str(m_get(early,"reserve_scan"),"marks"));
+        assert(marks[3]!='-' && marks[4]!='-');
+        full_down=true;
+        J *replacement=scan_route(&m,id,early,expanded,&boot,wire,NULL,DEGRADED);
+        full_down=false;
+        assert(!strcmp(m_str(replacement,"url"),peer));
+        const char *after=m_str(m_get(replacement,"reserve_scan"),"marks");
+        assert(after[3]==marks[3] && after[4]==marks[4]);
+        assert(!m_get(replacement,"standby_urls") && m_int(replacement,"next_refill")>time(NULL) &&
+               m_int(replacement,"next_refill")<=time(NULL)+AI_REFILL_SECONDS);
+        /* When the independent providers return, subsequent refill cycles
+         * repopulate the pool without replacing the newly working primary. */
+        for (unsigned attempt=0;attempt<3 && (!m_get(replacement,"standby_urls") ||
+                json_object_array_length(m_get(replacement,"standby_urls"))<3);attempt++) {
+            J *records=m_get(replacement,"history");
+            json_object_object_foreach(records,key,value) { (void)key; m_num(value,"until",0); }
+            m_num(replacement,"next_refill",time(NULL)-1);
+            J *next=scan_route(&m,id,replacement,expanded,&boot,wire,NULL,EARLY_REFILL);
+            assert(!strcmp(m_str(next,"url"),peer));
+            json_object_put(replacement);
+            replacement=next;
+        }
+        assert(m_get(replacement,"standby_urls") && json_object_array_length(m_get(replacement,"standby_urls"))==3);
+        json_object_put(replacement);
+        json_object_put(early);
+        json_object_put(empty);
         /* One working independent spare and two untested variants. Neither
          * vacancy should wait for the other catalog providers to be scanned. */
         J *mixed=m_copy(expanded), *partial=m_copy(good);
@@ -1480,6 +1755,47 @@ int main(int argc,char **argv) {
     }
     scan_failure=0;
     assert(scans==9 && reloads==1);
+    scheduled=read_small(&m,AI_STATE);
+    m_num(m_get(scheduled,"7"),"next",time(NULL)+200);
+    m_num(m_get(scheduled,"7"),"next_refill",time(NULL)+AI_REFILL_SECONDS);
+    assert(!m_json_save(state_path,scheduled));
+    no_spare=true;
+    m_ai_tick(&m);
+    assert(scans==9);
+    m_num(m_get(scheduled,"7"),"next_refill",time(NULL)-1);
+    assert(!m_json_save(state_path,scheduled));
+    json_object_put(scheduled);
+    expect_early_refill=true;
+    scan_failure=1;
+    m_ai_tick(&m);
+    assert(scans==10 && reloads==1);
+    scheduled=read_small(&m,AI_STATE);
+    assert(m_int(m_get(scheduled,"7"),"next")>time(NULL)+AI_RETRY_SECONDS);
+    assert(m_int(m_get(scheduled,"7"),"next_refill")>time(NULL));
+    m_ai_tick(&m);
+    assert(scans==10);
+    m_num(m_get(scheduled,"7"),"next_refill",time(NULL)-1);
+    assert(!m_json_save(state_path,scheduled));
+    json_object_put(scheduled);
+    scan_failure=0;
+    m_ai_tick(&m);
+    assert(scans==11 && reloads==1);
+    scheduled=read_small(&m,AI_STATE);
+    json_object_object_del(m_get(scheduled,"7"),"next_refill");
+    assert(!m_json_save(state_path,scheduled));
+    json_object_put(scheduled);
+    expect_early_refill=false;
+    m_ai_tick(&m);
+    assert(scans==12 && reloads==1);
+    scheduled=read_small(&m,AI_STATE);
+    m_num(m_get(scheduled,"7"),"next_refill",time(NULL)-1);
+    assert(!m_json_save(state_path,scheduled));
+    json_object_put(scheduled);
+    no_spare=false;
+    expect_early_refill=true;
+    m_ai_tick(&m); /* The core may not have supplied statistics yet. */
+    assert(scans==13 && reloads==1);
+    no_spare=expect_early_refill=false;
     json_object_put(m.config);
     m.config = m_json_parse("{\"hosts_enabled\":false,\"groups\":["
         "{\"id\":\"mixed\",\"enabled\":true,\"ai_dns\":true,\"ai_transport\":\"dot\"}],"
@@ -1490,7 +1806,7 @@ int main(int argc,char **argv) {
     dns_ai_profiles_add(&profiles, 79);
     assert(m_ai_apply_ready(&m, profiles));
     m_ai_tick(&m);
-    assert(scans == 10 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
+    assert(scans == 14 && reloads == 2 && !m_ai_apply_ready(&m, profiles));
     J *stored = read_small(&m, AI_STATE);
     assert(!strcmp(m_str(m_get(stored, "7"), "url"), full) &&
            !strcmp(m_str(m_get(stored, "79"), "url"), grok_url));

@@ -2,6 +2,17 @@
 #include "dns_internal.h"
 
 #include "default_upstreams.h"
+/* A literal local DNS is explicitly configured, even before its first
+ * background sample (including immediately after a named profile reload). */
+void profile_local_literal(struct upstream_health *health,const char *host) {
+    uint8_t bytes[16];
+    if ((inet_pton(AF_INET,host,bytes)==1 || inet_pton(AF_INET6,host,bytes)==1) &&
+        !dns_public_address(host)) {
+        health->dnssec=DNSSEC_LOCAL;
+        health->dnssec_until=UINT64_MAX;
+    }
+}
+
 void free_group_servers(struct group_health *list, size_t count) {
     for (size_t i=0;i<count;i++) {
         free(list[i].url);
@@ -96,6 +107,7 @@ int config_read(const char *path, struct configuration *c) {
             if (!grown) goto done;
             *servers=grown;
             if (upstream_init(&(*servers)[*count],value)) goto done;
+            if (!gateway) profile_local_literal(&(*servers)[*count].health,(*servers)[*count].host);
             (*count)++;
         } else if (!strcmp(key,"server_selection") || !strcmp(key,"gateway_selection")) {
             if (strcmp(value,"ordered") && strcmp(value,"fastest")) goto done;

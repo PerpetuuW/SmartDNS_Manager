@@ -2,7 +2,7 @@
 # SmartDNS Manager installer. SPDX-License-Identifier: MIT
 set -eu
 PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
-VERSION=0.10.3
+VERSION=0.10.4
 REPO=shurshick/SmartDNS_Manager
 action=install
 case "${1:-}" in
@@ -45,7 +45,12 @@ if [ "$action" = update ]; then
  [ "$(id -u)" = 0 ] || die 'запустите от root'
  [ -f "$owner" ] && [ -x "$runtime" ] || die 'установленный менеджер не найден'
 fi
-for cmd in awk uname curl sha256sum tar mktemp df; do command -v "$cmd" >/dev/null 2>&1 || die "нужна команда $cmd"; done
+for cmd in awk uname sha256sum tar mktemp df; do command -v "$cmd" >/dev/null 2>&1 || die "нужна команда $cmd"; done
+if command -v curl >/dev/null 2>&1; then
+ downloader=curl
+elif command -v wget >/dev/null 2>&1; then
+ downloader=wget
+else die 'для загрузки пакета нужен curl или wget с поддержкой HTTPS'; fi
 case "$(uname -m)" in
  aarch64|arm64) arch=arm64;;
  armv7l|armv7*) arch=armv7;;
@@ -62,14 +67,14 @@ case "$(uname -m)" in
  *) die 'процессор не поддерживается';;
 esac
 expected=$(case "$platform-$arch" in
- keenetic-arm64) echo '8d0dd3adb67ef1c2d336a6b446c96b206f6df720ccd47fad0568b1d91611e4d6';;
- keenetic-mips) echo '910ee50f4a365b0ad92820f94d9261ee213ee4a1123fe4ef9da3d911b6d70e65';;
- keenetic-mipsle) echo 'ca1bfd1ab7999c73b262d05fe8708764a09d41dc1c4f70c53f11ed9bfa02d1a0';;
- openwrt-amd64) echo '727d2cab046e659433d12574d7028cd0bfa5d1aca51410142824c0cb5d088b3e';;
- openwrt-arm64) echo '443301b64cc243b7e2346fc003fcb1bbfc8fc3d624b64ff2c6be268810069f93';;
- openwrt-armv7) echo '663a0c4171c06700c9399e60892a4dc4710b9af48072ef37899bac6c10b7caa7';;
- openwrt-mips) echo '380ffdbba1acf9b93434bcb30332ee51a55d4d6510880b0c3b8be6714d56c1db';;
- openwrt-mipsle) echo '62c6490412f099dce67838403d4578dbf12949de98462f2dfbf05d6ebbab7399';;
+ keenetic-arm64) echo '379bd9ed6561055a8d5321ee4236aa7930e6ac641f0f2cc64ffe7233f55135be';;
+ keenetic-mips) echo 'b477354f7ed1906956262f29dd130624aca37ec5e81d06fc5720d3437837c72e';;
+ keenetic-mipsle) echo 'add408f7d26e1a3831d3c2c60c65aeb8543c7a79a834fa68fac9c28a23b569b0';;
+ openwrt-amd64) echo '681837b193c58355e42d864cb4b7e0b2c4f2dcdd08f9d0076fc309e8224e4005';;
+ openwrt-arm64) echo '41791119d210462979298d0d6e5a26bb676115acef8e0100d0cf4faebf0520a2';;
+ openwrt-armv7) echo '0a1ea5f5658e03303585b1c6675b65bbaafd6b6ef6a2b1e651e287ec43a58557';;
+ openwrt-mips) echo '00c8cb5f428f8a181879272861ec1ff8cd4241c8bbac5313d080cb54568a449d';;
+ openwrt-mipsle) echo '0f8cb788f7dcbad3c793dfa6fb3410109a3d6c6f11afd75e99e8150790d64f44';;
  *) die 'для этой платформы и архитектуры нет пакета';;
 esac)
 lan=${SDM_LAN_IP:-${1:-}}
@@ -94,7 +99,16 @@ name=smartdns-manager-v$VERSION-$platform-$arch.tar.gz
 echo "SmartDNS Manager $VERSION: $platform / $arch"
 # Existing DNS stays active throughout download and verification.
 url=https://github.com/$REPO/releases/download/v$VERSION/$name
-curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$temp/package.tar.gz" || die 'пакет не скачан; проверьте интернет, время и доступ к GitHub'
+if [ "$downloader" = curl ]; then
+ curl --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$temp/package.tar.gz"
+else
+ # OpenWrt's uclient-fetch validates certificates by default. Some BusyBox builds do not.
+ case "$(LC_ALL=C wget --help 2>&1 || :)" in
+  *'GNU Wget'*) wget --no-config --check-certificate=on --tries=3 -T 180 -O "$temp/package.tar.gz" "$url";;
+  *--ca-certificate*) wget -T 180 -O "$temp/package.tar.gz" "$url";;
+  *) die 'нужен wget с проверкой сертификатов HTTPS (uclient-fetch или wget-ssl)';;
+ esac
+fi || die 'пакет не скачан; проверьте интернет, время, сертификаты CA и доступ к GitHub'
 actual=$(sha256sum "$temp/package.tar.gz" | awk '{print $1}')
 [ "$actual" = "$expected" ] || die 'контрольная сумма не совпала; установка не начата'
 mkdir "$temp/package"

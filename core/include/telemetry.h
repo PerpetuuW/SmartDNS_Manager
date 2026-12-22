@@ -30,7 +30,7 @@ struct telemetry {
     uint64_t shared_replies,ready_cache;
     uint64_t sequence, total, errors, local, cached, remote;
     uint64_t rd0_replies[7], attempt_timeouts, rd0_attempt_timeouts;
-    uint64_t ptr_errors, ai_errors, cached_ptr_errors;
+    uint64_t ptr_errors, ai_errors, cached_ptr_errors, dnssec_refusals;
     uint64_t ai_attempted, ai_coalesced, ai_paused, ai_queued;
     uint64_t type_a, type_aaaa, type_other;
     uint64_t paths[10],types[18];
@@ -60,7 +60,7 @@ struct json_object *telemetry_event(const uint8_t *query, size_t query_size,
     const char *peer, bool diagnostic, double milliseconds);
 void telemetry_record(struct telemetry *t, struct json_object *event);
 void telemetry_count_reply(struct telemetry *t, const struct dns_question *q,
-                           const char *path, unsigned rcode, bool rd, double milliseconds, bool ai, const char *note, bool shared, bool delayed);
+                           const char *path, const uint8_t *query, const uint8_t *answer, size_t size, double milliseconds, bool ai, const char *note, bool shared, bool delayed);
 struct json_object *telemetry_snapshot(struct telemetry *t, int limit, int offset,
                                       const char *search, const char *path);
 void json_string(struct json_object *object, const char *key, const char *value);

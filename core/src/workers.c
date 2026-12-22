@@ -565,6 +565,8 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
     pthread_mutex_lock(&health_lock);
     record_health(&target->health,&server->health);
     watchdog_sample(&target->health,ok,dns_now_ms());
+    if (pool<2 && upstream_dnssec_status(&target->health,dns_now_ms())==DNSSEC_REJECTED)
+        ok=positive=false;
     observe_network(server,pool==2);
     bool report=record_probe(&target->health,&server->health);
     if (ok) {
@@ -582,6 +584,9 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
             struct group_health *entry=&root->group_servers[i];
             if (!entry->default_probe || strcmp(entry->url,server->url)) continue;
             record_health(&entry->status,&server->health);
+            entry->status.dnssec=target->health.dnssec;
+            entry->status.dnssec_until=target->health.dnssec_until;
+            entry->status.dnssec_retry=target->health.dnssec_retry;
             record_probe(&entry->status,&server->health);
             if (!server->health.failed && entry->retry_after!=UINT64_MAX) entry->retry_after=0;
             named_sample(root,i,true);
@@ -594,7 +599,7 @@ static void publish_probe(struct configuration *c,struct upstream *server,unsign
 /* Refresh one previously served stale question in place of the ordinary
  * scheduled probe. Never send it to another group or to the default pool. */
 static void probe_group(struct configuration *config,struct host_table *hosts,
-                        struct upstream *server,uint64_t revision,uint8_t *answer) {
+                        struct upstream *server,uint64_t revision,bool named,uint8_t *answer) {
     struct configuration *root=shared_config(config);
     uint8_t question[512];
     size_t size=0,length=0;
@@ -613,7 +618,9 @@ static void probe_group(struct configuration *config,struct host_table *hosts,
         pthread_rwlock_unlock(&hosts_lock);
     }
     if (!size) size=dns_make_question(question,"example.com",1,0);
-    int rc=group_server_exchange(config,server,revision,question,size,answer,&length,dns_now_ms()+3000,NULL,false,false);
+    uint64_t deadline=dns_now_ms()+3000;
+    int rc=group_server_exchange(config,server,revision,question,size,answer,&length,deadline,NULL,false,false);
+    if (!rc && named && !server->public_only) profile_dnssec_refresh(config,server,true,deadline);
     /* A transport-only outage with no spare can recover on the existing
      * health probe. A generic lookup must never clear a service verdict. */
     if (server->public_only && !rc && !(answer[3]&15) && dns_u16(answer+6)) {
@@ -757,12 +764,14 @@ void *worker_run(void *opaque) {
             }
             if (job.group_revision) {
                 struct upstream group;
+                bool named=false;
                 pthread_mutex_lock(&health_lock);
                 bool ready=root->group_revision==job.group_revision && job.index<root->group_server_count &&
                            !upstream_init(&group,root->group_servers[job.index].url);
                 if (ready) {
                     group.public_only=root->group_servers[job.index].public_only;
-                    group.short_idle=group.public_only || root->group_servers[job.index].named;
+                    named=root->group_servers[job.index].named;
+                    group.short_idle=group.public_only || named;
                 }
                 pthread_mutex_unlock(&health_lock);
                 if (!ready) {
@@ -775,7 +784,7 @@ void *worker_run(void *opaque) {
                     struct upstream *reuse=take_route(group.url,false);
                     if (reuse) server=reuse;
                 }
-                probe_group(config,pool->hosts,server,job.group_revision,answer);
+                probe_group(config,pool->hosts,server,job.group_revision,named,answer);
                 if (server!=&group) return_route(server);
                 else if (server->short_idle && (server->tls || server->quic)) {
                     struct upstream *warm=malloc(sizeof(*warm));
@@ -793,8 +802,10 @@ void *worker_run(void *opaque) {
                 struct bootstrap_servers boot={config->bootstrap_addresses,config->bootstrap_count};
                 bool warm=job.pool==1 && shared_dot(config,server);
                 if (warm) take_reserve_dot(server);
+                uint64_t deadline=dns_now_ms()+3000;
                 int rc=upstream_exchange(server,&boot,*config->cafile ? config->cafile : NULL,
-                                  question,size,answer,&length,dns_now_ms()+3000);
+                                  question,size,answer,&length,deadline);
+                if (!rc && job.pool<2) profile_dnssec_refresh(config,server,false,deadline);
                 publish_probe(config,server,job.pool,job.index,rc==0,
                               !rc && length>=12 && !(answer[3]&15) && dns_u16(answer+6));
                 if (warm) park_reserve_dot(server);
@@ -863,7 +874,7 @@ void *worker_run(void *opaque) {
             struct dns_question q;
             if (!dns_question(job.query,job.size,&q)) {
                 pthread_mutex_lock(&telemetry_lock);
-                telemetry_count_reply(root->telemetry,&q,config->last_path,dns_u16(answer+2)&15,(job.query[2]&1)!=0,elapsed,
+                telemetry_count_reply(root->telemetry,&q,config->last_path,job.query,answer,response_size,elapsed,
                                       config->ai_request,config->ai_note ? config->ai_note : config->ai_attempted ? "attempted" : NULL,
                                       waited_for_reply,job.deferred_ms || !strcmp(config->last_origin,"stale"));
                 pthread_mutex_unlock(&telemetry_lock);

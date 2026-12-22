@@ -19,6 +19,7 @@ void catalog_add_manual(J *, J *);
 #define AI_HEALTH_SECONDS 300
 #define AI_RETRY_SECONDS 15
 #define AI_SEARCH_SECONDS 45
+#define AI_REFILL_SECONDS 15
 #define AI_ALTERNATIVE_SECONDS 1800
 #define AI_RECENT_SUCCESS_SECONDS 7200
 enum evidence { AI_FAILED, AI_UNKNOWN, AI_CF_CHALLENGE, AI_CONFIRMED, AI_BLOCKED, AI_CLAUDE_BROWSER };
@@ -37,11 +38,12 @@ struct ai_scan {
 struct ai_probe {
   struct ai_scan *scan;
   char targets[AI_OPENROUTER_WEB+1][4][INET6_ADDRSTRLEN];
+  unsigned challenged[AI_OPENROUTER_WEB+1];
   unsigned tcp_ok, https_tls_ok, http_ok, retries, shared_failures;
   char tls_error[512];
   uint64_t latency, first_exchange_ms, connect_ms;
   unsigned reused;
-  bool inconclusive, https_retry, https_hard, primary;
+  bool inconclusive, unverified_target, https_retry, https_hard, primary;
   char https_detail[512];
   unsigned dns_ok, errors, timeouts, tls_ok, transport_errors;
   enum evidence services[DNS_AI_SERVICE_COUNT];

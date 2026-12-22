@@ -118,9 +118,11 @@ int m_ai_scan_main(int, char **);
 time_t m_next_source_check(J *config, J *source, J *state);
 J *m_parse_hosts(struct manager *, const char *, size_t, bool, const char *,
                  J **);
+J *m_manual_import(struct manager *, const char *, size_t, J **);
 const char *m_matching_rule(J *, const char *);
 int m_record_list(struct manager *, struct preview *);
 int m_preview(struct manager *, struct preview *);
+int m_preview_candidates(struct manager *, struct preview *);
 void m_preview_free(struct preview *);
 J *m_preview_json(struct preview *);
 J *m_compare(J *, J *);
@@ -155,6 +157,7 @@ enum probe_failure_kind { PROBE_TCP=-2, PROBE_TLS_RETRY=-3, PROBE_CERT=-4, PROBE
 int m_https_probe(struct manager *, const char *, const char *, uint64_t,
                   struct buffer *, int *, bool *, size_t,const char *form);
 J *m_check_ip(struct manager *, const char *, const char *);
+const char *m_ip_service_path(const char *);
 J *m_check_ip_until(struct manager *, const char *, const char *, uint64_t);
 J *m_diagnose(struct manager *, const char *, const char *);
 int m_select_ips(struct manager *);

@@ -109,6 +109,7 @@ static int register_group_server(struct group_health **list,size_t *count,size_t
     }
     entry->public_only|=ai;
     entry->named|=named;
+    if (named && !entry->public_only) profile_local_literal(&entry->status,parsed.host);
     return (int)(entry-*list);
 }
 

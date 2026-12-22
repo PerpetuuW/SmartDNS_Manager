@@ -4,6 +4,77 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* An opaque SERVFAIL is usable with the positive control. A reported
+ * policy block, unsupported algorithm or network failure is not proof. */
+static bool bogus_rejected(const uint8_t *reply,size_t n) {
+    struct dns_question q;
+    if (dns_question(reply,n,&q) || (reply[3]&0x2f)!=2 || dns_u16(reply+6)) return false;
+    size_t pos=q.end;
+    unsigned authority=dns_u16(reply+8),count=authority+dns_u16(reply+10);
+    for (unsigned i=0;i<count;i++) {
+        if (dns_name(reply,n,&pos,NULL) || pos+10>n) return false;
+        unsigned type=dns_u16(reply+pos),size=dns_u16(reply+pos+8);
+        size_t end=pos+10+size;
+        if (end>n) return false;
+        if (type==41) {
+            if (i<authority || dns_u16(reply+pos+4)) return false;
+            for (size_t option=pos+10;option<end;) {
+                if (end-option<4) return false;
+                unsigned code=dns_u16(reply+option),length=dns_u16(reply+option+2);
+                option+=4;
+                if (length>end-option) return false;
+                if (code==15 && (length<2 || dns_u16(reply+option)<6 || dns_u16(reply+option)>12)) return false;
+                option+=length;
+            }
+        }
+        pos=end;
+    }
+    return pos==n;
+}
+
+/* Paired positive and deliberately bogus queries distinguish a validator
+ * from a resolver that simply happens to answer SERVFAIL. The nonce keeps
+ * a previous cached result from standing in for a new check. */
+enum dnssec_status dnssec_probe(struct upstream *s,const struct bootstrap_servers *boot,
+                               const char *ca,uint64_t deadline) {
+    static const unsigned algorithms[]={13,14,15};
+    struct upstream_health health=s->health;
+    uint8_t *reply=malloc(DNS_MAX_PACKET);
+    if (!reply) return DNSSEC_UNKNOWN;
+    enum dnssec_status status=DNSSEC_VALIDATING;
+    uint32_t nonce=(uint32_t)dns_now_ms();
+    for (size_t i=0;i<sizeof(algorithms)/sizeof(*algorithms);i++) {
+        bool positive=false;
+        for (unsigned bad=0;bad<2;bad++) {
+            if (dns_now_ms()>=deadline) { status=DNSSEC_UNKNOWN; goto done; }
+            char name[96];
+            uint8_t query[512];
+            snprintf(name,sizeof(name),"%08x%s.test-alg%u.dnscheck.tools",
+                     nonce,bad ? "-badsig" : "",algorithms[i]);
+            size_t n=dns_make_question(query,name,1,0),length=0;
+            query[3]=0x20;
+            int rc=upstream_exchange(s,boot,ca,query,n,reply,&length,deadline);
+            if ((rc && rc!=UPSTREAM_DNS_ERROR) || length<12 ||
+                (dns_u16(reply+2)&0x0210)) { status=DNSSEC_UNKNOWN; goto done; }
+            unsigned code=reply[3]&15;
+            if (!bad) {
+                positive=!rc && !code && dns_u16(reply+6) && (reply[3]&0x20);
+            } else if (!rc && !code && dns_u16(reply+6)) {
+                status=DNSSEC_REJECTED;
+                goto done;
+            } else if (!positive || !bogus_rejected(reply,length)) {
+                status=DNSSEC_UNKNOWN;
+                goto done;
+            }
+        }
+    }
+done:
+    s->health=health;
+    s->health.connected=s->tls || s->quic;
+    free(reply);
+    return status;
+}
+
 /* RFC 6840 section 4.4. A host inside a secure zone can also lack DS.
  * Require an exact delegation, never a covering NSEC3 Opt-Out interval. */
 static bool unsigned_bitmap(const uint8_t *p,size_t n) {

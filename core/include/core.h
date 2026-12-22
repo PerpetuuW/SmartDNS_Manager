@@ -77,6 +77,7 @@ static inline bool dns_retry_notimp(const uint8_t *query,unsigned rcode) {
 }
 enum dns_failure_kind { DNS_FAILURE_STOP, DNS_FAILURE_OPAQUE, DNS_FAILURE_TEMPORARY };
 enum dns_failure_kind dns_classify_servfail(const uint8_t *packet, size_t length);
+unsigned dns_validation_ede(const uint8_t *packet, size_t length);
 bool dns_service_marker(const char *name);
 bool dns_public_address(const char *address);
 

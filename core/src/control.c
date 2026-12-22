@@ -122,6 +122,10 @@ static struct json_object *append_server_health(struct json_object *servers,cons
     json_number(server,"successes",health->checks-health->failures);
     json_number(server,"timeouts",health->timeouts);
     json_number(server,"connect_ms",health->connect_ms);
+    enum dnssec_status dnssec=upstream_dnssec_status(health,dns_now_ms());
+    if (dnssec!=DNSSEC_UNKNOWN || health->dnssec_retry)
+        json_string(server,"dnssec",dnssec==DNSSEC_VALIDATING ? "validating" :
+                    dnssec==DNSSEC_REJECTED ? "rejected" : dnssec==DNSSEC_LOCAL ? "local" : "unknown");
     if (health->probe_http_version)
         json_string(server,"probe_http_version",health->probe_http_version==2 ? "HTTP/2" : "HTTP/1.1");
     json_object_object_add(server,"connected",json_object_new_boolean(health->connected &&

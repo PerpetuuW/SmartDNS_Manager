@@ -5,10 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "ai_internal.h"
+#include "gemini_regions.h"
 
 static const struct {
   const char *id, *web_host, *probe_host, *probe_path, *web_path;
@@ -74,66 +76,35 @@ static const char gemini_location_url[] =
 static const char gemini_location_form[] =
     "f.req=%5B%5B%5B%22K4WWud%22%2C%22%5B%5B0%5D%2C%5B%5C%22en%5C%22%5D%5D%22%2Cnull%2C%22generic%22%5D%5D%5D";
 
-bool gemini_region_supported(const char *country) {
-  /* Intersection of the Google Gemini web and API availability lists,
-   * checked 2026-12-20. Unknown or differently formatted locations fail closed.
-   * https://support.google.com/gemini/answer/13575153?hl=en
-   * https://ai.google.dev/gemini-api/docs/available-regions */
-  static const char *const allowed[] = {
-    "Albania", "Algeria", "American Samoa", "Andorra", "Angola", "Anguilla",
-    "Antarctica", "Antigua and Barbuda", "Argentina", "Armenia", "Aruba",
-    "Australia", "Austria", "Azerbaijan", "Bahamas", "The Bahamas", "Bahrain",
-    "Bangladesh", "Barbados", "Belgium", "Belize", "Benin", "Bermuda", "Bhutan",
-    "Bolivia", "Bosnia and Herzegovina", "Botswana", "Brazil", "British Indian Ocean Territory",
-    "British Virgin Islands", "Brunei", "Bulgaria", "Burkina Faso", "Burundi",
-    "Cabo Verde", "Cape Verde", "Cambodia", "Cameroon", "Canada", "Caribbean Netherlands",
-    "Cayman Islands", "Central African Republic", "Chad", "Chile", "Christmas Island",
-    "Cocos (Keeling) Islands", "Colombia", "Comoros", "Cook Islands", "Costa Rica",
-    "Côte d'Ivoire", "Ivory Coast", "Croatia", "Curaçao", "Czech Republic", "Czechia",
-    "Democratic Republic of the Congo", "Denmark", "Djibouti", "Dominica", "Dominican Republic",
-    "Ecuador", "Egypt", "El Salvador", "Equatorial Guinea", "Eritrea", "Estonia", "Eswatini",
-    "Ethiopia", "Falkland Islands", "Falkland Islands (Islas Malvinas)", "Faroe Islands",
-    "Fiji", "Finland", "France", "French Guiana", "Gabon", "Gambia", "The Gambia",
-    "Georgia", "Germany", "Ghana", "Gibraltar", "Greece", "Greenland", "Grenada",
-    "Guam", "Guatemala", "Guernsey", "Guinea", "Guinea-Bissau", "Guyana", "Haiti",
-    "Heard Island and McDonald Islands", "Honduras", "Hungary", "Iceland", "India",
-    "Indonesia", "Iraq", "Ireland", "Isle of Man", "Israel", "Italy", "Jamaica", "Japan",
-    "Jersey", "Jordan", "Kazakhstan", "Kenya", "Kiribati", "Kosovo", "Kuwait", "Kyrgyzstan",
-    "Laos", "Latvia", "Lebanon", "Lesotho", "Liberia", "Libya", "Liechtenstein", "Lithuania",
-    "Luxembourg", "Madagascar", "Malawi", "Malaysia", "Maldives", "Mali", "Malta",
-    "Marshall Islands", "Mauritania", "Mauritius", "Mexico", "Micronesia", "Moldova",
-    "Monaco", "Mongolia", "Montenegro", "Montserrat", "Morocco", "Mozambique", "Namibia",
-    "Nauru", "Nepal", "Netherlands", "New Caledonia", "New Zealand", "Nicaragua", "Niger",
-    "Nigeria", "Niue", "Norfolk Island", "North Macedonia", "Northern Mariana Islands",
-    "Norway", "Oman", "Pakistan", "Palau", "Palestine", "Panama", "Papua New Guinea",
-    "Paraguay", "Peru", "Philippines", "Pitcairn Islands", "Poland", "Portugal", "Puerto Rico",
-    "Qatar", "Republic of Cyprus", "Cyprus", "Republic of the Congo", "Romania", "Rwanda",
-    "Réunion", "Saint Barthélemy", "Saint Helena, Ascension and Tristan da Cunha",
-    "Saint Kitts and Nevis", "Saint Lucia", "Saint Pierre and Miquelon",
-    "Saint Vincent and the Grenadines", "Samoa", "San Marino", "São Tomé and Príncipe",
-    "Saudi Arabia", "Senegal", "Serbia", "Seychelles", "Sierra Leone", "Singapore",
-    "Slovakia", "Slovenia", "Solomon Islands", "Somalia", "South Africa",
-    "South Georgia and the South Sandwich Islands", "South Korea", "South Sudan",
-    "Spain", "Sri Lanka", "Sudan", "Suriname", "Sweden", "Switzerland", "Taiwan",
-    "Tajikistan", "Tanzania", "Thailand", "Timor-Leste", "Togo", "Tokelau", "Tonga",
-    "Trinidad and Tobago", "Tunisia", "Turkmenistan", "Turks and Caicos Islands",
-    "Tuvalu", "Türkiye", "Turkey", "Uganda", "Ukraine", "United Arab Emirates",
-    "United Kingdom", "United States", "United States of America", "United States Minor Outlying Islands",
-    "Uruguay", "U.S. Virgin Islands", "Uzbekistan", "Vanuatu", "Vatican City",
-    "Venezuela", "Vietnam", "Wallis and Futuna", "Western Sahara", "Yemen", "Zambia",
-    "Zimbabwe", "Åland Islands"
-  };
-  for (size_t i=0;i<sizeof(allowed)/sizeof(*allowed);i++)
-    if (!strcmp(country,allowed[i])) return true;
-  return false;
+static bool region_name_matches(const char *text, size_t length, const char *name) {
+  return strlen(name)==length && !strncasecmp(text,name,length);
 }
 
-static bool gemini_region_denied(const char *country) {
-  static const char *const denied[] = {"Russia","Russian Federation","Belarus","China",
-    "Mainland China","Hong Kong","Macau","Macao","Iran","North Korea","Cuba","Syria","Myanmar"};
-  for (size_t i=0;i<sizeof(denied)/sizeof(*denied);i++)
-    if (!strcmp(country,denied[i])) return true;
-  return false;
+static const struct gemini_region *gemini_region_lookup(const char *text) {
+  if (!text) return NULL;
+  while (isspace((unsigned char)*text)) text++;
+  size_t length=strlen(text);
+  while (length && isspace((unsigned char)text[length-1])) length--;
+  if (!length) return NULL;
+  for (size_t i=0;i<sizeof(gemini_region_aliases)/sizeof(*gemini_region_aliases);i++) {
+    if (region_name_matches(text,length,gemini_region_aliases[i].name)) {
+      text=gemini_region_aliases[i].canonical;
+      length=strlen(text);
+      break;
+    }
+  }
+  for (size_t i=0;i<sizeof(gemini_regions)/sizeof(*gemini_regions);i++) {
+    const struct gemini_region *region=&gemini_regions[i];
+    if (region_name_matches(text,length,region->name) ||
+        region_name_matches(text,length,region->alpha2) ||
+        region_name_matches(text,length,region->alpha3)) return region;
+  }
+  return NULL;
+}
+
+bool gemini_region_supported(const char *country) {
+  const struct gemini_region *region=gemini_region_lookup(country);
+  return region && region->supported;
 }
 
 static const char *array_text(J *array,size_t index) {
@@ -152,14 +123,13 @@ static enum evidence gemini_location_payload(const char *encoded,char country[64
   J *flag=json_object_is_type(location,json_type_array) ? json_object_array_get_idx(location,2) : NULL;
   if (place && source && !strcmp(source,"SWML_DESCRIPTION_FROM_YOUR_INTERNET_ADDRESS") &&
       json_object_is_type(flag,json_type_boolean) && !json_object_get_boolean(flag)) {
-    const char *name=place;
-    if (!gemini_region_supported(name) && !gemini_region_denied(name)) {
-      const char *comma=strrchr(place,',');
-      if (comma) { name=comma+1; while (*name==' ') name++; }
+    const struct gemini_region *region=gemini_region_lookup(place);
+    for (const char *comma=strchr(place,','); !region && comma; comma=strchr(comma+1,','))
+      region=gemini_region_lookup(comma+1);
+    if (region) {
+      result=region->supported ? AI_CONFIRMED : AI_BLOCKED;
+      snprintf(country,64,"%s",region->name);
     }
-    if (gemini_region_supported(name)) result=AI_CONFIRMED;
-    else if (gemini_region_denied(name)) result=AI_BLOCKED;
-    if (result!=AI_UNKNOWN) snprintf(country,64,"%s",name);
   }
   if (payload) json_object_put(payload);
   return result;
@@ -248,15 +218,15 @@ static enum evidence google_api_evidence(int status,const char *body,bool challe
 
 static enum evidence http_evidence(enum check_kind kind, int status,
                                    const char *body, bool challenge) {
-  if (challenge && kind == AI_CLAUDE_WEB &&
+  if (status==451) return AI_BLOCKED;
+  if (challenge && (kind == AI_CHATGPT_WEB || kind == AI_CLAUDE_WEB || kind == AI_GROK_WEB) &&
       app_page(kind, status, body, false) == AI_BLOCKED) return AI_BLOCKED;
   if (challenge && (kind == AI_CLAUDE_TRACE || kind == AI_CLAUDE_WEB))
     return status == 403 ? AI_CF_CHALLENGE : AI_UNKNOWN;
   if (kind == AI_GEMINI_WEB) {
-    if (challenge) return AI_UNKNOWN;
     if (strstr(body, "\\\"45631641\\\":false,") ||
         strstr(body, "Gemini isn't supported in your country") ||
-        strstr(body, "Gemini пока не поддерживается в вашей стране") || status==451)
+        strstr(body, "Gemini пока не поддерживается в вашей стране"))
       return AI_BLOCKED;
     return AI_UNKNOWN; /* The shell itself does not prove the region. */
   }
@@ -264,7 +234,6 @@ static enum evidence http_evidence(enum check_kind kind, int status,
     return app_page(kind, status, body, challenge);
   if (kind == AI_GOOGLE_API) return google_api_evidence(status,body,challenge);
   if (kind == AI_OPENROUTER_API || kind == AI_OPENROUTER_WEB) {
-    if (status == 451) return AI_BLOCKED;
     if (challenge || status != 200) return AI_UNKNOWN;
     if (kind == AI_OPENROUTER_WEB)
       return strstr(body,"<title>") && strstr(body,"OpenRouter") ? AI_CONFIRMED : AI_UNKNOWN;
@@ -361,10 +330,11 @@ enum aaaa_quality gemini_quality(const struct ai_probe *probe) {
 /* A scan must have time to check both the current route and a replacement,
  * including their optional sample queries, before the worker deadline. */
 static unsigned phase_budget(unsigned services, unsigned i) {
-  unsigned count = 0;
+  unsigned phases = 0;
   for (unsigned bit = 0; bit < DNS_AI_SERVICE_COUNT; bit++)
-    if (services & (1U << bit)) count++;
-  unsigned fair_share = (AI_SCAN_SECONDS * 1000U - 2U * AI_PROBE_MS - 10000U) / (4U * count);
+    if (services & (1U << bit)) phases += 2;
+  if (services & DNS_AI_GEMINI) phases++; /* An independent budget for the region RPC. */
+  unsigned fair_share = (AI_SCAN_SECONDS * 1000U - 2U * AI_PROBE_MS - 10000U) / (2U * phases);
   return ai_services[i].probe_ms < fair_share ? ai_services[i].probe_ms : fair_share;
 }
 
@@ -373,6 +343,7 @@ unsigned candidate_budget(unsigned profile) {
   unsigned services = dns_ai_services(profile);
   for (unsigned i = 0; i < DNS_AI_SERVICE_COUNT; i++)
     if (services & (1U << i)) budget += 2U * phase_budget(services, i);
+  if (services & DNS_AI_GEMINI) budget += phase_budget(services, 2);
   return budget;
 }
 
@@ -425,7 +396,8 @@ static int check_https(struct manager *m, struct ai_probe *p, enum check_kind ki
 static enum evidence probe_service(struct manager *m, const char *domain, const char *path,
                       enum check_kind kind, struct upstream *server,
                       const struct bootstrap_servers *boot, uint8_t *wire,
-                      uint64_t end, struct ai_probe *probe, enum aaaa_quality *aaaa) {
+                      uint64_t end, unsigned region_budget, struct ai_probe *probe,
+                      enum aaaa_quality *aaaa) {
   char url[384];
   snprintf(url, sizeof(url), "https://%s%s", domain, path);
   size_t prefix_limit = 0;
@@ -438,11 +410,13 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
     uint8_t question[512];
     size_t length = 0, size = dns_make_question(question, domain, type, 0);
     uint64_t current = dns_now_ms();
-    if (current >= end)
-      break;
+    if (current >= end) { probe->unverified_target=true; break; }
     uint64_t deadline = family ? end : current + (end - current) / 2;
+    uint64_t region_reserve = region_budget / 2;
+    if (region_reserve > (deadline - current) / 2) region_reserve = (deadline - current) / 2;
+    uint64_t dns_deadline = deadline - region_reserve;
     struct dns_question q;
-    int exchange = upstream_exchange(server, boot, NULL, question, size, wire, &length, deadline);
+    int exchange = upstream_exchange(server, boot, NULL, question, size, wire, &length, dns_deadline);
     if (exchange<0 && server->health.tls_error.stage)
       tls_failure_text(&server->health.tls_error,probe->tls_error,sizeof(probe->tls_error));
     if (aaaa && family && exchange == UPSTREAM_DNS_ERROR) *aaaa = AAAA_POOR;
@@ -450,7 +424,7 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
     if (exchange || dns_question(wire, length, &q)) {
       probe->errors++;
       if (exchange < 0) probe->transport_errors++;
-      if (server->health.timed_out || dns_now_ms() >= deadline) probe->timeouts++;
+      if (server->health.timed_out || dns_now_ms() >= dns_deadline) probe->timeouts++;
       continue;
     }
     probe->dns_ok++;
@@ -460,20 +434,40 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
     if (aaaa && family) *aaaa = gemini_aaaa(wire, length, &q);
     unsigned rcode = dns_u16(wire + 2) & 15;
     if (rcode) {
+      probe->unverified_target=true;
       if (rcode == 2 || rcode == 5) probe->errors++;
       continue;
     }
     char addresses[16][INET6_ADDRSTRLEN];
     size_t count=0;
     uint32_t ttl=UINT32_MAX;
-    if (!dns_answer_addresses(wire,length,addresses,&count,&ttl,true)) continue;
-    for (size_t i=0;i<count && i<2 && dns_now_ms()<deadline;i++) {
+    if (!dns_answer_addresses(wire,length,addresses,&count,&ttl,false)) {
+      probe->unverified_target=true;
+      continue;
+    }
+    size_t public_count=0;
+    for (size_t j=0;j<count;j++) {
+      if (!m_public(addresses[j])) { probe->unverified_target=true; continue; }
+      if (j!=public_count) strcpy(addresses[public_count],addresses[j]);
+      public_count++;
+    }
+    count=public_count;
+    size_t targets = count < 2 ? count : 2;
+    size_t i=0;
+    for (;i<targets;i++) {
+        uint64_t now = dns_now_ms();
+        if (now >= deadline) break;
+        /* Reserve time for every sampled address, including its retry. */
+        uint64_t address_end = now + (deadline - now) / (targets - i);
+        uint64_t region_share = region_reserve / targets;
+        if (region_share > (address_end - now) / 2) region_share = (address_end - now) / 2;
+        uint64_t https_end = address_end - region_share;
         const char *ip=addresses[i];
         struct buffer body = {0};
         int status = 0;
         bool challenge = false;
         enum evidence result = AI_FAILED;
-        int error=check_https(m,probe,kind,url,ip,deadline,&body,&status,&challenge,prefix_limit);
+        int error=check_https(m,probe,kind,url,ip,https_end,&body,&status,&challenge,prefix_limit);
         if (!error)
           result = http_evidence(kind, status, body.data ? body.data : "", challenge);
         /* Verify the region through the same address that served the app. */
@@ -483,14 +477,16 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
           body=(struct buffer){0};
           status=0;
           challenge=false;
-          error=check_https(m,probe,AI_GEMINI_LOCATION,gemini_location_url,ip,deadline,&body,&status,&challenge,0);
+          https_end=address_end;
+          error=check_https(m,probe,AI_GEMINI_LOCATION,gemini_location_url,ip,https_end,&body,&status,&challenge,0);
           result=AI_FAILED;
           if (!error) {
-            char country[64];
-            result=gemini_location_evidence(status,&body,challenge,country);
+            char country[64]="";
+            result=status==451 ? AI_BLOCKED : gemini_location_evidence(status,&body,false,country);
+            if (challenge && result!=AI_BLOCKED) result=AI_UNKNOWN;
             if (result==AI_CONFIRMED || result==AI_BLOCKED)
               snprintf(probe->gemini_region,sizeof(probe->gemini_region),"%s",country);
-            if (result==AI_BLOCKED) m_error(m,"Gemini: unsupported region %s",country);
+            if (result==AI_BLOCKED) m_error(m,"Gemini: unsupported region %s",*country ? country : "(HTTP 451)");
             else if (result!=AI_CONFIRMED) m_error(m,gemini_challenge(status,body.data,challenge) ?
                 "Gemini: anti-abuse challenge" : "Gemini: region proof unavailable");
           }
@@ -499,16 +495,20 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
             m_error(m,"Gemini: anti-abuse challenge");
           else if (status==200) m_error(m,"Gemini: application shell not verified");
         }
+        bool anti_abuse=!error && (result==AI_UNKNOWN || result==AI_CF_CHALLENGE) &&
+            (challenge || (kind==AI_GEMINI_WEB && gemini_challenge(status,body.data,false)));
+        if (result!=AI_CONFIRMED && !anti_abuse) probe->unverified_target=true;
         if (!error) {
           probe->tls_ok++;
-          if (result==AI_CONFIRMED || result==AI_CF_CHALLENGE) {
+          if (result==AI_CONFIRMED || anti_abuse) {
             char *target=probe->targets[kind][family*2+i];
             snprintf(target,INET6_ADDRSTRLEN,"%s",ip);
+            if (anti_abuse) probe->challenged[kind]|=1U<<(family*2+i);
           }
         }
         if (error || result!=AI_CONFIRMED) {
           bool retry=error==PROBE_TCP || error==PROBE_TLS_RETRY ||
-                     (error==PROBE_HTTP && dns_now_ms()>=deadline) ||
+                     (error==PROBE_HTTP && dns_now_ms()>=https_end) ||
                      (!error && (status==502 || status==503 || status==504) && result!=AI_BLOCKED);
           const char *stage=error==PROBE_TCP ? "TCP" : error==PROBE_CERT ? "certificate" :
                             !error || error==PROBE_HTTP ? "HTTP" : "TLS";
@@ -522,16 +522,17 @@ static enum evidence probe_service(struct manager *m, const char *domain, const 
           if (retry && !error && !probe->primary) result=AI_FAILED;
         }
         free(body.data);
-        if (kind==AI_GEMINI_WEB && result==AI_UNKNOWN) gemini_inconclusive=true;
+        if ((kind==AI_GEMINI_WEB || kind==AI_GOOGLE_API) && result==AI_UNKNOWN) gemini_inconclusive=true;
         if (result == AI_FAILED) {
           probe->errors++;
-          if (dns_now_ms() >= deadline) probe->timeouts++;
+          if (dns_now_ms() >= https_end) probe->timeouts++;
         }
         if (result == AI_BLOCKED) return AI_BLOCKED;
         if ((kind==AI_GEMINI_WEB || kind==AI_GOOGLE_API) && error==PROBE_CERT) return AI_FAILED;
         if (result > outcomes[family]) outcomes[family] = result;
         /* A second address can land in a different region. */
     }
+    if (i<count) probe->unverified_target=true;
   }
   if (gemini_inconclusive) {
     *probe->gemini_region=0;
@@ -562,13 +563,14 @@ bool candidate_score(struct manager *m, const char *url, unsigned profile,
     if (deadline > end) deadline = end;
     bool gemini = ai_services[i].check == AI_GOOGLE_API;
     enum evidence proof = probe_service(m, ai_services[i].probe_host, ai_services[i].probe_path,
-                                       ai_services[i].check, &server, boot, wire, deadline, probe,
+                                       ai_services[i].check, &server, boot, wire, deadline, 0, probe,
                                        gemini ? &probe->gemini_api : NULL);
     if (proof == AI_CONFIRMED) {
-      deadline = dns_now_ms() + phase_budget(services, i);
+      unsigned region_budget = gemini ? phase_budget(services, i) : 0;
+      deadline = dns_now_ms() + phase_budget(services, i) + region_budget;
       if (deadline > end) deadline = end;
       proof = probe_service(m, ai_services[i].web_host, ai_services[i].web_path,
-                            ai_services[i].web_check, &server, boot, wire, deadline, probe,
+                            ai_services[i].web_check, &server, boot, wire, deadline, region_budget, probe,
                             gemini ? &probe->gemini_web : NULL);
       if (ai_services[i].check == AI_CLAUDE_TRACE && proof == AI_CF_CHALLENGE)
         proof = AI_CLAUDE_BROWSER;

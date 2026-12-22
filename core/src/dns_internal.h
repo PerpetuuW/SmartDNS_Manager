@@ -144,7 +144,7 @@ struct named_plan {
     char id[49];
     uint64_t revision;
     size_t count;
-    bool ptr,waiting,finished;
+    bool ptr,waiting,finished,security_rejected;
 };
 extern atomic_bool recovery_pending;
 bool recovery_step(struct configuration *,uint8_t *);
@@ -221,6 +221,7 @@ struct tcp_inputs {
 
 /* config.c */
 int core_validate_file(const char *path);
+void profile_local_literal(struct upstream_health *,const char *host);
 void free_group_servers(struct group_health *list, size_t count);
 void free_named_profiles(struct named_profile *p);
 void config_free(struct configuration *c);
@@ -254,6 +255,8 @@ static inline void watchdog_sample(struct upstream_health *h,bool ok,uint64_t no
 }
 const char *watchdog_state(const struct configuration *c,uint64_t now);
 void record_health(struct upstream_health *target,const struct upstream_health *sample);
+enum dnssec_status profile_dnssec_status(struct configuration *,const struct upstream *,bool);
+void profile_dnssec_refresh(struct configuration *,struct upstream *,bool,uint64_t);
 bool record_probe(struct upstream_health *target,const struct upstream_health *sample);
 void log_probe(const struct upstream *server,const char *pool,size_t index);
 /* Called with health_lock held. A nonzero slot is one-based. */
@@ -280,7 +283,7 @@ void take_reserve_dot(struct upstream *server);
 void park_reserve_dot(struct upstream *server);
 void network_pool_growth(uint64_t at,uint64_t elapsed_us);
 void network_wait_result(bool skipped,const char *status,uint64_t queued,uint64_t deferred,uint64_t started,const struct dns_job *job);
-void plan_named(struct configuration *root,const char *id,bool ptr,bool single,struct named_plan *plan);
+void plan_named(struct configuration *root,const char *id,bool ptr,bool single,bool protect,struct named_plan *plan);
 int named_exchange(struct named_plan *plan,struct configuration *c,uint8_t *query,
                           size_t size,uint8_t *answer,size_t *length,uint64_t *resume_at);
 int route_exchange(struct configuration *c, const char *endpoint, uint8_t *query,

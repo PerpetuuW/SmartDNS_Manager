@@ -43,6 +43,14 @@ partial = set()
 slow_reply = threading.Event()
 
 
+def standby_proof(name, age=0, verdict='confirmed', at=None):
+    proof = dict(at=int(time.time()) - age if at is None else at, successes=1,
+                 encrypted_dns_ok=True, service_tls_ok=True, services={name: verdict})
+    if name == 'gemini':
+        proof['gemini_region'] = 'Germany'
+    return proof
+
+
 def question(name, kind):
     labels = b''.join(bytes([len(label)]) + label.encode() for label in name.split('.'))
     return struct.pack('!6H', 123, 256, 1, 0, 0, 0) + labels + b'\0' + struct.pack('!HH', kind, 1)
@@ -258,8 +266,7 @@ def resilience(folder, primary, url):
         standby = f'tls://resolver.test:{reserve.server_address[1]}'
         now = int(time.time())
         state = {p: dict(url=url, phase='ready', standby_url=standby, history={
-            standby: dict(at=now, successes=1, encrypted_dns_ok=True, service_tls_ok=True,
-                          services={name: 'confirmed'})}) for name, p in GROUPS.items()}
+            standby: standby_proof(name, at=now)}) for name, p in GROUPS.items()}
 
         def apply():
             (folder/'hosts.dns-ai.json').write_text(json.dumps(state))
@@ -379,9 +386,7 @@ def resilience(folder, primary, url):
                 backups.append(server)
             urls = [f'tls://resolver.test:{s.server_address[1]}' for s in backups]
             for name, p in GROUPS.items():
-                state[p].update(standby_urls=urls, history={u: dict(at=int(time.time()),
-                    successes=1, encrypted_dns_ok=True, service_tls_ok=True,
-                    services={name:'confirmed'}) for u in urls})
+                state[p].update(standby_urls=urls, history={u: standby_proof(name) for u in urls})
             apply()
             reserve.mode, backups[1].mode, backups[2].mode = 'slow', 'silent', 'silent'
             for name in GROUPS:
@@ -441,9 +446,7 @@ def resilience(folder, primary, url):
             print('all switches preserved cache of other profiles and ordinary DNS', flush=True)
             # All groups now use the same primary. Its transport pause must
             # not prevent a previously healthy group using its own backup.
-            state[40].update(standby_urls=[url], history={url:dict(at=int(time.time()),
-                successes=1, encrypted_dns_ok=True, service_tls_ok=True,
-                services={'grok':'confirmed'})})
+            state[40].update(standby_urls=[url], history={url:standby_proof('grok')})
             apply()
             backups[-1].mode = 'silent'
             for i in range(3):
@@ -487,9 +490,7 @@ def recovery(folder, primary, url):
             row = dict(url=url, phase=phase, failures=2 if phase!='ready' else 0,
                        probe=dict(at=int(time.time())))
             if backup:
-                row.update(standby_urls=[backup], history={backup: dict(at=int(time.time()),
-                    successes=1, encrypted_dns_ok=True, service_tls_ok=True,
-                    services={name:'confirmed'})})
+                row.update(standby_urls=[backup], history={backup: standby_proof(name)})
             state[profile] = row
         (folder/'hosts.dns-ai.json').write_text(json.dumps(state))
         control(folder,'POST','/ai-health')
@@ -646,8 +647,7 @@ def budget_burst(folder, primary, url):
         threading.Thread(target=reserve.serve_forever, daemon=True).start()
         spare = f'tls://resolver.test:{reserve.server_address[1]}'
         state = {p: dict(url=url, phase='ready', standby_urls=[spare], history={
-            spare:dict(at=int(time.time()), successes=1, encrypted_dns_ok=True,
-                       service_tls_ok=True, services={name:'confirmed'})})
+            spare:standby_proof(name)})
                  for name,p in GROUPS.items()}
         (folder/'hosts.dns-ai.json').write_text(json.dumps(state))
         control(folder,'POST','/ai-health')
@@ -690,13 +690,12 @@ def three_spares(folder, primary, url):
             urls.append(f'tls://resolver.test:{s.server_address[1]}')
         primary.mode, primary.hits = 'silent', Counter()
         state = {p: dict(url=url, phase='ready', standby_urls=urls, history={
-            u: dict(at=int(time.time()), successes=1, encrypted_dns_ok=True,
-                    service_tls_ok=True, services={name:'confirmed'}) for u in urls})
+            u: standby_proof(name) for u in urls})
             for name, p in GROUPS.items()}
         (folder/'hosts.dns-ai.json').write_text(json.dumps(state))
         control(folder, 'POST', '/ai-health')
         time.sleep(3)
-        for name in ('grok', 'chatgpt', 'claude', 'gemini'):
+        for name in ('grok', *(group for group in GROUPS if group != 'grok')):
             code, _ = lookup(name, 2, tcp=name in ('chatgpt', 'gemini'))
             row = next(r for r in control(folder, 'GET', '/journal')
                        if r['domain']==f'q2.{name}.test')
@@ -733,11 +732,11 @@ def flapping(folder, primary, url):
             hits = primary.hits[key], reserve.hits[key]
             print(name, i, code, round(delay*1000), 'ms', hits, flush=True)
             assert hits == (first, second) and code == expected, (name, i, hits, code)
-            # External wall time includes namespace scheduling and socket delivery.
-            assert delay < LIMIT/1000, delay
             row = next(r for r in control(folder, 'GET', '/journal')
                        if r['domain']==f'q{i}.{name}.test')
             assert row['milliseconds'] <= LIMIT, row
+            # External wall time includes namespace scheduling and socket delivery.
+            assert delay < LIMIT/1000, (delay, row['milliseconds'])
 
         apply()
         time.sleep(3)
@@ -756,9 +755,7 @@ def flapping(folder, primary, url):
             causes=control(folder,'GET','/runtime?summary=1')['dns_ai_errors']
             assert causes['attempted'] and causes['coalesced']>=3, causes
             check(name, 2, 'ready', 0, 1, 0)
-            state[profile].update(standby_urls=[spare], history={spare:dict(
-                at=int(time.time()), successes=1, encrypted_dns_ok=True,
-                service_tls_ok=True, services={name:'confirmed'})})
+            state[profile].update(standby_urls=[spare], history={spare:standby_proof(name)})
             apply()
             check(name, 4, 'silent', 0, 1, 1)
             stats = control(folder,'GET','/ai-profiles')['statistics'][str(profile)]
@@ -807,9 +804,7 @@ def warm_standby(folder, primary, url, proc):
                 else f'tls://resolver.test:{s.server_address[1]}' for i, s in enumerate(backups)]
 
         def assign(name, profile, endpoint, age=0, verdict='confirmed'):
-            state[profile].update(standby_urls=[endpoint], history={endpoint:dict(
-                at=int(time.time())-age, successes=1, encrypted_dns_ok=True,
-                service_tls_ok=True, services={name:verdict})})
+            state[profile].update(standby_urls=[endpoint], history={endpoint:standby_proof(name, age, verdict)})
 
         assign('chatgpt', 1, urls[0], age=7300)
         assign('claude', 2, urls[1], verdict='cloudflare_challenge')

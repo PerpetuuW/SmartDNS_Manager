@@ -431,7 +431,7 @@ function updateHeader() {
       : status.dns_running === false
         ? 'DNS-служба остановлена'
         : 'DNS требует внимания'
-    : titles[page];
+    : titles[navigationSection(page)];
   if (home)
     $('#subtitle').textContent =
       `${status.platform} / ${status.architecture}${status.dns_profile === 'gateway' ? ' · Cloudflare Gateway' : ''}`;

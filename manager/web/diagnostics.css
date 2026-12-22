@@ -128,9 +128,9 @@ aside{overflow:hidden}aside>.brand,aside>.nav-label,aside>.side-note{flex-shrink
 /* The statistics always have three panels. Full-width rows must not create
    extra tracks when there is room for a fourth column. */
 @media (min-width:1100px) {
-  #diagnostic-form {display:flex;align-items:flex-end;gap:16px}
-  #diagnostic-form .field-grid {flex:1;min-width:0}
-  #diagnostic-form label,#diagnostic-form button {margin:0}
+  #diagnostic-form,#diagnostic-settings-form,#source-priority-form {display:flex;align-items:flex-end;gap:16px}
+  #diagnostic-form .field-grid,#diagnostic-settings-form .field-grid,#source-priority-form label {flex:1;min-width:0}
+  #diagnostic-form label,#diagnostic-form button,#diagnostic-settings-form label,#diagnostic-settings-form button,#source-priority-form label,#source-priority-form button {margin:0}
   .diagnostic-stats-grid {grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.35fr)}
   .diagnostic-stats-grid>.panel,.settings-panels>.panel {padding:clamp(14px,1vw,20px)}
   .diagnostic-stats-grid h2,.settings-panels h2 {margin:0 0 10px}
@@ -158,6 +158,10 @@ aside{overflow:hidden}aside>.brand,aside>.nav-label,aside>.side-note{flex-shrink
   #manager-schedule > * {grid-column:1}
   #manager-schedule:not([hidden]) + .manager-update-file {grid-column:2;grid-row:2}
 }
+.diagnostic-settings-form,.source-priority-form {margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
+#manual-hosts-form [data-import-preview] {overflow-wrap:anywhere}
+#manual-hosts-form [data-import-preview] ul {padding-inline-start:20px}
+#manual-hosts-form [data-import-preview] li {margin-bottom:8px}
 .panel-access-title,.update-fields {border-top:1px solid var(--line);margin-top:14px;padding-top:14px}
 #manager-updater .update-fields .actions {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:8px;margin:0}
 #manager-updater .update-fields .actions label {display:block;min-width:0;margin:0}

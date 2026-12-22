@@ -24,12 +24,15 @@ function upstreamExchangeDetails(s){
  return `<div>Успехов ${num(s.successes)} · тайм-аутов ${num(s.timeouts)}</div>
   ${s.probe_http_version?'<div>Фоновая проверка · '+esc(s.probe_http_version)+'</div>':''}
   <div>TLS ${s.tls_verified?'подтверждён':'без подтверждения'}</div>
+  ${s.dnssec==='rejected'?'<div class="error-text">DNSSEC: проверка не пройдена, исключён из DNS-профилей</div>':
+    s.dnssec==='validating'?'<div>DNSSEC: проверка пройдена</div>':
+    s.dnssec==='unknown'?'<div>DNSSEC: проверка не дала подтверждения</div>':''}
   <div>${s.connected?'Соединение было открыто после обмена':'Открытое соединение не зафиксировано'}${s.reused?' · повторное использование':''}</div>
   ${s.connect_ms?`<div>Установка соединения ${ms(s.connect_ms)}</div>`:''}${probeFailure(s)}`;
 }
 function upstreamTable(data){
  const headings=['Сервер / протокол','Список','Доступность','Последний отклик','Последняя проверка','Ошибок / обменов'];
- const reason={order:'по порядку',latency:'быстрее по проверкам',failure:'после сбоя'};
+ const reason={order:'по порядку',latency:'быстрее по проверкам',failure:'после сбоя',dnssec:'по проверке DNSSEC'};
  const servers=data.upstreams||[];
  if(!servers.length)return '<p class="empty">Здесь пока ничего нет</p>';
  const items=servers.map(s=>{
